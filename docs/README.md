@@ -12,6 +12,7 @@ or jump to the topic you need.
 | [authz-service.md](./authz-service.md)                 | Implementation details of the Go authorization / control service    |
 | [configuration.md](./configuration.md)                 | Every config knob for both components, with defaults                |
 | [build-and-deployment.md](./build-and-deployment.md)   | Building, Docker images, CI/CD, releases                            |
+| [releasing.md](./releasing.md)                         | Automated versioning & releases (release-please)                    |
 
 ## Repository layout
 

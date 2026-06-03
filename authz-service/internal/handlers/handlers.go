@@ -379,13 +379,16 @@ func sendJSONResponse(w http.ResponseWriter, logger *logger.Logger, code int, da
 
 // HealthHandler handles health check requests
 type HealthHandler struct {
-	logger *logger.Logger
+	logger  *logger.Logger
+	version string
 }
 
-// NewHealthHandler creates a new health check handler
-func NewHealthHandler(log *logger.Logger) *HealthHandler {
+// NewHealthHandler creates a new health check handler. version is the build
+// version reported in the response (useful for confirming what is deployed).
+func NewHealthHandler(log *logger.Logger, version string) *HealthHandler {
 	return &HealthHandler{
-		logger: log,
+		logger:  log,
+		version: version,
 	}
 }
 
@@ -395,6 +398,7 @@ func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"status":    "healthy",
 		"timestamp": time.Now().Unix(),
 		"service":   "grpc-authz-service",
+		"version":   h.version,
 	})
 }
 

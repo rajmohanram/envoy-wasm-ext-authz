@@ -22,6 +22,10 @@ import (
 	"go.uber.org/automaxprocs/maxprocs"
 )
 
+// Version is the build version, injected at release time via
+// -ldflags "-X main.Version=<semver>". Defaults to "dev" for local builds.
+var Version = "dev"
+
 func main() {
 	// Load configuration
 	cfg := config.Load()
@@ -34,7 +38,7 @@ func main() {
 		}
 	}()
 	log.Info("=== gRPC Authorization Service (Reverse Proxy Mode) ===")
-	log.Info("Version: 3.0.0")
+	log.Info("Version: %s", Version)
 
 	// Align GOMAXPROCS with the container's CPU quota (cgroup). Without this, Go
 	// sees all host cores under a k8s CPU limit and thrashes the scheduler.
@@ -122,7 +126,7 @@ func main() {
 
 	// Initialize handlers
 	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog)
-	healthHandler := handlers.NewHealthHandler(log)
+	healthHandler := handlers.NewHealthHandler(log, Version)
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
 	wafProxyHandler := handlers.NewWafProxyHandler(log)
 

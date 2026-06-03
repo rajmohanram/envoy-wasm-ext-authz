@@ -124,7 +124,7 @@ func TestAuthzHandlerMetrics(t *testing.T) {
 // TestHealthHandler verifies health check
 func TestHealthHandler(t *testing.T) {
 	log := logger.New("error")
-	handler := NewHealthHandler(log)
+	handler := NewHealthHandler(log, "v0.1.0-test")
 
 	req := httptest.NewRequest("GET", "/health", nil)
 	w := httptest.NewRecorder()
@@ -145,6 +145,11 @@ func TestHealthHandler(t *testing.T) {
 	// Should have status field
 	if resp["status"] != "healthy" {
 		t.Errorf("Expected status 'healthy', got %v", resp["status"])
+	}
+
+	// Should report the build version
+	if resp["version"] != "v0.1.0-test" {
+		t.Errorf("Expected version 'v0.1.0-test', got %v", resp["version"])
 	}
 }
 

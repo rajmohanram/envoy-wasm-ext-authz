@@ -82,6 +82,7 @@ the sample at them (see [`deploy/README.md`](./deploy/README.md)).
 | [docs/authz-service.md](./docs/authz-service.md)                 | Go service internals                                        |
 | [docs/configuration.md](./docs/configuration.md)                 | Every config option, both components                        |
 | [docs/build-and-deployment.md](./docs/build-and-deployment.md)   | Building, Docker, CI/CD, releases                           |
+| [docs/releasing.md](./docs/releasing.md)                         | Automated versioning & releases (release-please)            |
 | [deploy/README.md](./deploy/README.md)                           | Running the sample stack + WAF requirements                 |
 
 ## Build & CI
