@@ -5,8 +5,25 @@ import (
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/metrics"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 )
+
+// panicsTotal scrapes the authz_panics_total counter from the metrics handler.
+func panicsTotal(t *testing.T, m *metrics.Metrics) float64 {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if strings.HasPrefix(line, "authz_panics_total ") {
+			fields := strings.Fields(line)
+			v, _ := strconv.ParseFloat(fields[len(fields)-1], 64)
+			return v
+		}
+	}
+	return 0
+}
 
 // TestPanicRecovery verifies panic recovery middleware
 func TestPanicRecovery(t *testing.T) {
@@ -33,10 +50,9 @@ func TestPanicRecovery(t *testing.T) {
 		t.Errorf("Expected status 500, got %d", w.Code)
 	}
 
-	// Should increment error count
-	stats := m.GetStats()
-	if stats.ErrorCount != 1 {
-		t.Errorf("Expected error count 1, got %d", stats.ErrorCount)
+	// Should count the recovered panic
+	if got := panicsTotal(t, m); got != 1 {
+		t.Errorf("Expected panic count 1, got %v", got)
 	}
 }
 
@@ -67,10 +83,9 @@ func TestPanicRecoveryNoPanic(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", w.Code)
 	}
 
-	// Should not increment error count
-	stats := m.GetStats()
-	if stats.ErrorCount != 0 {
-		t.Errorf("Expected error count 0, got %d", stats.ErrorCount)
+	// Should not count a panic
+	if got := panicsTotal(t, m); got != 0 {
+		t.Errorf("Expected panic count 0, got %v", got)
 	}
 
 	// Should have correct body
@@ -103,10 +118,9 @@ func TestPanicRecoveryMultiplePanics(t *testing.T) {
 		}
 	}
 
-	// Should have 5 errors
-	stats := m.GetStats()
-	if stats.ErrorCount != 5 {
-		t.Errorf("Expected error count 5, got %d", stats.ErrorCount)
+	// Should have counted 5 panics
+	if got := panicsTotal(t, m); got != 5 {
+		t.Errorf("Expected panic count 5, got %v", got)
 	}
 }
 

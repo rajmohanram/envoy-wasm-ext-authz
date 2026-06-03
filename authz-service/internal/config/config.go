@@ -14,6 +14,13 @@
 //   - WAF_URL: WAF service URL - default: "https://waf-service:8443"
 //   - WAF_TIMEOUT: WAF request timeout in seconds - default: 5
 //   - WAF_TLS_SKIP_VERIFY: Skip TLS verification (insecure, use only in dev) - default: false
+//   - ACCESS_LOG: Which decisions to log: "deny" (default), "all", or "off"
+//   - MAX_HEADER_BYTES: Max request header size in bytes - default: 1048576 (1 MiB)
+//   - MAX_REQUEST_BODY_BYTES: Max request body size in bytes (0 = unlimited) - default: 4194304 (4 MiB)
+//   - WAF_MAX_CONCURRENCY: Max in-flight WAF calls (0 = unbounded) - default: 0
+//   - WAF_BREAKER_ENABLED: Enable the WAF circuit breaker - default: true
+//   - WAF_BREAKER_FAILURES: Consecutive failures before the breaker opens - default: 5
+//   - WAF_BREAKER_OPEN_SECS: Seconds the breaker stays open before probing - default: 5
 package config
 
 import (
@@ -31,12 +38,21 @@ type Config struct {
 	ShutdownTimeout int    // Graceful shutdown timeout in seconds
 	EnableMetrics   bool   // Enable /metrics endpoint for performance monitoring
 	FailOpen        bool   // Authorization mode: true=allow all, false=check with WAF
+	AccessLog       string // Which decisions to log: "deny" (default), "all", "off"
+	// Inbound request limits (DoS hardening)
+	MaxHeaderBytes      int   // Max request header size in bytes
+	MaxRequestBodyBytes int64 // Max request body size in bytes (0 = unlimited)
 	// WAF Integration Settings
 	WAFEnabled       bool   // Enable Web Application Firewall integration
 	WAFURL           string // WAF service base URL
 	WAFProxyPort     string // Port for WAF-inspected traffic (default: "8443")
 	WAFTimeout       int    // WAF request timeout in seconds
 	WAFTLSSkipVerify bool   // Skip TLS certificate verification (insecure, dev only)
+	// WAF Resilience Settings
+	WAFMaxConcurrency  int64 // Max in-flight WAF calls (0 = unbounded)
+	WAFBreakerEnabled  bool  // Enable the WAF circuit breaker
+	WAFBreakerFailures int   // Consecutive failures before the breaker opens
+	WAFBreakerOpenSecs int   // Seconds the breaker stays open before probing
 }
 
 // Load reads configuration from environment variables and returns a Config instance
@@ -52,12 +68,22 @@ func Load() *Config {
 		WriteTimeout:    utils.GetInt("WRITE_TIMEOUT", 10),    // 10 seconds
 		ShutdownTimeout: utils.GetInt("SHUTDOWN_TIMEOUT", 15), // 15 seconds
 		EnableMetrics:   utils.GetBool("ENABLE_METRICS", false),
-		FailOpen:        utils.GetBool("FAIL_OPEN", true), // Default: true (allow-all mode)
+		FailOpen:        utils.GetBool("FAIL_OPEN", true),      // Default: true (allow-all mode)
+		AccessLog:       utils.GetString("ACCESS_LOG", "deny"), // Default: log denials only
+		// Inbound request limits (DoS hardening). Body default (4MiB) is far above
+		// the WASM plugin's 256KiB authz-request cap, so real traffic is unaffected.
+		MaxHeaderBytes:      utils.GetInt("MAX_HEADER_BYTES", 1<<20),              // 1 MiB
+		MaxRequestBodyBytes: int64(utils.GetInt("MAX_REQUEST_BODY_BYTES", 4<<20)), // 4 MiB
 		// WAF Integration
 		WAFEnabled:       utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
 		WAFURL:           utils.GetString("WAF_URL", "https://waf-service:8443"),
 		WAFProxyPort:     utils.GetString("WAF_PROXY_PORT", "8443"), // WAF proxy port
 		WAFTimeout:       utils.GetInt("WAF_TIMEOUT", 5),
 		WAFTLSSkipVerify: utils.GetBool("WAF_TLS_SKIP_VERIFY", false), // Default: false (secure by default)
+		// WAF Resilience
+		WAFMaxConcurrency:  int64(utils.GetInt("WAF_MAX_CONCURRENCY", 0)), // Default: 0 (unbounded)
+		WAFBreakerEnabled:  utils.GetBool("WAF_BREAKER_ENABLED", true),    // Default: enabled
+		WAFBreakerFailures: utils.GetInt("WAF_BREAKER_FAILURES", 5),
+		WAFBreakerOpenSecs: utils.GetInt("WAF_BREAKER_OPEN_SECS", 5),
 	}
 }

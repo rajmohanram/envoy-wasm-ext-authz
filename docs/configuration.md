@@ -16,12 +16,19 @@ values fall back to the defaults below).
 | `READ_TIMEOUT`        | `10`                       | HTTP read timeout (seconds).                                                                  |
 | `WRITE_TIMEOUT`       | `10`                       | HTTP write timeout (seconds).                                                                 |
 | `SHUTDOWN_TIMEOUT`    | `15`                       | Graceful shutdown timeout (seconds).                                                          |
-| `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics`.                                                                        |
+| `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics` in **Prometheus exposition format** (see authz-service docs).          |
 | `FAIL_OPEN`           | `true`                     | `true` = allow all; `false` = delegate decision to the WAF.                                   |
+| `ACCESS_LOG`          | `deny`                     | Which decisions to log: `deny` (denials only), `all` (every decision), `off` (none).         |
 | `WAF_ENABLED`         | `false`                    | Enable WAF integration. With `FAIL_OPEN=false` **and** this `false`, all requests are denied. |
 | `WAF_URL`             | `https://waf-service:8443` | WAF service base URL.                                                                         |
 | `WAF_TIMEOUT`         | `5`                        | WAF request timeout (seconds).                                                                |
 | `WAF_TLS_SKIP_VERIFY` | `false`                    | Skip WAF TLS verification — **dev only**, insecure.                                           |
+| `WAF_MAX_CONCURRENCY` | `0`                        | Max in-flight WAF calls (`0` = unbounded). When reached, requests shed fast to the fail-open/closed verdict. |
+| `WAF_BREAKER_ENABLED` | `true`                     | Circuit-break a failing WAF: short-circuit to the fallback verdict instead of waiting out the timeout. |
+| `WAF_BREAKER_FAILURES`| `5`                        | Consecutive WAF failures before the breaker opens.                                            |
+| `WAF_BREAKER_OPEN_SECS` | `5`                      | Seconds the breaker stays open before a half-open probe.                                       |
+| `MAX_HEADER_BYTES`    | `1048576`                  | Max request header size in bytes (1 MiB). Caps header memory-exhaustion attacks.             |
+| `MAX_REQUEST_BODY_BYTES` | `4194304`               | Max request body size in bytes (4 MiB; `0` = unlimited). Far above the WASM 256 KiB cap.     |
 
 Not in the `Config` struct but read directly in `main.go`:
 
@@ -30,6 +37,26 @@ Not in the `Config` struct but read directly in `main.go`:
 | `DESCRIPTOR_FILE` | **Yes**   | Path to the Protobuf descriptor set file. The service **exits** if unset or unreadable. Its base filename becomes the descriptor's served name. |
 | `TLS_CERT_FILE`   | Optional  | TLS certificate. If set with `TLS_KEY_FILE`, both servers serve HTTPS (HTTP/2); otherwise plain HTTP.                                           |
 | `TLS_KEY_FILE`    | Optional  | TLS private key (paired with `TLS_CERT_FILE`).                                                                                                  |
+| `PPROF_ADDR`      | Optional  | If set (e.g. `127.0.0.1:6060`), starts a `net/http/pprof` profiling listener on that address. Bind to localhost — never expose it publicly.      |
+
+### Logging
+
+Read directly by the logger:
+
+- **`LOG_FORMAT`** — `json` (structured, machine-parseable; **default**) or
+  `console` (human-readable text; set `LOG_FORMAT=console` for local dev).
+- **`LOG_ASYNC`** (default `true`), **`LOG_BUFFER_SIZE`** (default `5000`),
+  **`LOG_DROP_ON_OVERFLOW`** (default `true`) — async ring-buffer logging.
+- Access logging is controlled by `ACCESS_LOG` (above): denials only by default.
+
+### Go runtime tuning (containers)
+
+- **`GOMAXPROCS`** is set automatically from the container's CPU quota at startup
+  (via `automaxprocs`), so the Go scheduler matches the cgroup limit instead of
+  the host core count. Set `GOMAXPROCS` explicitly only to override.
+- **`GOMEMLIMIT`** (read natively by the Go runtime) should be set to a soft
+  memory ceiling (e.g. `GOMEMLIMIT=450MiB` under a 512 MiB limit) so the GC runs
+  before the container is OOM-killed.
 
 ## WASM filter — plugin JSON config
 

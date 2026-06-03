@@ -11,12 +11,15 @@ import (
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/middleware"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/waf"
 	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof on its own listener (opt-in via PPROF_ADDR)
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"go.uber.org/automaxprocs/maxprocs"
 )
 
 func main() {
@@ -33,6 +36,12 @@ func main() {
 	log.Info("=== gRPC Authorization Service (Reverse Proxy Mode) ===")
 	log.Info("Version: 3.0.0")
 
+	// Align GOMAXPROCS with the container's CPU quota (cgroup). Without this, Go
+	// sees all host cores under a k8s CPU limit and thrashes the scheduler.
+	if _, err := maxprocs.Set(maxprocs.Logger(log.Info)); err != nil {
+		log.Warn("Failed to set GOMAXPROCS from cgroup quota: %v", err)
+	}
+
 	// Log fail_open mode
 	if cfg.FailOpen {
 		log.Info("Mode: FAIL_OPEN (allow all requests)")
@@ -47,6 +56,20 @@ func main() {
 	}
 
 	log.Info("Log Level: %s", cfg.LogLevel)
+	log.Info("Access logging: %s", cfg.AccessLog)
+
+	// Optional pprof endpoint for performance profiling. Disabled unless
+	// PPROF_ADDR is set; bind to localhost (e.g. "127.0.0.1:6060") since the
+	// profiler exposes internal details and must not be publicly reachable.
+	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+		go func() {
+			log.Info("pprof profiling endpoint listening on %s", pprofAddr)
+			//nolint:gosec // pprof listener: operator-controlled, intended for localhost
+			if err := http.ListenAndServe(pprofAddr, nil); err != nil && err != http.ErrServerClosed {
+				log.Error("pprof server error: %v", err)
+			}
+		}()
+	}
 
 	// Initialize metrics
 	m := metrics.New()
@@ -57,13 +80,20 @@ func main() {
 	// Initialize WAF client if enabled
 	var wafClient *waf.Client
 	if cfg.WAFEnabled {
-		wafClient = waf.NewClient(
-			cfg.WAFURL,
-			time.Duration(cfg.WAFTimeout)*time.Second,
-			cfg.WAFTLSSkipVerify,
-			log,
-		)
+		wafClient = waf.NewClient(waf.Config{
+			URL:            cfg.WAFURL,
+			Timeout:        time.Duration(cfg.WAFTimeout) * time.Second,
+			SkipVerify:     cfg.WAFTLSSkipVerify,
+			MaxConcurrency: cfg.WAFMaxConcurrency,
+			Breaker: waf.BreakerConfig{
+				Enabled:     cfg.WAFBreakerEnabled,
+				MaxFailures: uint32(cfg.WAFBreakerFailures),
+				OpenTimeout: time.Duration(cfg.WAFBreakerOpenSecs) * time.Second,
+			},
+		}, log)
 		log.Info("WAF integration enabled: %s (timeout: %ds)", cfg.WAFURL, cfg.WAFTimeout)
+		// Expose live WAF gauges (in-flight calls, breaker state) via /metrics.
+		m.BindWAF(wafClient)
 	} else {
 		log.Info("WAF integration disabled")
 	}
@@ -91,22 +121,33 @@ func main() {
 	log.Info("Descriptors loaded: %d", descriptorStore.Count())
 
 	// Initialize handlers
-	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled)
+	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog)
 	healthHandler := handlers.NewHealthHandler(log)
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
 	wafProxyHandler := handlers.NewWafProxyHandler(log)
+
+	// Readiness reflects whether correct decisions can be made: in fail-closed
+	// mode, report not-ready while the WAF circuit breaker is open so traffic is
+	// routed away from a node that can currently only deny.
+	readinessHandler := handlers.NewReadinessHandler(log, func() (bool, string) {
+		if !cfg.FailOpen && wafClient != nil && !wafClient.Ready() {
+			return false, "WAF circuit breaker open"
+		}
+		return true, ""
+	})
 
 	// Setup HTTP server with reverse proxy pattern
 	mux := http.NewServeMux()
 
 	// Utility endpoints (fixed paths)
-	mux.Handle("/health", healthHandler)
+	mux.Handle("/health", healthHandler)          // liveness alias (backward compatible)
+	mux.Handle("/health/live", healthHandler)     // liveness: process is up
+	mux.Handle("/health/ready", readinessHandler) // readiness: can serve correct decisions
 	mux.Handle("/descriptors", descriptorHandler)
 	mux.Handle("/descriptors/", descriptorHandler)
 
 	if cfg.EnableMetrics {
-		metricsHandler := handlers.NewMetricsHandler(m, log)
-		mux.Handle("/metrics", metricsHandler)
+		mux.Handle("/metrics", m.Handler())
 	}
 
 	// Authorization endpoint - accept ALL paths (reverse proxy mode)
@@ -124,12 +165,17 @@ func main() {
 		authzHandler.ServeHTTP(w, r)
 	})
 
-	// Apply middleware: Only panic recovery (KISS principle)
-	// Rate limiting, logging, and request IDs are handled by Envoy
+	// Apply middleware: body-size limit (DoS hardening) wrapped by panic recovery.
+	// Rate limiting, logging, and request IDs are handled by Envoy.
 	var handler http.Handler = mux
+	handler = middleware.BodyLimit(cfg.MaxRequestBodyBytes)(handler)
 	handler = middleware.PanicRecovery(log, m)(handler)
 
-	log.Info("Middleware enabled: panic-recovery only (KISS - other concerns handled by Envoy)")
+	if cfg.MaxRequestBodyBytes > 0 {
+		log.Info("Middleware enabled: panic-recovery + body-limit (%d bytes)", cfg.MaxRequestBodyBytes)
+	} else {
+		log.Info("Middleware enabled: panic-recovery (body-limit disabled)")
+	}
 
 	// Get TLS configuration from environment variables
 	certFile := os.Getenv("TLS_CERT_FILE")
@@ -147,6 +193,10 @@ func main() {
 	wafProxyHandlerWrapped = middleware.PanicRecovery(log, m)(wafProxyHandlerWrapped)
 
 	wafProxyServer := createHTTPServer(":"+cfg.WAFProxyPort, wafProxyHandlerWrapped, cfg)
+
+	// Fatal listener errors are surfaced here so both servers can shut down
+	// gracefully and the logger can flush (log.Fatal would os.Exit and skip that).
+	serverErr := make(chan error, 2)
 
 	// Start server in a goroutine
 	go func() {
@@ -170,7 +220,7 @@ func main() {
 		}
 
 		if err != nil && err != http.ErrServerClosed {
-			log.Fatal("Failed to start main server: %v", err)
+			serverErr <- fmt.Errorf("main server: %w", err)
 		}
 	}()
 
@@ -189,18 +239,21 @@ func main() {
 		}
 
 		if err != nil && err != http.ErrServerClosed {
-			log.Fatal("Failed to start WAF proxy server: %v", err)
+			serverErr <- fmt.Errorf("WAF proxy server: %w", err)
 		}
 	}()
 
 	log.Info("Server started successfully")
 
-	// Wait for interrupt signal to gracefully shutdown the server
+	// Wait for an interrupt signal or a fatal server error, then shut down both.
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	log.Info("Servers shutting down...")
+	select {
+	case sig := <-quit:
+		log.Info("Received signal %v, shutting down...", sig)
+	case err := <-serverErr:
+		log.Error("Fatal server error, shutting down: %v", err)
+	}
 
 	// Graceful shutdown with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownTimeout)*time.Second)
@@ -219,18 +272,6 @@ func main() {
 		log.Info("WAF proxy server stopped gracefully")
 	}
 
-	// Print final metrics
-	if cfg.EnableMetrics {
-		stats := m.GetStats()
-		log.Info("Final Statistics:")
-		log.Info("  Total Requests: %d", stats.TotalRequests)
-		log.Info("  Allowed: %d (%.1f%%)", stats.AllowedCount, stats.AllowRate)
-		log.Info("  Denied: %d (%.1f%%)", stats.DeniedCount, stats.DenyRate)
-		log.Info("  Errors: %d", stats.ErrorCount)
-		log.Info("  Avg Latency: %.2fms", stats.AvgLatencyMs)
-		log.Info("  Uptime: %ds", stats.UptimeSeconds)
-	}
-
 	log.Info("Shutdown complete")
 
 	// Flush logger before exit to ensure all logs are written
@@ -239,13 +280,17 @@ func main() {
 	}
 }
 
-// createHTTPServer creates an HTTP server with common configuration
+// createHTTPServer creates an HTTP server with common configuration.
+// ReadHeaderTimeout bounds the header-read phase (Slowloris protection) and
+// MaxHeaderBytes caps header size to limit memory-exhaustion attacks.
 func createHTTPServer(addr string, handler http.Handler, cfg *config.Config) *http.Server {
 	return &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  time.Duration(cfg.ReadTimeout) * time.Second,
-		WriteTimeout: time.Duration(cfg.WriteTimeout) * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:              addr,
+		Handler:           handler,
+		ReadTimeout:       time.Duration(cfg.ReadTimeout) * time.Second,
+		ReadHeaderTimeout: time.Duration(cfg.ReadTimeout) * time.Second,
+		WriteTimeout:      time.Duration(cfg.WriteTimeout) * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    cfg.MaxHeaderBytes,
 	}
 }

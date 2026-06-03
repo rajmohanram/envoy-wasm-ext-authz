@@ -15,7 +15,7 @@ import (
 func TestAuthzHandlerFailOpen(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false) // fail_open=true, no WAF
+	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true, no WAF
 
 	req := httptest.NewRequest("POST", "/v1/test", strings.NewReader(`{"test":"data"}`))
 	w := httptest.NewRecorder()
@@ -43,7 +43,7 @@ func TestAuthzHandlerFailOpen(t *testing.T) {
 func TestAuthzHandlerFailClosed(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, false, nil, false) // fail_open=false, no WAF
+	handler := NewAuthzHandler(log, m, false, nil, false, "all") // fail_open=false, no WAF
 
 	req := httptest.NewRequest("POST", "/v1/test", strings.NewReader(`{"test":"data"}`))
 	w := httptest.NewRecorder()
@@ -73,7 +73,7 @@ func TestAuthzHandlerFailClosed(t *testing.T) {
 func TestAuthzHandlerMaxBodySize(t *testing.T) {
 	log := logger.New("debug")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false) // fail_open=true
+	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true
 
 	// Create large body
 	largeBody := strings.Repeat("x", 200)
@@ -103,7 +103,7 @@ func TestAuthzHandlerMaxBodySize(t *testing.T) {
 func TestAuthzHandlerMetrics(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	// Make multiple requests
 	for i := 0; i < 5; i++ {
@@ -112,11 +112,12 @@ func TestAuthzHandlerMetrics(t *testing.T) {
 		handler.ServeHTTP(w, req)
 	}
 
-	stats := m.GetStats()
-
-	// Should have 5 allowed requests
-	if stats.AllowedCount != 5 {
-		t.Errorf("Expected 5 allowed requests, got %d", stats.AllowedCount)
+	// Scrape the Prometheus exposition and assert the allow counter.
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	want := `authz_requests_total{decision="allow",reason="allow_all"} 5`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("expected metric %q in exposition, got:\n%s", want, rec.Body.String())
 	}
 }
 
@@ -147,44 +148,11 @@ func TestHealthHandler(t *testing.T) {
 	}
 }
 
-// TestMetricsHandler verifies metrics endpoint
-func TestMetricsHandler(t *testing.T) {
-	log := logger.New("error")
-	m := metrics.New()
-
-	// Add some data
-	m.IncAllowed()
-	m.IncDenied()
-
-	handler := NewMetricsHandler(m, log)
-
-	req := httptest.NewRequest("GET", "/metrics", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	// Should return 200
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", w.Code)
-	}
-
-	// Parse response
-	var stats metrics.Stats
-	if err := json.NewDecoder(w.Body).Decode(&stats); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-
-	// Should have metrics
-	if stats.TotalRequests != 2 {
-		t.Errorf("Expected 2 total requests, got %d", stats.TotalRequests)
-	}
-}
-
 // TestAuthzHandlerDifferentMethods verifies multiple HTTP methods
 func TestAuthzHandlerDifferentMethods(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH"}
 
@@ -206,7 +174,7 @@ func TestAuthzHandlerDifferentMethods(t *testing.T) {
 func TestAuthzHandlerEmptyBody(t *testing.T) {
 	log := logger.New("debug")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	req := httptest.NewRequest("POST", "/v1/test", nil)
 	w := httptest.NewRecorder()
@@ -223,7 +191,7 @@ func TestAuthzHandlerEmptyBody(t *testing.T) {
 func BenchmarkAuthzHandler(b *testing.B) {
 	log := logger.New("error") // Minimal logging
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	req := httptest.NewRequest("POST", "/v1/test", nil)
 
@@ -238,7 +206,7 @@ func BenchmarkAuthzHandler(b *testing.B) {
 func BenchmarkAuthzHandlerWithBody(b *testing.B) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	body := `{"user":"test","action":"read","resource":"document"}`
 

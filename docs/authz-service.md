@@ -1,7 +1,10 @@
 # authz-service (Go) — Implementation Details
 
-A small, dependency-light HTTP service (Go 1.26; only third-party dep is
-`zerolog`) that acts as the control + decision plane for the WASM filter. It:
+A dependency-light HTTP service (Go 1.26) built on a handful of well-established
+libraries: `zerolog` (logging), `automaxprocs` (container CPU-quota awareness),
+`gobreaker` (WAF circuit breaker), `golang.org/x/sync` (concurrency limiter), and
+`prometheus/client_golang` (metrics). It acts as the control + decision plane for
+the WASM filter. It:
 
 1. **Serves Protobuf descriptors** to the plugin (`/descriptors`).
 2. **Renders allow/deny decisions** on `/authorize` — either fail-open
@@ -20,7 +23,7 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 | `internal/handlers/handlers.go` | `AuthzHandler`, `HealthHandler`, `MetricsHandler`, `DescriptorHandler`, `WafProxyHandler` wiring.                                               |
 | `internal/waf/client.go`        | HTTP client to the WAF; streaming reverse-proxy of requests; `IsAllowed(status)` decision mapping.                                              |
 | `internal/descriptors/store.go` | Thread-safe in-memory descriptor store (`sync.RWMutex`), loaded from a file at startup.                                                         |
-| `internal/metrics/metrics.go`   | Atomic counters: totals, allow/deny/error, latency, throughput, uptime.                                                                         |
+| `internal/metrics/metrics.go`   | Prometheus instrumentation (counters, latency histograms, WAF gauges) on a private registry; serves the `/metrics` exposition.                   |
 | `internal/logger/logger.go`     | Leveled structured logging (debug/info/warn/error) with PII/sensitive-header masking.                                                           |
 | `internal/middleware/`          | Panic-recovery middleware (the _only_ middleware — KISS; other concerns left to Envoy).                                                         |
 | `internal/utils/`               | Env parsing helpers, sensitive-header detection, masking.                                                                                       |
@@ -59,10 +62,19 @@ else:                         → callWAF(request)   # status code decides
 ```
 
 `callWAF` appends the caller IP to the `X-Forwarded-For` chain
-(client → envoy → authz → waf), then **streams** the request to the WAF via a
-zero-copy reverse proxy, capturing the WAF's HTTP status code. `waf.IsAllowed(status)`
-maps that to allow/deny. If the WAF call errors, it falls back to the service's
-own `failOpen` flag.
+(client → envoy → authz → waf), then forwards the request to the WAF via
+`waf.Client.Decide`: the body is **streamed** (not buffered), only the status
+code is read (the response body is drained, bounded, for keep-alive reuse), and
+the inbound request **context is propagated** so a cancelled caller cancels the
+WAF call. `waf.IsAllowed(status)` maps the status to allow/deny.
+
+**Resilience (`waf.Client`):** an optional concurrency limiter
+(`WAF_MAX_CONCURRENCY`) sheds load fast when saturated, and a circuit breaker
+(`WAF_BREAKER_*`, `gobreaker`) short-circuits to the fallback when the WAF is
+failing — instead of every request waiting out the timeout. In all
+not-consulted cases (overloaded, circuit-open, transport error) the verdict
+follows the `failOpen` posture; only the reason text differs. A WAF 4xx/5xx is a
+valid **deny** verdict, not a breaker failure — only transport failures trip it.
 
 Response shape (`types.AuthzResponse`, always HTTP 200):
 
@@ -70,9 +82,34 @@ Response shape (`types.AuthzResponse`, always HTTP 200):
 { "allowed": true, "reason": "Allow-all mode (fail_open=true)" }
 ```
 
-Every decision records metrics (allowed/denied + latency) and is logged with the
-client IP chain. Headers are logged only when debug is enabled, with sensitive
-headers masked.
+Fixed-text decisions are served from a pre-marshaled response cache (byte-identical
+output, no per-request JSON encoding). Every decision records metrics
+(allowed/denied + latency). Access logging is consolidated to one line and
+**logs denials only by default** (`ACCESS_LOG=deny|all|off`); headers are logged
+only at debug level, with sensitive headers masked.
+
+### Access-log format
+
+By default (`LOG_FORMAT=json`) the access log is **field-level** (queryable in
+log aggregators); with `LOG_FORMAT=console` it is the human-readable single line.
+Denials log at `warn`, allows at `info`. JSON fields:
+
+| Field | Meaning |
+| --- | --- |
+| `event` | Always `authz_decision` — stable key to select all access logs. |
+| `decision` | `allow` or `deny`. |
+| `method`, `path` | HTTP method and gRPC path (`/package.Service/Method`). |
+| `peer` | Immediate caller (Envoy) `RemoteAddr`. |
+| `xff` | `X-Forwarded-For` chain (real client → proxies), if present. |
+| `reason` | Decision reason; for denials mirrors the WAF/fallback cause. Pairs with the `authz_requests_total` metric `reason` label. |
+| `duration_ms` | Handler latency in milliseconds. |
+| `level`, `time`, `message` | zerolog standard fields (`message` is `authz allow`/`authz deny`). |
+
+```json
+{"level":"warn","time":"2026-06-03T12:34:56Z","message":"authz deny","event":"authz_decision",
+ "decision":"deny","method":"POST","path":"/pkg.Svc/Method","peer":"10.0.0.5:54321",
+ "reason":"WAF decision: 403","duration_ms":3.1}
+```
 
 ## The `/descriptors` endpoints (`DescriptorHandler`)
 
@@ -87,11 +124,30 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
 
 ## Health & metrics
 
-- `GET /health` → `{ "status": "healthy", "timestamp": <unix>, "service": "grpc-authz-service" }`.
-- `GET /metrics` (only when `ENABLE_METRICS=true`) → atomic-counter snapshot:
-  total requests, allowed/denied/error counts, allow/deny rate, average latency,
-  uptime, requests/sec. Counters are atomic to avoid lock contention on the hot
-  path.
+- `GET /health` → liveness alias (backward compatible) →
+  `{ "status": "healthy", "timestamp": <unix>, "service": "grpc-authz-service" }`.
+- `GET /health/live` → **liveness** (process is up; always 200).
+- `GET /health/ready` → **readiness** (200 `{"status":"ready"}` / 503
+  `{"status":"not_ready",...}`). In fail-closed mode it reports not-ready while
+  the WAF circuit breaker is open, so orchestrators route traffic away from a
+  node that can currently only deny. Use this for the k8s readiness probe.
+- `GET /metrics` (only when `ENABLE_METRICS=true`) → **Prometheus exposition**
+  (`prometheus/client_golang`). Low-cardinality, operator-focused series plus the
+  standard Go runtime and process collectors:
+
+  | Metric | Type | Labels | Meaning |
+  | --- | --- | --- | --- |
+  | `authz_requests_total` | counter | `decision`, `reason` | Final verdicts returned to Envoy (allow/deny) by reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). |
+  | `authz_request_duration_seconds` | histogram | `decision` | Handler latency (Envoy-facing). p50/p95/p99 via PromQL. |
+  | `authz_panics_total` | counter | — | Recovered handler panics. |
+  | `waf_requests_total` | counter | `result` | WAF outcomes: `allow`, `deny`, `error`, `shed`, `circuit_open`. |
+  | `waf_request_duration_seconds` | histogram | `result` | WAF call latency (authz→WAF), for calls that reached the WAF. |
+  | `waf_inflight_requests` | gauge | — | In-flight WAF calls (when WAF enabled). |
+  | `waf_circuit_breaker_state` | gauge | — | `0` closed / `1` half-open / `2` open. |
+
+  Latency percentiles come from the histograms (e.g.
+  `histogram_quantile(0.99, rate(authz_request_duration_seconds_bucket[5m]))`),
+  replacing the previous running-average JSON snapshot.
 
 ## Design notes
 

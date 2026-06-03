@@ -28,6 +28,7 @@ gRPC client ──TLS/h2──▶ Envoy :8443 ──▶ gRPC backend (external)
 | `.env.example` | Copy to `.env` and set `WAF_URL` etc. |
 | `scripts/generate-certs.sh` | Self-signed certs for local/dev use |
 | `descriptors/` | Drop your `service.pb` descriptor here |
+| `observability/` | Grafana dashboard + Prometheus alert rules and scrape config |
 
 ## Prerequisites
 
@@ -112,6 +113,14 @@ the WAF itself is out of scope for this project; your WAF must be set up to:
   production so the certificate is verified.
 - **Expose a health endpoint** if you want to health-check it from your platform
   (the authz-service does not health-check the WAF itself).
+
+## Monitoring
+
+Set `ENABLE_METRICS=true` to expose Prometheus metrics at `GET /metrics`. The
+[`observability/`](./observability/) folder has a ready-to-import Grafana
+dashboard, Prometheus alert rules, and an example scrape job — see
+[`observability/README.md`](./observability/README.md). With `LOG_FORMAT=json`
+(the default) access logs are structured for log aggregators.
 
 ## Security notes
 
