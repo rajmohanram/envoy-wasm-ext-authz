@@ -308,7 +308,7 @@ func (e *Entry) Msg(msg string) {
 // Used primarily for testing.
 func (l *Logger) SetOutput(w io.Writer) {
 	// In json mode write raw JSON; otherwise reformat to console text.
-	var dest io.Writer = w
+	dest := w
 	if !l.structured {
 		dest = createConsoleWriter(w)
 	}

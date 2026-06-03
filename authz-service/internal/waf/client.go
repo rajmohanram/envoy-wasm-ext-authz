@@ -143,11 +143,12 @@ func newBreaker(cfg BreakerConfig, log *logger.Logger) *gobreaker.CircuitBreaker
 			return err == nil || errors.Is(err, context.Canceled)
 		},
 		OnStateChange: func(name string, from, to gobreaker.State) {
-			if to == gobreaker.StateOpen {
+			switch to {
+			case gobreaker.StateOpen:
 				log.Warn("WAF circuit breaker OPEN (WAF failing) — short-circuiting to fallback")
-			} else if to == gobreaker.StateClosed {
+			case gobreaker.StateClosed:
 				log.Info("WAF circuit breaker CLOSED (WAF recovered)")
-			} else {
+			default:
 				log.Info("WAF circuit breaker %s -> %s", from, to)
 			}
 		},
