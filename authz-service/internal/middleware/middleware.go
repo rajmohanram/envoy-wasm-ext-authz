@@ -42,8 +42,8 @@ func PanicRecovery(log *logger.Logger, m *metrics.Metrics) func(http.Handler) ht
 					log.Error("PANIC RECOVERED: %v", err)
 					log.Error("Stack trace:\n%s", string(debug.Stack()))
 
-					// Increment error metrics
-					m.IncErrors()
+					// Count the recovered panic
+					m.IncPanic()
 
 					// Return 500 error to client (don't expose internal details)
 					http.Error(w, "Internal server error", http.StatusInternalServerError)

@@ -92,6 +92,8 @@ func main() {
 			},
 		}, log)
 		log.Info("WAF integration enabled: %s (timeout: %ds)", cfg.WAFURL, cfg.WAFTimeout)
+		// Expose live WAF gauges (in-flight calls, breaker state) via /metrics.
+		m.BindWAF(wafClient)
 	} else {
 		log.Info("WAF integration disabled")
 	}
@@ -145,8 +147,7 @@ func main() {
 	mux.Handle("/descriptors/", descriptorHandler)
 
 	if cfg.EnableMetrics {
-		metricsHandler := handlers.NewMetricsHandler(m, log)
-		mux.Handle("/metrics", metricsHandler)
+		mux.Handle("/metrics", m.Handler())
 	}
 
 	// Authorization endpoint - accept ALL paths (reverse proxy mode)
@@ -269,18 +270,6 @@ func main() {
 		log.Error("WAF proxy server forced to shutdown: %v", err)
 	} else {
 		log.Info("WAF proxy server stopped gracefully")
-	}
-
-	// Print final metrics
-	if cfg.EnableMetrics {
-		stats := m.GetStats()
-		log.Info("Final Statistics:")
-		log.Info("  Total Requests: %d", stats.TotalRequests)
-		log.Info("  Allowed: %d (%.1f%%)", stats.AllowedCount, stats.AllowRate)
-		log.Info("  Denied: %d (%.1f%%)", stats.DeniedCount, stats.DenyRate)
-		log.Info("  Errors: %d", stats.ErrorCount)
-		log.Info("  Avg Latency: %.2fms", stats.AvgLatencyMs)
-		log.Info("  Uptime: %ds", stats.UptimeSeconds)
 	}
 
 	log.Info("Shutdown complete")

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/logger"
@@ -85,6 +86,7 @@ type Client struct {
 	logger     *logger.Logger
 	sem        *semaphore.Weighted            // nil when MaxConcurrency <= 0
 	breaker    *gobreaker.CircuitBreaker[int] // nil when the breaker is disabled
+	inflight   atomic.Int64                   // in-flight WAF HTTP calls (for metrics)
 }
 
 // NewClient creates a WAF client with a tuned, connection-pooling transport and
@@ -216,6 +218,27 @@ func (c *Client) Ready() bool {
 	return c.breaker == nil || c.breaker.State() != gobreaker.StateOpen
 }
 
+// Inflight returns the number of WAF HTTP calls currently in flight (gauge).
+func (c *Client) Inflight() int64 {
+	return c.inflight.Load()
+}
+
+// BreakerStateValue returns the breaker state as a gauge value:
+// 0 = closed (or no breaker), 1 = half-open, 2 = open.
+func (c *Client) BreakerStateValue() float64 {
+	if c.breaker == nil {
+		return 0
+	}
+	switch c.breaker.State() {
+	case gobreaker.StateHalfOpen:
+		return 1
+	case gobreaker.StateOpen:
+		return 2
+	default:
+		return 0
+	}
+}
+
 // do performs the actual WAF HTTP call and returns its status code. Any HTTP
 // response (including 4xx/5xx) is a successful interaction (nil error); only
 // transport-level failures return an error.
@@ -244,6 +267,9 @@ func (c *Client) do(r *http.Request) (int, error) {
 	out.Header.Set("x-internal-authz", "true")
 	stripPseudoHeaders(out.Header)
 	removeHopByHopHeaders(out.Header)
+
+	c.inflight.Add(1)
+	defer c.inflight.Add(-1)
 
 	resp, err := c.httpClient.Do(out)
 	if err != nil {

@@ -1,9 +1,10 @@
 # authz-service (Go) — Implementation Details
 
-A small, dependency-light HTTP service (Go 1.26; runtime deps are `zerolog` for
-logging, `automaxprocs` for container CPU-quota awareness, `gobreaker` for the
-WAF circuit breaker, and `golang.org/x/sync` for the concurrency limiter) that
-acts as the control + decision plane for the WASM filter. It:
+A dependency-light HTTP service (Go 1.26) built on a handful of well-established
+libraries: `zerolog` (logging), `automaxprocs` (container CPU-quota awareness),
+`gobreaker` (WAF circuit breaker), `golang.org/x/sync` (concurrency limiter), and
+`prometheus/client_golang` (metrics). It acts as the control + decision plane for
+the WASM filter. It:
 
 1. **Serves Protobuf descriptors** to the plugin (`/descriptors`).
 2. **Renders allow/deny decisions** on `/authorize` — either fail-open
@@ -22,7 +23,7 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 | `internal/handlers/handlers.go` | `AuthzHandler`, `HealthHandler`, `MetricsHandler`, `DescriptorHandler`, `WafProxyHandler` wiring.                                               |
 | `internal/waf/client.go`        | HTTP client to the WAF; streaming reverse-proxy of requests; `IsAllowed(status)` decision mapping.                                              |
 | `internal/descriptors/store.go` | Thread-safe in-memory descriptor store (`sync.RWMutex`), loaded from a file at startup.                                                         |
-| `internal/metrics/metrics.go`   | Atomic counters: totals, allow/deny/error, latency, throughput, uptime.                                                                         |
+| `internal/metrics/metrics.go`   | Prometheus instrumentation (counters, latency histograms, WAF gauges) on a private registry; serves the `/metrics` exposition.                   |
 | `internal/logger/logger.go`     | Leveled structured logging (debug/info/warn/error) with PII/sensitive-header masking.                                                           |
 | `internal/middleware/`          | Panic-recovery middleware (the _only_ middleware — KISS; other concerns left to Envoy).                                                         |
 | `internal/utils/`               | Env parsing helpers, sensitive-header detection, masking.                                                                                       |
@@ -107,10 +108,23 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
   `{"status":"not_ready",...}`). In fail-closed mode it reports not-ready while
   the WAF circuit breaker is open, so orchestrators route traffic away from a
   node that can currently only deny. Use this for the k8s readiness probe.
-- `GET /metrics` (only when `ENABLE_METRICS=true`) → atomic-counter snapshot:
-  total requests, allowed/denied/error counts, allow/deny rate, average latency,
-  uptime, requests/sec. Counters are atomic to avoid lock contention on the hot
-  path.
+- `GET /metrics` (only when `ENABLE_METRICS=true`) → **Prometheus exposition**
+  (`prometheus/client_golang`). Low-cardinality, operator-focused series plus the
+  standard Go runtime and process collectors:
+
+  | Metric | Type | Labels | Meaning |
+  | --- | --- | --- | --- |
+  | `authz_requests_total` | counter | `decision`, `reason` | Final verdicts returned to Envoy (allow/deny) by reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). |
+  | `authz_request_duration_seconds` | histogram | `decision` | Handler latency (Envoy-facing). p50/p95/p99 via PromQL. |
+  | `authz_panics_total` | counter | — | Recovered handler panics. |
+  | `waf_requests_total` | counter | `result` | WAF outcomes: `allow`, `deny`, `error`, `shed`, `circuit_open`. |
+  | `waf_request_duration_seconds` | histogram | `result` | WAF call latency (authz→WAF), for calls that reached the WAF. |
+  | `waf_inflight_requests` | gauge | — | In-flight WAF calls (when WAF enabled). |
+  | `waf_circuit_breaker_state` | gauge | — | `0` closed / `1` half-open / `2` open. |
+
+  Latency percentiles come from the histograms (e.g.
+  `histogram_quantile(0.99, rate(authz_request_duration_seconds_bucket[5m]))`),
+  replacing the previous running-average JSON snapshot.
 
 ## Design notes
 

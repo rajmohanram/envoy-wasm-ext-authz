@@ -1,129 +1,140 @@
-// Package metrics provides thread-safe performance metrics tracking for the authorization service.
-// It uses atomic operations for lock-free concurrent access in high-throughput scenarios.
+// Package metrics provides Prometheus instrumentation for the authorization
+// service. It is deliberately small and low-cardinality so operators get good
+// visibility (decision/latency breakdowns, WAF health, runtime) without metric
+// or log overload.
 //
-// Tracked Metrics:
-//   - Request counts (total, allowed, denied, errors)
-//   - Average request latency
-//   - Request rate (requests per second)
-//   - Service uptime
+// Exposed series (plus the standard Go runtime and process collectors):
 //
-// All operations are safe for concurrent use from multiple goroutines without external locking.
+//	authz_requests_total{decision,reason}      - final verdicts returned to Envoy
+//	authz_request_duration_seconds{decision}   - handler latency (Envoy-facing), histogram
+//	authz_panics_total                         - recovered handler panics
+//	waf_requests_total{result}                 - WAF outcomes (allow/deny/error/shed/circuit_open)
+//	waf_request_duration_seconds{result}       - WAF call latency (authz->WAF), histogram
+//	waf_inflight_requests                      - in-flight WAF calls (gauge, when WAF enabled)
+//	waf_circuit_breaker_state                  - 0 closed / 1 half-open / 2 open (gauge)
+//
+// Latency percentiles (p50/p95/p99) come from the histograms via PromQL, so a
+// single metric replaces the old running-average and is far more diagnosable.
 package metrics
 
 import (
-	"sync"
-	"sync/atomic"
+	"net/http"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Metrics tracks service performance metrics using atomic operations for thread safety.
-// All counters use atomic.Uint64 to avoid lock contention in high-concurrency scenarios.
+// latencyBuckets spans sub-millisecond authz decisions to multi-second WAF
+// timeouts, giving useful p50/p95/p99 resolution across that range.
+var latencyBuckets = []float64{
+	0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
+}
+
+// WAF result label values.
+const (
+	WAFAllow       = "allow"
+	WAFDeny        = "deny"
+	WAFError       = "error"
+	WAFShed        = "shed"
+	WAFCircuitOpen = "circuit_open"
+)
+
+// Metrics holds the Prometheus collectors and their private registry.
 type Metrics struct {
-	totalRequests  atomic.Uint64 // Total number of authorization requests processed
-	allowedCount   atomic.Uint64 // Number of requests allowed
-	deniedCount    atomic.Uint64 // Number of requests denied
-	errorCount     atomic.Uint64 // Number of errors encountered
-	totalLatencyNs atomic.Uint64 // Sum of all request latencies in nanoseconds
-	startTime      time.Time     // Service start time for uptime calculation
-	mu             sync.RWMutex  // Protects startTime during Reset operations
+	reg         *prometheus.Registry
+	requests    *prometheus.CounterVec
+	duration    *prometheus.HistogramVec
+	panics      prometheus.Counter
+	wafResults  *prometheus.CounterVec
+	wafDuration *prometheus.HistogramVec
 }
 
-// New creates and initializes a new Metrics instance.
-// The metrics start time is set to the current time for uptime tracking.
+// New creates the metric set on a private registry (no global state), including
+// the standard Go runtime and process collectors.
 func New() *Metrics {
-	return &Metrics{
-		startTime: time.Now(),
-	}
-}
-
-// IncAllowed atomically increments both the total request counter and the allowed counter.
-// Thread-safe and lock-free.
-func (m *Metrics) IncAllowed() {
-	m.totalRequests.Add(1)
-	m.allowedCount.Add(1)
-}
-
-// IncDenied atomically increments both the total request counter and the denied counter.
-// Thread-safe and lock-free.
-func (m *Metrics) IncDenied() {
-	m.totalRequests.Add(1)
-	m.deniedCount.Add(1)
-}
-
-// IncErrors atomically increments the error counter.
-// Thread-safe and lock-free.
-func (m *Metrics) IncErrors() {
-	m.errorCount.Add(1)
-}
-
-// RecordLatency atomically adds the request duration to the total latency accumulator.
-// Thread-safe and lock-free.
-func (m *Metrics) RecordLatency(duration time.Duration) {
-	m.totalLatencyNs.Add(uint64(duration.Nanoseconds()))
-}
-
-// Stats represents a snapshot of service metrics at a point in time.
-// All rate calculations are derived from the counter values and uptime.
-type Stats struct {
-	TotalRequests  uint64  `json:"total_requests"`   // Total requests processed
-	AllowedCount   uint64  `json:"allowed_count"`    // Requests allowed
-	DeniedCount    uint64  `json:"denied_count"`     // Requests denied
-	ErrorCount     uint64  `json:"error_count"`      // Errors encountered
-	AllowRate      float64 `json:"allow_rate"`       // Percentage of requests allowed (0-100)
-	DenyRate       float64 `json:"deny_rate"`        // Percentage of requests denied (0-100)
-	AvgLatencyMs   float64 `json:"avg_latency_ms"`   // Average request latency in milliseconds
-	UptimeSeconds  int64   `json:"uptime_seconds"`   // Service uptime in seconds
-	RequestsPerSec float64 `json:"requests_per_sec"` // Average requests per second
-}
-
-// GetStats returns a snapshot of current metrics with calculated rates.
-// This method takes a read lock briefly to access the start time but reads
-// all counters atomically without holding locks.
-func (m *Metrics) GetStats() *Stats {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	total := m.totalRequests.Load()
-	allowed := m.allowedCount.Load()
-	denied := m.deniedCount.Load()
-	errors := m.errorCount.Load()
-	totalLatency := m.totalLatencyNs.Load()
-
-	uptime := time.Since(m.startTime)
-	uptimeSeconds := int64(uptime.Seconds())
-
-	stats := &Stats{
-		TotalRequests: total,
-		AllowedCount:  allowed,
-		DeniedCount:   denied,
-		ErrorCount:    errors,
-		UptimeSeconds: uptimeSeconds,
+	m := &Metrics{
+		reg: prometheus.NewRegistry(),
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_requests_total",
+			Help: "Authorization decisions returned to Envoy, by decision and reason.",
+		}, []string{"decision", "reason"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "authz_request_duration_seconds",
+			Help:    "Authorization request handling latency (Envoy-facing), by decision.",
+			Buckets: latencyBuckets,
+		}, []string{"decision"}),
+		panics: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "authz_panics_total",
+			Help: "Total recovered panics in HTTP handlers.",
+		}),
+		wafResults: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "waf_requests_total",
+			Help: "WAF outcomes: allow, deny, error, shed, circuit_open.",
+		}, []string{"result"}),
+		wafDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "waf_request_duration_seconds",
+			Help:    "WAF call latency (authz-service to WAF), by result.",
+			Buckets: latencyBuckets,
+		}, []string{"result"}),
 	}
 
-	// Calculate rates
-	if total > 0 {
-		stats.AllowRate = float64(allowed) / float64(total) * 100
-		stats.DenyRate = float64(denied) / float64(total) * 100
-		stats.AvgLatencyMs = float64(totalLatency) / float64(total) / 1e6 // ns to ms
-	}
-
-	// Calculate requests per second
-	if uptimeSeconds > 0 {
-		stats.RequestsPerSec = float64(total) / float64(uptimeSeconds)
-	}
-
-	return stats
+	m.reg.MustRegister(
+		m.requests, m.duration, m.panics, m.wafResults, m.wafDuration,
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	return m
 }
 
-// Reset resets all metrics (useful for testing)
-func (m *Metrics) Reset() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// RecordDecision records the final verdict returned to Envoy and its latency.
+// reason is a low-cardinality category (e.g. "allow_all", "waf_deny").
+func (m *Metrics) RecordDecision(allowed bool, reason string, d time.Duration) {
+	decision := "deny"
+	if allowed {
+		decision = "allow"
+	}
+	m.requests.WithLabelValues(decision, reason).Inc()
+	m.duration.WithLabelValues(decision).Observe(d.Seconds())
+}
 
-	m.totalRequests.Store(0)
-	m.allowedCount.Store(0)
-	m.deniedCount.Store(0)
-	m.errorCount.Store(0)
-	m.totalLatencyNs.Store(0)
-	m.startTime = time.Now()
+// IncWAFResult counts a WAF outcome (one of the WAF* constants).
+func (m *Metrics) IncWAFResult(result string) {
+	m.wafResults.WithLabelValues(result).Inc()
+}
+
+// ObserveWAFLatency records the latency of a WAF call that actually reached the
+// WAF (allow/deny/error) — not shed/circuit_open, which never call out.
+func (m *Metrics) ObserveWAFLatency(result string, d time.Duration) {
+	m.wafDuration.WithLabelValues(result).Observe(d.Seconds())
+}
+
+// IncPanic counts a recovered handler panic.
+func (m *Metrics) IncPanic() {
+	m.panics.Inc()
+}
+
+// WAFProvider exposes live WAF client state for gauges.
+type WAFProvider interface {
+	Inflight() int64
+	BreakerStateValue() float64
+}
+
+// BindWAF registers gauges that read live WAF client state. Call once, after the
+// WAF client is created and only when the WAF is enabled.
+func (m *Metrics) BindWAF(p WAFProvider) {
+	m.reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "waf_inflight_requests",
+		Help: "In-flight WAF calls.",
+	}, func() float64 { return float64(p.Inflight()) }))
+	m.reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "waf_circuit_breaker_state",
+		Help: "WAF circuit breaker state: 0 closed, 1 half-open, 2 open.",
+	}, p.BreakerStateValue))
+}
+
+// Handler returns the Prometheus exposition handler for /metrics.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
 }

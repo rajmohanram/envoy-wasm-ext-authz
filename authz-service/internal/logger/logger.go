@@ -8,6 +8,7 @@
 //   - Graceful log flushing on shutdown
 //
 // Environment Variables:
+//   - LOG_FORMAT: "json" (structured) or "console" (text) - default: console
 //   - LOG_ASYNC: Enable async logging (default: true)
 //   - LOG_BUFFER_SIZE: Async buffer size 100-10000 (default: 5000)
 //   - LOG_DROP_ON_OVERFLOW: Drop oldest logs when buffer full (default: true)
@@ -83,30 +84,37 @@ func New(levelStr string) *Logger {
 		bufferSize = 10000
 	}
 
+	// Output format: "json" for structured machine-parseable logs (recommended
+	// for production log aggregation), "console" for human-readable text (default).
+	format := strings.ToLower(utils.GetString("LOG_FORMAT", "console"))
+
+	// dest is where formatted log events are written. In json mode zerolog emits
+	// JSON directly to stdout; in console mode it is reformatted to text first.
+	var dest io.Writer = os.Stdout
+	if format != "json" {
+		dest = createConsoleWriter(os.Stdout)
+	}
+
 	var writer io.Writer
 	var diodeWriter io.WriteCloser
 
 	if asyncEnabled {
-		// Create async diode writer with console output
-		consoleWriter := createConsoleWriter(os.Stdout)
-
-		// Create diode writer (lock-free ring buffer)
+		// Create diode writer (lock-free ring buffer) in front of dest.
 		if dropOnOverflow {
 			// Drop oldest logs when buffer is full (recommended for production)
-			diodeWriter = diode.NewWriter(consoleWriter, bufferSize, 0, func(missed int) {
+			diodeWriter = diode.NewWriter(dest, bufferSize, 0, func(missed int) {
 				fmt.Fprintf(os.Stderr, "Logger dropped %d messages due to full buffer\n", missed)
 			})
 		} else {
 			// Block when buffer is full (not recommended - can cause backpressure)
-			diodeWriter = diode.NewWriter(consoleWriter, bufferSize, 10*time.Millisecond, func(missed int) {
+			diodeWriter = diode.NewWriter(dest, bufferSize, 10*time.Millisecond, func(missed int) {
 				// Should never be called in blocking mode
 			})
 		}
 		writer = diodeWriter
 	} else {
-		// Sync mode - direct console output
-		consoleWriter := createConsoleWriter(os.Stdout)
-		writer = consoleWriter
+		// Sync mode - direct output
+		writer = dest
 		diodeWriter = nil
 	}
 

@@ -87,10 +87,36 @@ func (h *AuthzHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	allowed, reason := h.authorize(r)
 	h.sendAuthzResponse(w, allowed, reason)
 	dur := time.Since(start)
-	h.recordMetrics(allowed, dur)
+	h.metrics.RecordDecision(allowed, metricReason(allowed, reason), dur)
 
 	// Access logging (denials by default; see logDecision).
 	h.logDecision(r, allowed, reason, dur)
+}
+
+// metricReason maps a decision reason string to a low-cardinality metric label.
+func metricReason(allowed bool, reason string) string {
+	switch {
+	case strings.HasPrefix(reason, "Allow-all"):
+		return "allow_all"
+	case strings.HasPrefix(reason, "WAF not enabled"):
+		return "waf_disabled"
+	case strings.Contains(reason, "circuit open"):
+		return "waf_circuit_open"
+	case strings.HasPrefix(reason, "WAF overloaded"):
+		return "waf_overloaded"
+	case strings.HasPrefix(reason, "WAF unavailable"):
+		return "waf_unavailable"
+	case strings.HasPrefix(reason, "WAF decision"):
+		if allowed {
+			return "waf_allow"
+		}
+		return "waf_deny"
+	default:
+		if allowed {
+			return "allow"
+		}
+		return "deny"
+	}
 }
 
 // logDecision emits a single access-log line per request. To keep high-RPS,
@@ -137,16 +163,6 @@ func (h *AuthzHandler) authorize(r *http.Request) (allowed bool, reason string) 
 	}
 
 	return h.callWAF(r)
-}
-
-// recordMetrics updates metrics based on the authorization result
-func (h *AuthzHandler) recordMetrics(allowed bool, duration time.Duration) {
-	if allowed {
-		h.metrics.IncAllowed()
-	} else {
-		h.metrics.IncDenied()
-	}
-	h.metrics.RecordLatency(duration)
 }
 
 // logHeaders logs request headers with sensitive values masked
@@ -223,14 +239,12 @@ func (h *AuthzHandler) sendAuthzResponse(w http.ResponseWriter, allowed bool, re
 	if cached, ok := responseCache[reason]; ok {
 		if _, err := w.Write(cached); err != nil {
 			h.logger.Error("Failed to write response: %v", err)
-			h.metrics.IncErrors()
 		}
 		return
 	}
 
 	if err := json.NewEncoder(w).Encode(types.AuthzResponse{Allowed: allowed, Reason: reason}); err != nil {
 		h.logger.Error("Failed to encode response: %v", err)
-		h.metrics.IncErrors()
 	}
 }
 
@@ -244,8 +258,21 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 
 	h.logger.Debug("Forwarding request to WAF: %s %s", r.Method, r.URL.Path)
 
+	start := time.Now()
 	status, err := h.wafClient.Decide(r)
+	elapsed := time.Since(start)
 	if err != nil {
+		// Record the resilience outcome. shed/circuit_open never reached the WAF,
+		// so only "error" contributes to the WAF latency histogram.
+		switch {
+		case errors.Is(err, waf.ErrOverloaded):
+			h.metrics.IncWAFResult(metrics.WAFShed)
+		case errors.Is(err, waf.ErrCircuitOpen):
+			h.metrics.IncWAFResult(metrics.WAFCircuitOpen)
+		default:
+			h.metrics.IncWAFResult(metrics.WAFError)
+			h.metrics.ObserveWAFLatency(metrics.WAFError, elapsed)
+		}
 		// The verdict follows the fail-open/closed posture; only the reason text
 		// distinguishes why the WAF was not consulted. Logged at Debug to avoid
 		// flooding under a WAF outage (breaker state changes are logged once).
@@ -254,6 +281,13 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 	}
 
 	allowed := waf.IsAllowed(status)
+	result := metrics.WAFDeny
+	if allowed {
+		result = metrics.WAFAllow
+	}
+	h.metrics.IncWAFResult(result)
+	h.metrics.ObserveWAFLatency(result, elapsed)
+
 	h.logger.Debug("WAF decision: status=%d allowed=%t", status, allowed)
 	return allowed, fmt.Sprintf("WAF decision: %d", status)
 }
@@ -324,32 +358,6 @@ func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"timestamp": time.Now().Unix(),
 		"service":   "grpc-authz-service",
 	})
-}
-
-// MetricsHandler handles metrics requests
-type MetricsHandler struct {
-	metrics *metrics.Metrics
-	logger  *logger.Logger
-}
-
-// NewMetricsHandler creates a new metrics handler
-func NewMetricsHandler(m *metrics.Metrics, log *logger.Logger) *MetricsHandler {
-	return &MetricsHandler{
-		metrics: m,
-		logger:  log,
-	}
-}
-
-// ServeHTTP implements http.Handler
-func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	stats := h.metrics.GetStats()
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	if err := json.NewEncoder(w).Encode(stats); err != nil {
-		h.logger.Error("Failed to encode metrics response: %v", err)
-	}
 }
 
 // DescriptorHandler serves proto descriptors

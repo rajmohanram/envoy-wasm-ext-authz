@@ -112,11 +112,12 @@ func TestAuthzHandlerMetrics(t *testing.T) {
 		handler.ServeHTTP(w, req)
 	}
 
-	stats := m.GetStats()
-
-	// Should have 5 allowed requests
-	if stats.AllowedCount != 5 {
-		t.Errorf("Expected 5 allowed requests, got %d", stats.AllowedCount)
+	// Scrape the Prometheus exposition and assert the allow counter.
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	want := `authz_requests_total{decision="allow",reason="allow_all"} 5`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("expected metric %q in exposition, got:\n%s", want, rec.Body.String())
 	}
 }
 
@@ -144,39 +145,6 @@ func TestHealthHandler(t *testing.T) {
 	// Should have status field
 	if resp["status"] != "healthy" {
 		t.Errorf("Expected status 'healthy', got %v", resp["status"])
-	}
-}
-
-// TestMetricsHandler verifies metrics endpoint
-func TestMetricsHandler(t *testing.T) {
-	log := logger.New("error")
-	m := metrics.New()
-
-	// Add some data
-	m.IncAllowed()
-	m.IncDenied()
-
-	handler := NewMetricsHandler(m, log)
-
-	req := httptest.NewRequest("GET", "/metrics", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	// Should return 200
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", w.Code)
-	}
-
-	// Parse response
-	var stats metrics.Stats
-	if err := json.NewDecoder(w.Body).Decode(&stats); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-
-	// Should have metrics
-	if stats.TotalRequests != 2 {
-		t.Errorf("Expected 2 total requests, got %d", stats.TotalRequests)
 	}
 }
 

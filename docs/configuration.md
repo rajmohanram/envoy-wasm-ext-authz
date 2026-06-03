@@ -16,7 +16,7 @@ values fall back to the defaults below).
 | `READ_TIMEOUT`        | `10`                       | HTTP read timeout (seconds).                                                                  |
 | `WRITE_TIMEOUT`       | `10`                       | HTTP write timeout (seconds).                                                                 |
 | `SHUTDOWN_TIMEOUT`    | `15`                       | Graceful shutdown timeout (seconds).                                                          |
-| `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics`.                                                                        |
+| `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics` in **Prometheus exposition format** (see authz-service docs).          |
 | `FAIL_OPEN`           | `true`                     | `true` = allow all; `false` = delegate decision to the WAF.                                   |
 | `ACCESS_LOG`          | `deny`                     | Which decisions to log: `deny` (denials only), `all` (every decision), `off` (none).         |
 | `WAF_ENABLED`         | `false`                    | Enable WAF integration. With `FAIL_OPEN=false` **and** this `false`, all requests are denied. |
@@ -38,6 +38,16 @@ Not in the `Config` struct but read directly in `main.go`:
 | `TLS_CERT_FILE`   | Optional  | TLS certificate. If set with `TLS_KEY_FILE`, both servers serve HTTPS (HTTP/2); otherwise plain HTTP.                                           |
 | `TLS_KEY_FILE`    | Optional  | TLS private key (paired with `TLS_CERT_FILE`).                                                                                                  |
 | `PPROF_ADDR`      | Optional  | If set (e.g. `127.0.0.1:6060`), starts a `net/http/pprof` profiling listener on that address. Bind to localhost — never expose it publicly.      |
+
+### Logging
+
+Read directly by the logger:
+
+- **`LOG_FORMAT`** — `json` (structured, recommended for production log
+  aggregation) or `console` (human-readable text, default).
+- **`LOG_ASYNC`** (default `true`), **`LOG_BUFFER_SIZE`** (default `5000`),
+  **`LOG_DROP_ON_OVERFLOW`** (default `true`) — async ring-buffer logging.
+- Access logging is controlled by `ACCESS_LOG` (above): denials only by default.
 
 ### Go runtime tuning (containers)
 

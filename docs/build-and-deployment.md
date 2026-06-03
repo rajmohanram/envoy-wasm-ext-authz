@@ -4,7 +4,7 @@
 
 | Tool                                   | For                   | Notes                               |
 | -------------------------------------- | --------------------- | ----------------------------------- |
-| Go 1.26                                | authz-service         | Small dep set (`zerolog`, `automaxprocs`, `gobreaker`, `x/sync`). |
+| Go 1.26                                | authz-service         | Small dep set (`zerolog`, `automaxprocs`, `gobreaker`, `x/sync`, `prometheus/client_golang`). |
 | Rust (stable) + `wasm32-wasip1` target | wasm-plugin           | `rustup target add wasm32-wasip1`.  |
 | Docker (+ Buildx)                      | container images      | Multi-arch builds (amd64/arm64).    |
 | `protoc`                               | descriptor generation | Produces the `.pb` descriptor set.  |
