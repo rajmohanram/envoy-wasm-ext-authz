@@ -8,10 +8,17 @@
 // (bounded) so the keep-alive connection can be reused. It is allocation-light
 // on the hot path and propagates the inbound request context so that a cancelled
 // client (e.g. an aborted gRPC stream) cancels the upstream WAF call.
+//
+// Resilience: an optional bounded semaphore sheds load when too many WAF calls
+// are in flight, and an optional circuit breaker short-circuits to the caller's
+// fallback decision when the WAF is failing (instead of every request waiting
+// out the full timeout).
 package waf
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +28,8 @@ import (
 	"time"
 
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/logger"
+	"github.com/sony/gobreaker/v2"
+	"golang.org/x/sync/semaphore"
 )
 
 // maxWAFResponseDrain bounds how much of the WAF response body we read before
@@ -28,6 +37,16 @@ import (
 // lets the connection return to the keep-alive pool, while the cap prevents an
 // oversized body from tying up the goroutine or being a DoS vector.
 const maxWAFResponseDrain = 4 << 10 // 4 KiB
+
+// Sentinel errors so callers can distinguish *why* the WAF was not consulted and
+// log an accurate reason. The verdict (allow/deny) is still the caller's
+// fail-open/closed decision in every case.
+var (
+	// ErrOverloaded is returned when the in-flight concurrency limit is reached.
+	ErrOverloaded = errors.New("waf: concurrency limit reached")
+	// ErrCircuitOpen is returned when the circuit breaker is open (WAF failing).
+	ErrCircuitOpen = errors.New("waf: circuit breaker open")
+)
 
 // hopByHopHeaders are connection-scoped headers that must not be forwarded to
 // the WAF (mirrors net/http/httputil's reverse-proxy behavior for parity).
@@ -43,36 +62,94 @@ var hopByHopHeaders = []string{
 	"Upgrade",
 }
 
+// BreakerConfig configures the WAF circuit breaker.
+type BreakerConfig struct {
+	Enabled     bool          // Enable the circuit breaker
+	MaxFailures uint32        // Consecutive failures before the breaker opens
+	OpenTimeout time.Duration // How long to stay open before probing (half-open)
+}
+
+// Config configures the WAF client.
+type Config struct {
+	URL            string        // WAF base URL (e.g. "https://waf-service:8443")
+	Timeout        time.Duration // Per-call timeout
+	SkipVerify     bool          // Skip TLS verification (development only)
+	MaxConcurrency int64         // Max in-flight WAF calls (0 = unbounded)
+	Breaker        BreakerConfig
+}
+
 // Client forwards authorization requests to a WAF service.
 type Client struct {
 	httpClient *http.Client
-	baseURL    *url.URL // parsed WAF base URL (nil if WAF_URL was invalid)
+	baseURL    *url.URL // parsed WAF base URL (nil if URL was invalid)
 	logger     *logger.Logger
+	sem        *semaphore.Weighted            // nil when MaxConcurrency <= 0
+	breaker    *gobreaker.CircuitBreaker[int] // nil when the breaker is disabled
 }
 
-// NewClient creates a WAF client with a tuned, connection-pooling transport.
-//
-//   - wafURL:     base URL of the WAF service (e.g. "https://waf-service:8443")
-//   - timeout:    overall per-call timeout
-//   - skipVerify: skip TLS verification (development only)
-//   - log:        logger for operational messages
-func NewClient(wafURL string, timeout time.Duration, skipVerify bool, log *logger.Logger) *Client {
-	baseURL, err := url.Parse(wafURL)
+// NewClient creates a WAF client with a tuned, connection-pooling transport and
+// optional concurrency limiting and circuit breaking.
+func NewClient(cfg Config, log *logger.Logger) *Client {
+	baseURL, err := url.Parse(cfg.URL)
 	if err != nil {
-		// Keep behavior resilient: return a client whose Decide() reports the
-		// misconfiguration per call rather than failing service startup.
-		log.Error("Invalid WAF URL %q: %v", wafURL, err)
+		// Keep behavior resilient: report the misconfiguration per call rather
+		// than failing service startup.
+		log.Error("Invalid WAF URL %q: %v", cfg.URL, err)
 		baseURL = nil
 	}
 
-	return &Client{
+	c := &Client{
 		httpClient: &http.Client{
-			Transport: createTransport(skipVerify, timeout),
-			Timeout:   timeout,
+			Transport: createTransport(cfg.SkipVerify, cfg.Timeout),
+			Timeout:   cfg.Timeout,
 		},
 		baseURL: baseURL,
 		logger:  log,
 	}
+
+	if cfg.MaxConcurrency > 0 {
+		c.sem = semaphore.NewWeighted(cfg.MaxConcurrency)
+		log.Info("WAF concurrency limit: %d", cfg.MaxConcurrency)
+	}
+
+	if cfg.Breaker.Enabled {
+		c.breaker = newBreaker(cfg.Breaker, log)
+		log.Info("WAF circuit breaker enabled (failures=%d, open=%s)",
+			cfg.Breaker.MaxFailures, cfg.Breaker.OpenTimeout)
+	}
+
+	return c
+}
+
+// newBreaker builds the gobreaker instance. Only transport-level failures count
+// against the breaker — a WAF 4xx/5xx is a valid deny verdict (Decide returns it
+// with a nil error), and a caller cancellation is not the WAF's fault.
+func newBreaker(cfg BreakerConfig, log *logger.Logger) *gobreaker.CircuitBreaker[int] {
+	maxFailures := cfg.MaxFailures
+	if maxFailures == 0 {
+		maxFailures = 5
+	}
+	return gobreaker.NewCircuitBreaker[int](gobreaker.Settings{
+		Name:        "waf",
+		MaxRequests: 1, // allow a single probe while half-open
+		Timeout:     cfg.OpenTimeout,
+		ReadyToTrip: func(counts gobreaker.Counts) bool {
+			return counts.ConsecutiveFailures >= maxFailures
+		},
+		IsSuccessful: func(err error) bool {
+			// A cancelled caller should not be counted as a WAF failure.
+			return err == nil || errors.Is(err, context.Canceled)
+		},
+		OnStateChange: func(name string, from, to gobreaker.State) {
+			if to == gobreaker.StateOpen {
+				log.Warn("WAF circuit breaker OPEN (WAF failing) — short-circuiting to fallback")
+			} else if to == gobreaker.StateClosed {
+				log.Info("WAF circuit breaker CLOSED (WAF recovered)")
+			} else {
+				log.Info("WAF circuit breaker %s -> %s", from, to)
+			}
+		},
+	})
 }
 
 // createTransport builds an HTTP/1.1 transport tuned for high-RPS authz traffic
@@ -108,10 +185,41 @@ func createTransport(skipVerify bool, timeout time.Duration) *http.Transport {
 }
 
 // Decide forwards r to the WAF and returns the WAF's HTTP status code. The
-// caller maps the status to a verdict via IsAllowed. The request body is
-// streamed (not buffered), the inbound context is propagated, and only the
-// status is read — the body is drained (bounded) and closed for reuse.
+// caller maps the status to a verdict via IsAllowed. Concurrency limiting (fast
+// shed via ErrOverloaded) and circuit breaking (fast fallback via
+// ErrCircuitOpen) are applied when configured.
 func (c *Client) Decide(r *http.Request) (int, error) {
+	if c.sem != nil {
+		// Non-blocking acquire: shed immediately rather than queueing under load.
+		if !c.sem.TryAcquire(1) {
+			return 0, ErrOverloaded
+		}
+		defer c.sem.Release(1)
+	}
+
+	if c.breaker == nil {
+		return c.do(r)
+	}
+
+	status, err := c.breaker.Execute(func() (int, error) {
+		return c.do(r)
+	})
+	if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
+		return 0, ErrCircuitOpen
+	}
+	return status, err
+}
+
+// Ready reports whether the WAF path is currently healthy: true when there is no
+// breaker or the breaker is not open. Used by the readiness probe.
+func (c *Client) Ready() bool {
+	return c.breaker == nil || c.breaker.State() != gobreaker.StateOpen
+}
+
+// do performs the actual WAF HTTP call and returns its status code. Any HTTP
+// response (including 4xx/5xx) is a successful interaction (nil error); only
+// transport-level failures return an error.
+func (c *Client) do(r *http.Request) (int, error) {
 	if c.baseURL == nil {
 		return 0, fmt.Errorf("waf: client not configured (invalid WAF_URL)")
 	}
@@ -165,7 +273,7 @@ func clientAuthority(r *http.Request) string {
 }
 
 // stripPseudoHeaders removes HTTP/2 pseudo-headers, which are invalid over
-// HTTP/1.1 to the WAF. The :authority -> Host mapping is handled in Decide.
+// HTTP/1.1 to the WAF. The :authority -> Host mapping is handled in do.
 func stripPseudoHeaders(h http.Header) {
 	h.Del(":authority")
 	h.Del(":method")

@@ -80,12 +80,17 @@ func main() {
 	// Initialize WAF client if enabled
 	var wafClient *waf.Client
 	if cfg.WAFEnabled {
-		wafClient = waf.NewClient(
-			cfg.WAFURL,
-			time.Duration(cfg.WAFTimeout)*time.Second,
-			cfg.WAFTLSSkipVerify,
-			log,
-		)
+		wafClient = waf.NewClient(waf.Config{
+			URL:            cfg.WAFURL,
+			Timeout:        time.Duration(cfg.WAFTimeout) * time.Second,
+			SkipVerify:     cfg.WAFTLSSkipVerify,
+			MaxConcurrency: cfg.WAFMaxConcurrency,
+			Breaker: waf.BreakerConfig{
+				Enabled:     cfg.WAFBreakerEnabled,
+				MaxFailures: uint32(cfg.WAFBreakerFailures),
+				OpenTimeout: time.Duration(cfg.WAFBreakerOpenSecs) * time.Second,
+			},
+		}, log)
 		log.Info("WAF integration enabled: %s (timeout: %ds)", cfg.WAFURL, cfg.WAFTimeout)
 	} else {
 		log.Info("WAF integration disabled")
@@ -119,11 +124,23 @@ func main() {
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
 	wafProxyHandler := handlers.NewWafProxyHandler(log)
 
+	// Readiness reflects whether correct decisions can be made: in fail-closed
+	// mode, report not-ready while the WAF circuit breaker is open so traffic is
+	// routed away from a node that can currently only deny.
+	readinessHandler := handlers.NewReadinessHandler(log, func() (bool, string) {
+		if !cfg.FailOpen && wafClient != nil && !wafClient.Ready() {
+			return false, "WAF circuit breaker open"
+		}
+		return true, ""
+	})
+
 	// Setup HTTP server with reverse proxy pattern
 	mux := http.NewServeMux()
 
 	// Utility endpoints (fixed paths)
-	mux.Handle("/health", healthHandler)
+	mux.Handle("/health", healthHandler)          // liveness alias (backward compatible)
+	mux.Handle("/health/live", healthHandler)     // liveness: process is up
+	mux.Handle("/health/ready", readinessHandler) // readiness: can serve correct decisions
 	mux.Handle("/descriptors", descriptorHandler)
 	mux.Handle("/descriptors/", descriptorHandler)
 

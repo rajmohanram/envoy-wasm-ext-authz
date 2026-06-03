@@ -6,6 +6,7 @@ package handlers
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/descriptors"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/logger"
@@ -187,6 +188,10 @@ func buildResponseCache() map[string][]byte {
 		{Allowed: false, Reason: "WAF not enabled (fail_open=false)"},
 		{Allowed: true, Reason: "WAF unavailable (fail-open)"},
 		{Allowed: false, Reason: "WAF unavailable (fail-closed)"},
+		{Allowed: true, Reason: "WAF overloaded (fail-open)"},
+		{Allowed: false, Reason: "WAF overloaded (fail-closed)"},
+		{Allowed: true, Reason: "WAF unavailable (circuit open, fail-open)"},
+		{Allowed: false, Reason: "WAF unavailable (circuit open, fail-closed)"},
 	}
 	// Pre-cache common WAF status decisions (e.g. "WAF decision: 200"), which
 	// are the hot responses when a WAF is enabled.
@@ -241,16 +246,33 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 
 	status, err := h.wafClient.Decide(r)
 	if err != nil {
-		h.logger.Error("WAF call failed: %v", err)
-		if h.failOpen {
-			return true, "WAF unavailable (fail-open)"
-		}
-		return false, "WAF unavailable (fail-closed)"
+		// The verdict follows the fail-open/closed posture; only the reason text
+		// distinguishes why the WAF was not consulted. Logged at Debug to avoid
+		// flooding under a WAF outage (breaker state changes are logged once).
+		h.logger.Debug("WAF call did not complete: %v", err)
+		return h.failOpen, wafFallbackReason(h.failOpen, err)
 	}
 
 	allowed := waf.IsAllowed(status)
 	h.logger.Debug("WAF decision: status=%d allowed=%t", status, allowed)
 	return allowed, fmt.Sprintf("WAF decision: %d", status)
+}
+
+// wafFallbackReason builds the decision reason when the WAF could not return a
+// verdict, distinguishing overload and circuit-open from a generic failure.
+func wafFallbackReason(failOpen bool, err error) string {
+	posture := "fail-closed"
+	if failOpen {
+		posture = "fail-open"
+	}
+	switch {
+	case errors.Is(err, waf.ErrOverloaded):
+		return "WAF overloaded (" + posture + ")"
+	case errors.Is(err, waf.ErrCircuitOpen):
+		return "WAF unavailable (circuit open, " + posture + ")"
+	default:
+		return "WAF unavailable (" + posture + ")"
+	}
 }
 
 // appendClientIPToXFF adds the client IP from RemoteAddr to X-Forwarded-For header

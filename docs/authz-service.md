@@ -1,8 +1,9 @@
 # authz-service (Go) — Implementation Details
 
 A small, dependency-light HTTP service (Go 1.26; runtime deps are `zerolog` for
-logging and `automaxprocs` for container CPU-quota awareness) that acts as the
-control + decision plane for the WASM filter. It:
+logging, `automaxprocs` for container CPU-quota awareness, `gobreaker` for the
+WAF circuit breaker, and `golang.org/x/sync` for the concurrency limiter) that
+acts as the control + decision plane for the WASM filter. It:
 
 1. **Serves Protobuf descriptors** to the plugin (`/descriptors`).
 2. **Renders allow/deny decisions** on `/authorize` — either fail-open
@@ -60,10 +61,19 @@ else:                         → callWAF(request)   # status code decides
 ```
 
 `callWAF` appends the caller IP to the `X-Forwarded-For` chain
-(client → envoy → authz → waf), then **streams** the request to the WAF via a
-zero-copy reverse proxy, capturing the WAF's HTTP status code. `waf.IsAllowed(status)`
-maps that to allow/deny. If the WAF call errors, it falls back to the service's
-own `failOpen` flag.
+(client → envoy → authz → waf), then forwards the request to the WAF via
+`waf.Client.Decide`: the body is **streamed** (not buffered), only the status
+code is read (the response body is drained, bounded, for keep-alive reuse), and
+the inbound request **context is propagated** so a cancelled caller cancels the
+WAF call. `waf.IsAllowed(status)` maps the status to allow/deny.
+
+**Resilience (`waf.Client`):** an optional concurrency limiter
+(`WAF_MAX_CONCURRENCY`) sheds load fast when saturated, and a circuit breaker
+(`WAF_BREAKER_*`, `gobreaker`) short-circuits to the fallback when the WAF is
+failing — instead of every request waiting out the timeout. In all
+not-consulted cases (overloaded, circuit-open, transport error) the verdict
+follows the `failOpen` posture; only the reason text differs. A WAF 4xx/5xx is a
+valid **deny** verdict, not a breaker failure — only transport failures trip it.
 
 Response shape (`types.AuthzResponse`, always HTTP 200):
 
@@ -71,9 +81,11 @@ Response shape (`types.AuthzResponse`, always HTTP 200):
 { "allowed": true, "reason": "Allow-all mode (fail_open=true)" }
 ```
 
-Every decision records metrics (allowed/denied + latency) and is logged with the
-client IP chain. Headers are logged only when debug is enabled, with sensitive
-headers masked.
+Fixed-text decisions are served from a pre-marshaled response cache (byte-identical
+output, no per-request JSON encoding). Every decision records metrics
+(allowed/denied + latency). Access logging is consolidated to one line and
+**logs denials only by default** (`ACCESS_LOG=deny|all|off`); headers are logged
+only at debug level, with sensitive headers masked.
 
 ## The `/descriptors` endpoints (`DescriptorHandler`)
 
@@ -88,7 +100,13 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
 
 ## Health & metrics
 
-- `GET /health` → `{ "status": "healthy", "timestamp": <unix>, "service": "grpc-authz-service" }`.
+- `GET /health` → liveness alias (backward compatible) →
+  `{ "status": "healthy", "timestamp": <unix>, "service": "grpc-authz-service" }`.
+- `GET /health/live` → **liveness** (process is up; always 200).
+- `GET /health/ready` → **readiness** (200 `{"status":"ready"}` / 503
+  `{"status":"not_ready",...}`). In fail-closed mode it reports not-ready while
+  the WAF circuit breaker is open, so orchestrators route traffic away from a
+  node that can currently only deny. Use this for the k8s readiness probe.
 - `GET /metrics` (only when `ENABLE_METRICS=true`) → atomic-counter snapshot:
   total requests, allowed/denied/error counts, allow/deny rate, average latency,
   uptime, requests/sec. Counters are atomic to avoid lock contention on the hot

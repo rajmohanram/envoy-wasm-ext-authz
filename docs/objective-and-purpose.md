@@ -52,7 +52,7 @@ not by rebuilding the plugin.
 | **Safe by default**        | `fail_open=true` is the default; fail-closed requires explicit, validated config (`authz_enabled=true` + a descriptor path).                   |
 | **Resilient loading**      | Descriptor fetch uses retries with exponential backoff; failure behavior depends on the fail-open/closed mode.                                 |
 | **DOS-hardened**           | Hard limits on body size (16 MB), authz request (256 KB) / response (64 KB), recursion depth (32), array items (1000), path/name lengths.      |
-| **Small footprint**        | WASM built with `opt-level="z"`, LTO, single codegen unit, stripped symbols (~0.5 MB). Go service has a small dep set (`zerolog`, `automaxprocs`). |
+| **Small footprint**        | WASM built with `opt-level="z"`, LTO, single codegen unit, stripped symbols (~0.5 MB). Go service has a small dep set (`zerolog`, `automaxprocs`, `gobreaker`, `x/sync`). |
 | **KISS at the edge**       | Cross-cutting concerns (rate limiting, request IDs, TLS, routing) are delegated to Envoy; the Go service keeps only panic-recovery middleware. |
 
 ## Primary use cases

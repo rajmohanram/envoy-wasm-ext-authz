@@ -4,7 +4,9 @@ go 1.26
 
 require (
 	github.com/rs/zerolog v1.34.0
+	github.com/sony/gobreaker/v2 v2.4.0
 	go.uber.org/automaxprocs v1.6.0
+	golang.org/x/sync v0.20.0
 )
 
 require (

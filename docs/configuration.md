@@ -23,6 +23,10 @@ values fall back to the defaults below).
 | `WAF_URL`             | `https://waf-service:8443` | WAF service base URL.                                                                         |
 | `WAF_TIMEOUT`         | `5`                        | WAF request timeout (seconds).                                                                |
 | `WAF_TLS_SKIP_VERIFY` | `false`                    | Skip WAF TLS verification — **dev only**, insecure.                                           |
+| `WAF_MAX_CONCURRENCY` | `0`                        | Max in-flight WAF calls (`0` = unbounded). When reached, requests shed fast to the fail-open/closed verdict. |
+| `WAF_BREAKER_ENABLED` | `true`                     | Circuit-break a failing WAF: short-circuit to the fallback verdict instead of waiting out the timeout. |
+| `WAF_BREAKER_FAILURES`| `5`                        | Consecutive WAF failures before the breaker opens.                                            |
+| `WAF_BREAKER_OPEN_SECS` | `5`                      | Seconds the breaker stays open before a half-open probe.                                       |
 | `MAX_HEADER_BYTES`    | `1048576`                  | Max request header size in bytes (1 MiB). Caps header memory-exhaustion attacks.             |
 | `MAX_REQUEST_BODY_BYTES` | `4194304`               | Max request body size in bytes (4 MiB; `0` = unlimited). Far above the WASM 256 KiB cap.     |
 
