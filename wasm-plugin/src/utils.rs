@@ -1,0 +1,459 @@
+//! Utility functions for gRPC message processing and protobuf operations
+//!
+//! This module provides core utilities for:
+//! - gRPC path parsing and service/method extraction
+//! - Protobuf message type detection and descriptor lookup
+//! - Dynamic message to JSON conversion with security limits
+//! - Base64 encoding/decoding for descriptor configuration
+//! - HTTP annotation extraction from protobuf method options
+//! - PII filtering for debug logs
+//!
+//! # Security Features
+//!
+//! All functions implement comprehensive input validation:
+//! - Path length limits (MAX_PATH_LENGTH = 512 bytes)
+//! - Name length limits (MAX_NAME_LENGTH = 256 bytes)
+//! - Recursion depth limits (MAX_RECURSION_DEPTH = 32)
+//! - Array size limits (MAX_ARRAY_ITEMS = 1000)
+//! - Bytes field size limits (MAX_BYTES_FIELD_SIZE = 64KB)
+//! - Base64 input size limits (MAX_BASE64_INPUT = 1MB)
+//!
+//! # gRPC Method Type Detection
+//!
+//! The module automatically detects gRPC method types from descriptors:
+//! - Unary: Single request → single response
+//! - Server streaming: Single request → stream of responses
+//! - Client streaming: Stream of requests → single response
+//! - Bidirectional streaming: Stream of requests → stream of responses
+
+use crate::constants::{
+    GOOGLE_API_HTTP_EXTENSION, MAX_ARRAY_ITEMS, MAX_BASE64_INPUT, MAX_BYTES_FIELD_SIZE,
+    MAX_NAME_LENGTH, MAX_PATH_LENGTH, MAX_RECURSION_DEPTH,
+};
+use crate::types::GrpcMethodType;
+use base64::Engine;
+use log::debug;
+use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, ReflectMessage};
+
+// Extract service and method from gRPC path
+// Supports both formats:
+// - /package.ServiceName/MethodName -> "ServiceName/MethodName"
+// - /ServiceName/MethodName -> "ServiceName/MethodName"
+// Security: Validates input length and format
+pub fn extract_service_method(path: &str) -> String {
+    // Security: Validate path length to prevent overflow
+    if path.is_empty() || path.len() > MAX_PATH_LENGTH {
+        return "unknown".to_string();
+    }
+
+    let path = path.trim_start_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+
+    if parts.len() == 2 {
+        let method_name = parts[1];
+        let service_part = parts[0];
+
+        // Extract service name (handle both with and without package)
+        let service_name = if service_part.contains('.') {
+            // Format: package.ServiceName - extract ServiceName
+            let service_method_parts: Vec<&str> = service_part.rsplitn(2, '.').collect();
+            if service_method_parts.len() == 2 {
+                service_method_parts[0]
+            } else {
+                service_part
+            }
+        } else {
+            // Format: ServiceName (no package)
+            service_part
+        };
+
+        // Security: Validate component lengths
+        if method_name.len() <= MAX_NAME_LENGTH && service_name.len() <= MAX_NAME_LENGTH {
+            return format!("{}/{}", service_name, method_name);
+        }
+    }
+
+    "unknown".to_string()
+}
+
+// Detect gRPC method type from path
+pub fn detect_grpc_method_type(pool: &DescriptorPool, path: &str) -> Option<GrpcMethodType> {
+    let method_descriptor = find_grpc_method(pool, path)?;
+    Some(GrpcMethodType::from_method_descriptor(&method_descriptor))
+}
+
+// Auto-detect message types from gRPC path
+pub fn auto_detect_message_types(
+    pool: &DescriptorPool,
+    path: &str,
+) -> Option<(String, String, GrpcMethodType)> {
+    let method_descriptor = find_grpc_method(pool, path)?;
+
+    let request_type = method_descriptor.input().full_name().to_string();
+    let response_type = method_descriptor.output().full_name().to_string();
+    let method_type = GrpcMethodType::from_method_descriptor(&method_descriptor);
+
+    Some((request_type, response_type, method_type))
+}
+
+// Helper: Parse gRPC path into components (package, service, method)
+// Supports both formats:
+// - /packageName.ServiceName/MethodName (with package)
+// - /ServiceName/MethodName (without package, returns empty string for package)
+// Security: Validates and sanitizes path components
+fn parse_grpc_path(path: &str) -> Option<(&str, &str, &str)> {
+    // Security: Validate path length
+    if path.is_empty() || path.len() > MAX_PATH_LENGTH {
+        return None;
+    }
+
+    let path = path.trim_start_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+
+    if parts.len() != 2 {
+        return None;
+    }
+
+    let method_name = parts[1];
+    let service_part = parts[0];
+
+    // Check if service_part contains package (has a dot)
+    let (package_name, service_name) = if service_part.contains('.') {
+        // Format: package.ServiceName
+        let service_method_parts: Vec<&str> = service_part.rsplitn(2, '.').collect();
+        if service_method_parts.len() != 2 {
+            return None;
+        }
+        (service_method_parts[1], service_method_parts[0])
+    } else {
+        // Format: ServiceName (no package)
+        ("", service_part)
+    };
+
+    // Security: Validate component lengths
+    if method_name.len() > MAX_NAME_LENGTH
+        || service_name.len() > MAX_NAME_LENGTH
+        || package_name.len() > MAX_NAME_LENGTH
+    {
+        return None;
+    }
+
+    Some((package_name, service_name, method_name))
+}
+
+// Find method descriptor from gRPC path
+// Supports both formats:
+// - /packageName.ServiceName/MethodName (looks for "packageName.ServiceName")
+// - /ServiceName/MethodName (looks for any service ending with "ServiceName")
+pub fn find_grpc_method(pool: &DescriptorPool, path: &str) -> Option<MethodDescriptor> {
+    let (package_name, service_name, method_name) = parse_grpc_path(path)?;
+
+    // Search through all services to find matching service and method
+    if package_name.is_empty() {
+        // No package specified - try to find service by simple name
+        for service in pool.services() {
+            // Check if service full name ends with the service_name or matches exactly
+            if service.full_name() == service_name || service.name() == service_name {
+                // Found matching service, now look for method
+                if let Some(method) = service.methods().find(|m| m.name() == method_name) {
+                    return Some(method);
+                }
+            }
+        }
+        None
+    } else {
+        // Package specified - construct full service name and search
+        let full_service_name = format!("{}.{}", package_name, service_name);
+        pool.services()
+            .find(|service| service.full_name() == full_service_name)?
+            .methods()
+            .find(|method| method.name() == method_name)
+    }
+}
+
+// Base64 decoder for descriptor configuration
+// Security: Validates input and limits size to prevent DOS
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("Empty base64 input".to_string());
+    }
+
+    if input.len() > MAX_BASE64_INPUT {
+        return Err("Base64 input too large".to_string());
+    }
+
+    base64::engine::general_purpose::STANDARD
+        .decode(input)
+        .map_err(|_| "Invalid base64 encoding".to_string()) // Security: Don't leak detailed error
+}
+
+// Convert DynamicMessage to JSON value
+// Security: Limits recursion depth to prevent stack overflow
+pub fn dynamic_message_to_json(msg: &DynamicMessage) -> serde_json::Value {
+    dynamic_message_to_json_internal(msg, 0)
+}
+
+// Internal helper with recursion depth tracking
+fn dynamic_message_to_json_internal(msg: &DynamicMessage, depth: usize) -> serde_json::Value {
+    // Security: Prevent stack overflow from deeply nested messages
+    if depth >= MAX_RECURSION_DEPTH {
+        return serde_json::json!("max_depth_exceeded");
+    }
+
+    let mut map = serde_json::Map::new();
+
+    for field in msg.descriptor().fields() {
+        let field_name = field.name().to_string();
+        let value = msg.get_field(&field);
+
+        let json_value = match value.as_ref() {
+            prost_reflect::Value::Bool(b) => serde_json::Value::Bool(*b),
+            prost_reflect::Value::I32(i) => serde_json::Value::Number((*i).into()),
+            prost_reflect::Value::I64(i) => serde_json::Value::Number((*i).into()),
+            prost_reflect::Value::U32(u) => serde_json::Value::Number((*u).into()),
+            prost_reflect::Value::U64(u) => serde_json::Value::Number((*u).into()),
+            prost_reflect::Value::F32(f) => serde_json::json!(*f),
+            prost_reflect::Value::F64(f) => serde_json::json!(*f),
+            prost_reflect::Value::String(s) => serde_json::Value::String(s.to_string()),
+            prost_reflect::Value::Bytes(b) => {
+                // Security: Limit bytes field size in base64
+                if b.len() > MAX_BYTES_FIELD_SIZE {
+                    serde_json::Value::String("bytes_too_large".to_string())
+                } else {
+                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(b))
+                }
+            }
+            prost_reflect::Value::EnumNumber(e) => serde_json::Value::Number((*e).into()),
+            prost_reflect::Value::Message(m) => dynamic_message_to_json_internal(m, depth + 1),
+            prost_reflect::Value::List(list) => {
+                // Security: Limit array size
+                let items: Vec<serde_json::Value> = list
+                    .iter()
+                    .take(MAX_ARRAY_ITEMS)
+                    .map(|v| match v {
+                        prost_reflect::Value::I32(i) => serde_json::Value::Number((*i).into()),
+                        prost_reflect::Value::I64(i) => serde_json::Value::Number((*i).into()),
+                        prost_reflect::Value::U32(u) => serde_json::Value::Number((*u).into()),
+                        prost_reflect::Value::U64(u) => serde_json::Value::Number((*u).into()),
+                        prost_reflect::Value::String(s) => serde_json::Value::String(s.to_string()),
+                        prost_reflect::Value::Message(m) => {
+                            dynamic_message_to_json_internal(m, depth + 1)
+                        }
+                        prost_reflect::Value::Bool(b) => serde_json::Value::Bool(*b),
+                        _ => serde_json::json!("unsupported_type"),
+                    })
+                    .collect();
+                serde_json::Value::Array(items)
+            }
+            prost_reflect::Value::Map(_) => serde_json::json!("map_field"),
+        };
+
+        map.insert(field_name, json_value);
+    }
+
+    serde_json::Value::Object(map)
+}
+
+// Optimized: Convert DynamicMessage to JSON string with buffer reuse (Phase 2 optimization)
+// This version writes directly to a reusable buffer, avoiding intermediate allocations
+pub fn dynamic_message_to_json_string(msg: &DynamicMessage, buffer: &mut String) {
+    buffer.clear();
+
+    // Convert to JSON value then serialize to string
+    let json_value = dynamic_message_to_json(msg);
+
+    // Write to buffer - this reuses the buffer's capacity
+    if let Ok(serialized) = serde_json::to_string(&json_value) {
+        buffer.push_str(&serialized);
+    }
+}
+
+impl GrpcMethodType {
+    pub fn from_method_descriptor(method: &MethodDescriptor) -> Self {
+        let is_client_streaming = method.is_client_streaming();
+        let is_server_streaming = method.is_server_streaming();
+
+        match (is_client_streaming, is_server_streaming) {
+            (false, false) => GrpcMethodType::Unary,
+            (false, true) => GrpcMethodType::ServerStreaming,
+            (true, false) => GrpcMethodType::ClientStreaming,
+            (true, true) => GrpcMethodType::BidirectionalStreaming,
+        }
+    }
+}
+
+// Extract HTTP method and path from google.api.http annotations
+//
+// This function reads HTTP annotations from protobuf method options to enable
+// RESTful HTTP mapping for gRPC methods. The annotation is defined in
+// google/api/annotations.proto and embedded in the compiled descriptors.
+//
+// # Protocol Buffer Extension Structure
+//
+// The google.api.http annotation uses protobuf extension field 72295728
+// and contains a oneof pattern with these fields:
+//
+// ```proto
+// message HttpRule {
+//   oneof pattern {
+//     string get = 2;     // HTTP GET with path
+//     string put = 3;     // HTTP PUT with path
+//     string post = 4;    // HTTP POST with path
+//     string delete = 5;  // HTTP DELETE with path
+//     string patch = 6;   // HTTP PATCH with path
+//   }
+//   // ... additional fields omitted for clarity
+// }
+// ```
+//
+// # Example Annotation
+//
+// ```proto
+// service LogService {
+//   rpc StreamLogs(StreamLogsRequest) returns (stream LogEntry) {
+//     option (google.api.http) = {
+//       post: "/v1/logs/stream"
+//       body: "*"
+//     };
+//   }
+// }
+// ```
+//
+// This function would extract: ("POST", "/v1/logs/stream")
+//
+// # Returns
+//
+// - Some((http_method, http_path)) if annotation exists and is valid
+// - None if no annotation found or parsing fails
+//
+// The extracted method and path can be used to override the default
+// gRPC path when calling authorization services, enabling REST-style
+// authorization policies.
+pub fn extract_http_annotation(method: &MethodDescriptor) -> Option<(String, String)> {
+    // Get the method options as a DynamicMessage
+    let options = method.options();
+
+    debug!(
+        "[grpc_authz_filter] Extracting HTTP annotation from method: {}",
+        method.name()
+    );
+
+    // Get the extension descriptor for google.api.http
+    let http_extension = options
+        .descriptor()
+        .get_extension(GOOGLE_API_HTTP_EXTENSION)?;
+
+    debug!("[grpc_authz_filter] Found HTTP annotation extension");
+
+    // Get the value of the extension using get_extension on the message
+    let http_rule_value = options.get_extension(&http_extension);
+
+    // The http_rule_value should be a Message representing google.api.HttpRule
+    if let prost_reflect::Value::Message(http_rule) = http_rule_value.as_ref() {
+        debug!("[grpc_authz_filter] HTTP rule is a message, checking fields...");
+        // HttpRule has a oneof pattern with fields: get(2), put(3), post(4), delete(5), patch(6)
+        // Iterate through all fields and check for HTTP method patterns
+        for field in http_rule.descriptor().fields() {
+            let field_num = field.number();
+            let value = http_rule.get_field(&field);
+
+            debug!(
+                "[grpc_authz_filter] Checking field {}: {:?}",
+                field_num,
+                field.name()
+            );
+
+            if let prost_reflect::Value::String(path) = value.as_ref() {
+                if !path.is_empty() {
+                    let method_name = match field_num {
+                        2 => "GET",
+                        3 => "PUT",
+                        4 => "POST",
+                        5 => "DELETE",
+                        6 => "PATCH",
+                        _ => continue,
+                    };
+
+                    debug!(
+                        "[grpc_authz_filter] HTTP annotation: {} {}",
+                        method_name, path
+                    );
+                    return Some((method_name.to_string(), path.to_string()));
+                }
+            }
+        }
+        debug!("[grpc_authz_filter] No HTTP method field found in HTTP rule");
+    } else {
+        debug!(
+            "[grpc_authz_filter] HTTP rule value is not a message: {:?}",
+            http_rule_value
+        );
+    }
+
+    None
+}
+
+// Extract HTTP annotation from gRPC path by looking up method descriptor
+pub fn extract_http_annotation_from_path(
+    pool: &DescriptorPool,
+    path: &str,
+) -> Option<(String, String)> {
+    let method_descriptor = find_grpc_method(pool, path)?;
+    extract_http_annotation(&method_descriptor)
+}
+
+/// Mask sensitive JSON values for debug logging (PII protection)
+/// Replaces all field values with "***" while preserving structure
+/// This prevents accidental logging of PII in debug logs
+///
+/// Example:
+/// Input:  {"name": "John", "email": "john@example.com", "age": 30}
+/// Output: {"name": "***", "email": "***", "age": "***"}
+pub fn mask_json_for_logging(json_str: &str) -> String {
+    // Fast path: if JSON parsing fails, return masked placeholder
+    let json_value: serde_json::Value = match serde_json::from_str(json_str) {
+        Ok(v) => v,
+        Err(_) => return "***INVALID_JSON***".to_string(),
+    };
+
+    let masked = mask_json_value(&json_value);
+    serde_json::to_string(&masked).unwrap_or_else(|_| "***ERROR***".to_string())
+}
+
+/// Recursively mask JSON values while preserving structure
+fn mask_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut masked_map = serde_json::Map::new();
+            for (key, val) in map {
+                masked_map.insert(key.clone(), mask_json_value(val));
+            }
+            serde_json::Value::Object(masked_map)
+        }
+        serde_json::Value::Array(arr) => {
+            let masked_arr: Vec<serde_json::Value> = arr.iter().map(mask_json_value).collect();
+            serde_json::Value::Array(masked_arr)
+        }
+        // Mask all primitive values
+        serde_json::Value::String(_) => serde_json::Value::String("***".to_string()),
+        serde_json::Value::Number(_) => serde_json::Value::String("***".to_string()),
+        serde_json::Value::Bool(_) => serde_json::Value::String("***".to_string()),
+        serde_json::Value::Null => serde_json::Value::String("***".to_string()),
+    }
+}
+
+/// Classify traffic as gRPC or non-gRPC based on content-type header
+///
+/// This function identifies gRPC traffic by checking for the standard
+/// gRPC content-type header pattern. Valid gRPC content-types include:
+/// - application/grpc
+/// - application/grpc+proto
+/// - application/grpc+json
+/// - application/grpc+<any-format>
+///
+/// # Returns
+/// - true if traffic is gRPC (content-type contains "application/grpc")
+/// - false if traffic is non-gRPC (regular HTTP/REST traffic)
+pub fn is_grpc_traffic(content_type: &str) -> bool {
+    content_type.contains("application/grpc")
+}

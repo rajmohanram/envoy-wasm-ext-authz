@@ -1,0 +1,112 @@
+//! Constants for the gRPC Authorization Filter
+//!
+//! This module centralizes all magic numbers and configuration constants
+//! used throughout the plugin for better maintainability.
+
+// ============================================================================
+// Security: Buffer Size Limits (DOS Protection)
+// ============================================================================
+
+/// Maximum request/response body size to prevent DOS attacks (16MB)
+/// Enforced at context.rs for all incoming request/response bodies
+pub const MAX_BODY_SIZE: usize = 16_777_216;
+
+/// Maximum authorization request size to prevent DOS (256KB)
+/// Enforced at authz.rs before sending to authorization service
+pub const MAX_AUTHZ_REQUEST_SIZE: usize = 262_144;
+
+/// Maximum authorization response size to prevent DOS (64KB)
+/// Enforced at authz.rs when receiving authorization decisions
+pub const MAX_AUTHZ_RESPONSE_SIZE: usize = 65_536;
+
+/// Maximum bytes field size in protobuf messages for base64 encoding (64KB)
+/// Used in utils.rs to prevent excessive memory allocation for byte fields
+pub const MAX_BYTES_FIELD_SIZE: usize = 65_536;
+
+/// Maximum array items in repeated fields to prevent DOS (1000 items)
+/// Used in utils.rs when converting protobuf lists to JSON
+pub const MAX_ARRAY_ITEMS: usize = 1_000;
+
+// ============================================================================
+// Security: String Length Limits
+// ============================================================================
+
+/// Maximum gRPC path length to prevent buffer overflow (512 bytes)
+/// Used in utils.rs for path validation
+pub const MAX_PATH_LENGTH: usize = 512;
+
+/// Maximum service/method name length to prevent overflow (256 bytes)
+/// Used in utils.rs for component validation
+pub const MAX_NAME_LENGTH: usize = 256;
+
+/// Maximum base64 input size for descriptor configuration (1MB)
+/// Used in utils.rs to prevent excessive memory allocation
+pub const MAX_BASE64_INPUT: usize = 1_048_576;
+
+// ============================================================================
+// Security: Recursion and Depth Limits
+// ============================================================================
+
+/// Maximum recursion depth for protobuf message to JSON conversion
+/// Prevents stack overflow from deeply nested messages
+pub const MAX_RECURSION_DEPTH: usize = 32;
+
+// ============================================================================
+// Network: Timeout and Retry Configuration
+// ============================================================================
+
+/// Authorization HTTP call timeout in seconds
+/// Used for all dispatch_http_call to authorization service
+pub const AUTHZ_TIMEOUT_SECS: u64 = 5;
+
+/// Default maximum retries for descriptor fetch
+/// Used in config.rs for descriptor loading with exponential backoff
+pub const DEFAULT_MAX_RETRIES: u32 = 8;
+
+/// Initial delay for descriptor fetch in seconds
+/// Used in config.rs for the first fetch attempt
+pub const DESCRIPTOR_FETCH_INITIAL_DELAY_SECS: u64 = 3;
+
+// ============================================================================
+// Protobuf: Google API Extension Numbers
+// ============================================================================
+
+/// Google API HTTP annotation extension field number
+/// Used in utils.rs to extract HTTP method and path from protobuf options
+/// Reference: google/api/annotations.proto
+pub const GOOGLE_API_HTTP_EXTENSION: u32 = 72295728;
+
+// ============================================================================
+// Buffer Capacity Hints (Performance Optimization)
+// ============================================================================
+
+/// Initial capacity for JSON serialization buffer
+/// Used in types.rs to reduce reallocations during JSON conversion
+pub const JSON_BUFFER_INITIAL_CAPACITY: usize = 1_024;
+
+/// Initial capacity for authorization request buffer
+/// Used in types.rs to reduce reallocations when building authz requests
+pub const AUTHZ_REQUEST_BUFFER_INITIAL_CAPACITY: usize = 2_048;
+
+// ============================================================================
+// gRPC Protocol Constants
+// ============================================================================
+
+/// gRPC frame header size in bytes: 1 byte flag + 4 bytes length
+/// Format: [1 byte compression flag][4 bytes BE length][N bytes payload]
+/// Used throughout context.rs for frame parsing
+pub const GRPC_FRAME_HEADER_SIZE: usize = 5;
+
+/// Minimum valid gRPC frame size (header only, no payload)
+/// Used in context.rs to validate frame completeness
+pub const GRPC_MIN_FRAME_SIZE: usize = GRPC_FRAME_HEADER_SIZE;
+
+// ============================================================================
+// Parallel Authorization Configuration
+// ============================================================================
+
+/// Maximum parallel authorization requests over HTTP/2
+/// Leverages HTTP/2 stream multiplexing (envoy.yaml configures 500 max_concurrent_streams)
+/// Conservative limit to avoid overwhelming authorization service
+/// Tuning: Start with 10, increase to 20-50 based on authz service capacity
+pub const MAX_PARALLEL_AUTHZ: usize = 50;

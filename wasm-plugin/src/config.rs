@@ -1,0 +1,484 @@
+//! Configuration module for the gRPC Authorization Filter
+//!
+//! This module handles:
+//! - Plugin configuration parsing from JSON
+//! - Descriptor pool loading from HTTP endpoints
+//! - Root context lifecycle management
+//! - HTTP context creation for each request
+//!
+//! # Configuration Flow
+//!
+//! 1. `on_configure()` - Parse plugin configuration JSON
+//! 2. `on_tick()` - Lazy load descriptor pool from HTTP with retries
+//! 3. `on_http_call_response()` - Handle descriptor fetch response
+//! 4. `create_http_context()` - Create filter context for each HTTP request
+//!
+//! # Descriptor Loading
+//!
+//! Descriptors are loaded asynchronously with exponential backoff:
+//! - Initial delay: 1 second
+//! - Max retries: 5
+//! - Backoff: 2^retry seconds (2, 4, 8, 16, 32)
+//! - Uses Arc<DescriptorPool> for efficient sharing across requests
+
+use crate::constants::{
+    AUTHZ_REQUEST_BUFFER_INITIAL_CAPACITY, DEFAULT_MAX_RETRIES,
+    DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, JSON_BUFFER_INITIAL_CAPACITY,
+};
+use crate::types::GrpcAuthzFilter;
+use crate::utils::base64_decode;
+use log::{debug, error, info, warn};
+use prost_reflect::DescriptorPool;
+use proxy_wasm::traits::*;
+use proxy_wasm::types::*;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// Configuration structure for the plugin
+#[derive(Deserialize, Default)]
+pub struct PluginConfig {
+    pub descriptor_path: Option<String>, // Path to fetch descriptor from (e.g., "/descriptors/file.pb?format=base64")
+    pub ext_authz_cluster: Option<String>, // Envoy cluster name for authz service (default: "authz_cluster")
+    pub authz_service_authority: Option<String>, // :authority header for authz service (default: "authz-service")
+    pub request_message_type: Option<String>,
+    pub response_message_type: Option<String>,
+    pub authz_enabled: Option<bool>,
+    pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
+    pub log_level: Option<String>,
+}
+
+#[derive(Default)]
+pub struct GrpcAuthzRoot {
+    /// Descriptor pool wrapped in Arc to enable efficient sharing across HTTP contexts
+    /// Avoids cloning the entire pool on every request
+    pub descriptor_pool: Option<Arc<DescriptorPool>>,
+    pub request_message_type: Option<String>,
+    pub response_message_type: Option<String>,
+    pub authz_enabled: bool,
+    pub fail_open: bool,                 // Default true for safety
+    pub ext_authz_cluster: String,       // Envoy cluster name for authz service
+    pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
+    // For async descriptor loading
+    pub descriptor_path: Option<String>, // Path component only (e.g., "/descriptors/file.pb")
+    pub descriptor_http_call_id: Option<u32>,
+    pub descriptor_loading: bool,
+    pub descriptor_fetch_attempted: bool,
+    pub descriptor_load_failed: bool, // Track descriptor load failure - starts true, set false on success
+    pub descriptor_fetch_retries: u32, // Retry counter
+    pub descriptor_fetch_max_retries: u32, // Max retries (default 5)
+}
+
+impl GrpcAuthzRoot {
+    // Helper: Log critical descriptor failure if fail_open is disabled
+    fn log_descriptor_failure(&self) {
+        if !self.fail_open {
+            error!("[grpc_authz_filter] CRITICAL: Descriptor load failed in fail-closed mode");
+            error!("[grpc_authz_filter] All requests will be DENIED until descriptor is successfully loaded");
+            error!("[grpc_authz_filter] Consider setting fail_open=true for pass-through mode or fix descriptor URL");
+        } else {
+            warn!("[grpc_authz_filter] Descriptor load failed in fail-open mode - continuing in pass-through mode");
+        }
+    }
+}
+
+impl Context for GrpcAuthzRoot {
+    fn on_http_call_response(
+        &mut self,
+        _token_id: u32,
+        num_headers: usize,
+        body_size: usize,
+        _num_trailers: usize,
+    ) {
+        // Handle descriptor HTTP fetch response
+        if self.descriptor_loading {
+            self.descriptor_loading = false;
+
+            debug!(
+                "[grpc_authz_filter] HTTP response received: {} headers, {} bytes body",
+                num_headers, body_size
+            );
+
+            if body_size == 0 {
+                warn!(
+                    "[grpc_authz_filter] WARNING: Empty response from descriptor URL (body_size=0)"
+                );
+                self.descriptor_load_failed = true;
+                self.log_descriptor_failure();
+                return;
+            }
+
+            if let Some(body) = self.get_http_call_response_body(0, body_size) {
+                debug!(
+                    "[grpc_authz_filter] Response body size: {} bytes, first 100 chars: {:?}",
+                    body.len(),
+                    String::from_utf8_lossy(&body[..body.len().min(100)])
+                );
+
+                // Parse JSON response to extract base64 data
+                match serde_json::from_slice::<serde_json::Value>(&body) {
+                    Ok(json) => {
+                        if let Some(data_str) = json.get("data").and_then(|v| v.as_str()) {
+                            // Decode base64
+                            match base64_decode(data_str) {
+                                Ok(bytes) => {
+                                    match DescriptorPool::decode(bytes.as_slice()) {
+                                        Ok(pool) => {
+                                            let file_count = pool.files().count();
+                                            debug!("[grpc_authz_filter] Descriptor pool loaded from HTTP with {} files",
+                                                file_count);
+                                            // Wrap descriptor pool in Arc for efficient sharing
+                                            self.descriptor_pool = Some(Arc::new(pool));
+                                            self.descriptor_load_failed = false;
+                                            info!(
+                                                "[grpc_authz_filter] Descriptor fetch completed successfully: {} files loaded, {} bytes decoded",
+                                                file_count, bytes.len()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            error!("[grpc_authz_filter] ERROR: Failed to parse descriptor from HTTP: {}", e);
+                                            self.descriptor_load_failed = true;
+                                            self.log_descriptor_failure();
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("[grpc_authz_filter] ERROR: Failed to decode base64 from HTTP response: {}", e);
+                                    self.descriptor_load_failed = true;
+                                    self.log_descriptor_failure();
+                                }
+                            }
+                        } else {
+                            error!("[grpc_authz_filter] ERROR: No 'data' field in JSON response");
+                            self.descriptor_load_failed = true;
+                            self.log_descriptor_failure();
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            "[grpc_authz_filter] ERROR: Failed to parse JSON response: {}",
+                            e
+                        );
+                        self.descriptor_load_failed = true;
+                        self.log_descriptor_failure();
+                    }
+                }
+            } else {
+                error!("[grpc_authz_filter] ERROR: No response body from descriptor URL");
+                self.descriptor_load_failed = true;
+                self.log_descriptor_failure();
+            }
+        }
+    }
+}
+
+impl RootContext for GrpcAuthzRoot {
+    fn on_vm_start(&mut self, _: usize) -> bool {
+        info!("[grpc_authz_filter] gRPC Authorization Filter started - lazy loading descriptor from HTTP");
+        true
+    }
+
+    fn on_configure(&mut self, _config_size: usize) -> bool {
+        if let Some(config_bytes) = self.get_plugin_configuration() {
+            match serde_json::from_slice::<PluginConfig>(&config_bytes) {
+                Ok(config) => {
+                    info!("[grpc_authz_filter] Configuration loaded");
+
+                    // Configure log level
+                    if let Some(log_level) = config.log_level {
+                        let level = match log_level.to_lowercase().as_str() {
+                            "trace" => LogLevel::Trace,
+                            "debug" => LogLevel::Debug,
+                            "info" => LogLevel::Info,
+                            "warn" | "warning" => LogLevel::Warn,
+                            "error" => LogLevel::Error,
+                            "critical" => LogLevel::Critical,
+                            _ => {
+                                info!("[grpc_authz_filter] WARNING: Invalid log level '{}', using Info", log_level);
+                                LogLevel::Info
+                            }
+                        };
+                        proxy_wasm::set_log_level(level);
+                        info!("[grpc_authz_filter] Log level set to: {}", log_level);
+                    }
+
+                    // Get configuration values for validation
+                    self.request_message_type = config.request_message_type;
+                    self.response_message_type = config.response_message_type;
+                    let fail_open = config.fail_open.unwrap_or(true);
+                    let authz_enabled = config.authz_enabled.unwrap_or(false);
+                    let descriptor_path = config.descriptor_path;
+                    let ext_authz_cluster = config
+                        .ext_authz_cluster
+                        .unwrap_or_else(|| "authz_cluster".to_string());
+                    let authz_service_authority = config
+                        .authz_service_authority
+                        .unwrap_or_else(|| "authz-service".to_string());
+
+                    // Store cluster configuration
+                    self.ext_authz_cluster = ext_authz_cluster.clone();
+                    self.authz_service_authority = authz_service_authority.clone();
+
+                    info!(
+                        "[grpc_authz_filter] Using Envoy cluster: {} with authority: {} (routing via Envoy's cluster config)",
+                        ext_authz_cluster, authz_service_authority
+                    );
+
+                    // ========================================================================
+                    // CONFIGURATION VALIDATION: fail_open and authz_enabled relationship
+                    // ========================================================================
+                    //
+                    // Rule 1: If fail_open = true, authz_enabled MUST be false
+                    //         (No authorization - requests pass through directly to gRPC server)
+                    //
+                    // Rule 2: If fail_open = false, then:
+                    //         - authz_enabled MUST be true
+                    //         - authz_service_url MUST be set
+                    //         - descriptor_url MUST be set
+                    //         (Strict authorization mode - all requests must be authorized)
+                    //
+                    // If validation fails, return false to signal Envoy to stop and exit
+
+                    if fail_open {
+                        // Rule 1: fail_open = true requires authz_enabled = false
+                        if authz_enabled {
+                            error!("[grpc_authz_filter] FATAL: Configuration error - fail_open=true requires authz_enabled=false");
+                            error!("[grpc_authz_filter] When fail_open is true, authorization must be disabled (requests pass through without authz)");
+                            return false; // Signal Envoy to stop
+                        }
+
+                        info!("[grpc_authz_filter] Fail-open mode: ENABLED - Authorization DISABLED (pass-through mode)");
+                        info!("[grpc_authz_filter] Requests will pass through directly to gRPC server without authorization");
+
+                        self.fail_open = true;
+                        self.authz_enabled = false;
+                        self.descriptor_load_failed = false; // Not applicable in pass-through mode
+
+                        // Do NOT load descriptor in pass-through mode (fail_open=true)
+                        if descriptor_path.is_some() {
+                            warn!("[grpc_authz_filter] descriptor_path provided but ignored in pass-through mode (fail_open=true)");
+                            warn!("[grpc_authz_filter] Descriptor loading skipped - not needed for pass-through");
+                        }
+
+                        info!("[grpc_authz_filter] Pass-through mode active - no descriptor loading, no authorization");
+                    } else {
+                        // Rule 2: fail_open = false requires strict authorization setup
+
+                        // Check authz_enabled
+                        if !authz_enabled {
+                            error!("[grpc_authz_filter] FATAL: Configuration error - fail_open=false requires authz_enabled=true");
+                            error!("[grpc_authz_filter] When fail_open is false, authorization MUST be enabled");
+                            return false; // Signal Envoy to stop
+                        }
+
+                        // Check descriptor_path
+                        if descriptor_path.is_none() {
+                            error!("[grpc_authz_filter] FATAL: Configuration error - fail_open=false requires descriptor_path to be set");
+                            error!("[grpc_authz_filter] Descriptor path is required in fail-closed mode");
+                            return false; // Signal Envoy to stop
+                        }
+
+                        info!("[grpc_authz_filter] Fail-closed mode: ENABLED - Authorization REQUIRED (strict mode)");
+                        info!(
+                            "[grpc_authz_filter] External authorization service: cluster={}",
+                            ext_authz_cluster
+                        );
+
+                        self.fail_open = false;
+                        self.authz_enabled = true;
+                        // authz_service_url is derived from cluster configuration (not configured explicitly)
+
+                        // Handle descriptor path (REQUIRED in fail-closed mode)
+                        if let Some(path) = descriptor_path {
+                            debug!("[grpc_authz_filter] Descriptor path configured: {}", path);
+                            self.descriptor_path = Some(path);
+                            self.descriptor_load_failed = true; // Mark as failed until successfully loaded
+                            self.descriptor_fetch_retries = 0;
+                            self.descriptor_fetch_max_retries = DEFAULT_MAX_RETRIES;
+                            // Set up a timer to fetch descriptor after infrastructure is ready
+                            self.set_tick_period(std::time::Duration::from_secs(
+                                DESCRIPTOR_FETCH_INITIAL_DELAY_SECS,
+                            ));
+                            debug!("[grpc_authz_filter] Timer set for deferred descriptor loading ({}s delay, max {} retries)",
+                                   DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, DEFAULT_MAX_RETRIES);
+                        }
+                    }
+
+                    // Message type information logging
+                    if self.request_message_type.is_some() {
+                        info!("[grpc_authz_filter] Request message type configured");
+                    } else {
+                        info!("[grpc_authz_filter] Request message type: will auto-detect from gRPC path");
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        "[grpc_authz_filter] FATAL: Failed to parse configuration: {}",
+                        e
+                    );
+                    return false; // Signal Envoy to stop on configuration parse error
+                }
+            }
+        } else {
+            error!("[grpc_authz_filter] FATAL: No plugin configuration provided");
+            return false; // Signal Envoy to stop if no configuration
+        }
+
+        true
+    }
+
+    fn create_http_context(&self, _context_id: u32) -> Option<Box<dyn HttpContext>> {
+        Some(Box::new(GrpcAuthzFilter {
+            request_body: Vec::new(),
+            request_body_offset: 0,
+            response_buffer: Vec::new(),
+            message_count: 0,
+            // Clone Arc (cheap reference counting) instead of cloning entire DescriptorPool
+            descriptor_pool: self.descriptor_pool.clone(),
+            request_message_type: self.request_message_type.clone(),
+            response_message_type: self.response_message_type.clone(),
+            grpc_method_type: None,
+            grpc_service_path: None,
+            auto_detected_types: false,
+            authz_enabled: self.authz_enabled,
+            // Unified authorization tracking for all types
+            pending_authz: HashMap::new(),
+            authz_allowed_count: 0,
+            authz_denied_count: 0,
+            fail_open: self.fail_open,
+            descriptor_load_failed: self.descriptor_load_failed,
+            // Envoy cluster configuration
+            ext_authz_cluster: self.ext_authz_cluster.clone(),
+            // Exclusion flag
+            skip_authz_for_current_request: false,
+            // Performance optimization caches
+            cached_request_descriptor: None,
+            cached_response_descriptor: None,
+            cached_service_method: None,
+            cached_http_method: None,
+            cached_http_path: None,
+            // Buffer reuse with pre-allocated capacity to reduce reallocations
+            json_buffer: String::with_capacity(JSON_BUFFER_INITIAL_CAPACITY),
+            authz_request_buffer: Vec::with_capacity(AUTHZ_REQUEST_BUFFER_INITIAL_CAPACITY),
+            // Header forwarding
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            // Header storage (to avoid Box::leak memory leaks)
+            authz_header_storage: Vec::new(),
+            // WebSocket tracking
+            websocket_frame_count: 0,
+            websocket_message_count: 0,
+            is_websocket_connection: false,
+            is_websocket_closing: false,
+        }))
+    }
+
+    fn get_type(&self) -> Option<ContextType> {
+        Some(ContextType::HttpContext)
+    }
+
+    fn on_tick(&mut self) {
+        // Lazy load descriptor via HTTP call (deferred from on_configure)
+        if let Some(descriptor_path) = &self.descriptor_path {
+            if self.descriptor_fetch_attempted {
+                return;
+            }
+
+            self.descriptor_fetch_attempted = true;
+            self.descriptor_fetch_retries += 1;
+
+            if self.descriptor_fetch_retries > self.descriptor_fetch_max_retries {
+                error!(
+                    "[grpc_authz_filter] Max retries ({}) exceeded for descriptor fetch",
+                    self.descriptor_fetch_max_retries
+                );
+                self.descriptor_load_failed = true;
+                self.log_descriptor_failure();
+                self.set_tick_period(std::time::Duration::from_secs(0));
+                return;
+            }
+
+            let cluster_name = &self.ext_authz_cluster;
+
+            debug!(
+                "[grpc_authz_filter] Fetching descriptor from HTTP (attempt {}/{}): cluster={} path={}",
+                self.descriptor_fetch_retries,
+                self.descriptor_fetch_max_retries,
+                cluster_name,
+                descriptor_path
+            );
+
+            info!(
+                "[grpc_authz_filter] Requesting descriptor from cluster {} path {}",
+                cluster_name, descriptor_path
+            );
+
+            // IMPORTANT: Explicit :authority header is REQUIRED for dispatch_http_call
+            // Envoy's HTTP call API requires explicit :authority header - it does NOT automatically
+            // derive it from the cluster configuration. Without this, the call may fail or route incorrectly.
+            //
+            // CRITICAL: Must use the actual DNS hostname (e.g., "authz-service"), NOT the cluster name
+            // The :authority header is used for:
+            // 1. TLS SNI (Server Name Indication) - must match certificate CN
+            // 2. HTTP Host header validation by the service
+            // 3. TLS hostname verification (when trust_chain_verification is properly configured)
+            //
+            // Using cluster name would cause TLS/hostname mismatch with the certificate.
+            // This is configured via authz_service_authority in plugin config (default: "authz-service")
+            let descriptor_authority = &self.authz_service_authority;
+
+            debug!(
+                "[grpc_authz_filter] Dispatching HTTP call: GET https://{}{} (cluster: {})",
+                descriptor_authority, descriptor_path, cluster_name
+            );
+
+            match self.dispatch_http_call(
+                cluster_name,
+                vec![
+                    (":method", "GET"),
+                    (":path", descriptor_path),
+                    (":authority", descriptor_authority), // REQUIRED: Uses configured authority, not cluster name
+                ],
+                None,
+                vec![],
+                std::time::Duration::from_secs(5),
+            ) {
+                Ok(call_id) => {
+                    self.descriptor_http_call_id = Some(call_id);
+                    self.descriptor_loading = true;
+                    debug!(
+                        "[grpc_authz_filter] HTTP call dispatched successfully: call_id={}, URL=https://{}{}",
+                        call_id, self.authz_service_authority, descriptor_path
+                    );
+                    info!(
+                        "[grpc_authz_filter] Descriptor fetch initiated (attempt {})",
+                        self.descriptor_fetch_retries
+                    );
+                    // Stop the timer once we've initiated the fetch (will be re-enabled if fetch fails)
+                    self.set_tick_period(std::time::Duration::from_secs(0));
+                }
+                Err(e) => {
+                    debug!(
+                        "[grpc_authz_filter] HTTP call dispatch failed: URL=https://{}{}, error={:?}",
+                        self.authz_service_authority, descriptor_path, e
+                    );
+                    error!("[grpc_authz_filter] ERROR: Failed to initiate descriptor fetch (attempt {}): {:?}",
+                           self.descriptor_fetch_retries, e);
+                    self.descriptor_load_failed = true;
+
+                    if self.descriptor_fetch_retries < self.descriptor_fetch_max_retries {
+                        // Retry with exponential backoff: 2^retry seconds (2, 4, 8, 16, 32)
+                        let backoff_secs = 2u64.pow(self.descriptor_fetch_retries);
+                        info!("[grpc_authz_filter] Retrying descriptor fetch in {} seconds (attempt {}/{})",
+                              backoff_secs, self.descriptor_fetch_retries + 1, self.descriptor_fetch_max_retries);
+                        self.descriptor_fetch_attempted = false; // Allow retry
+                        self.set_tick_period(std::time::Duration::from_secs(backoff_secs));
+                    } else {
+                        self.log_descriptor_failure();
+                        self.set_tick_period(std::time::Duration::from_secs(0));
+                    }
+                }
+            }
+        }
+    }
+}

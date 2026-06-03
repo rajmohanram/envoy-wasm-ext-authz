@@ -1,0 +1,441 @@
+//! Common utilities for authorization
+//!
+//! This module contains shared code used by both request and response authorization:
+//! - Header building and FFI lifetime management
+//! - Internal authorization dispatcher
+//! - JSON validation
+//! - Size validation
+
+use crate::constants::{AUTHZ_TIMEOUT_SECS, MAX_AUTHZ_REQUEST_SIZE};
+use crate::types::GrpcAuthzFilter;
+use log::{debug, error, info, warn};
+use proxy_wasm::traits::{Context, HttpContext};
+use proxy_wasm::types::*;
+
+impl GrpcAuthzFilter {
+    /// Build authorization headers from stored headers
+    ///
+    /// This function constructs HTTP/2 pseudo-headers and regular headers for
+    /// the authorization service request. It performs several transformations:
+    ///
+    /// # Header Transformations
+    ///
+    /// 1. **Pseudo-headers** (must come first in HTTP/2):
+    ///    - `:method` - Uses override, captured value, or defaults to "POST"
+    ///    - `:path` - Uses override, captured value, or gRPC path
+    ///    - `:authority` - Uses captured value or defaults to authz service
+    ///    - `:scheme` - Preserves captured scheme if present
+    ///
+    /// 2. **Content-Type Override**:
+    ///    - Always sets to "application/json" (authz service expects JSON)
+    ///
+    /// 3. **Custom gRPC Headers**:
+    ///    - `x-grpc-direction`: "request" or "response"
+    ///    - `x-grpc-type`: Method type (unary, server-streaming, etc.)
+    ///    - `x-grpc-path`: Full gRPC service/method path
+    ///    - `grpc-status`: Mapped from `:status` header if present (responses only)
+    ///
+    /// 4. **Filtered Headers**:
+    ///    Removes problematic headers that shouldn't be forwarded:
+    ///    - All pseudo-headers (already handled separately)
+    ///    - content-type (overridden to application/json)
+    ///    - transfer-encoding, connection, keep-alive, upgrade (hop-by-hop)
+    ///
+    /// # Safety: Lifetime Extension Pattern
+    ///
+    /// This function uses a standard FFI pattern with lifetime extension:
+    ///
+    /// - We store owned headers in `self.authz_header_storage` (no memory leaks)
+    /// - `dispatch_http_call` needs `Vec<(&'static str, &'static str)>` for FFI boundary
+    /// - Rust's borrow checker won't allow returning borrowed &str AND calling &mut self methods
+    ///
+    /// Why this is safe:
+    /// - proxy-wasm's `dispatch_http_call` IMMEDIATELY serializes headers into ABI buffer
+    ///   (see proxy-wasm SDK hostcalls.rs: utils::serialize_map is called first thing)
+    /// - After serialization, the &'static str pointers are never dereferenced again
+    /// - Our owned storage persists in self.authz_header_storage until the next call
+    ///
+    /// This is a well-established pattern for Rust FFI when the C/WASM side copies
+    /// data immediately. Similar patterns are used in other proxy-wasm plugins.
+    pub fn build_authz_headers(
+        &mut self,
+        stored_headers: &[(String, String)],
+        override_method: Option<&str>,
+        override_path: Option<&str>,
+        direction: &str,
+        grpc_type: Option<&str>,
+        grpc_path: Option<&str>,
+    ) -> Vec<(&'static str, &'static str)> {
+        // Clear previous storage to avoid accumulation
+        self.authz_header_storage.clear();
+
+        // First, extract core pseudo-headers from stored headers
+        let mut found_method: Option<&str> = None;
+        let mut found_path: Option<&str> = None;
+        let mut found_authority: Option<&str> = None;
+        let mut found_scheme: Option<&str> = None;
+        let mut found_status: Option<&str> = None;
+
+        for (name, value) in stored_headers {
+            let name_lower = name.to_lowercase();
+            match name_lower.as_str() {
+                ":method" => found_method = Some(value),
+                ":path" => found_path = Some(value),
+                ":authority" => found_authority = Some(value),
+                ":scheme" => found_scheme = Some(value),
+                ":status" => found_status = Some(value),
+                _ => {}
+            }
+        }
+
+        // Build owned header pairs and store them
+        // Add pseudo-headers in the correct order (must come first)
+        // Use overrides if provided, otherwise use captured values or defaults
+        if let Some(method) = override_method {
+            self.authz_header_storage
+                .push((":method".to_string(), method.to_string()));
+        } else if let Some(method) = found_method {
+            self.authz_header_storage
+                .push((":method".to_string(), method.to_string()));
+        } else {
+            // Default to POST if no method found
+            self.authz_header_storage
+                .push((":method".to_string(), "POST".to_string()));
+        }
+
+        if let Some(path) = override_path {
+            self.authz_header_storage
+                .push((":path".to_string(), path.to_string()));
+        } else if let Some(path) = found_path {
+            self.authz_header_storage
+                .push((":path".to_string(), path.to_string()));
+        } else if let Some(grpc_path) = grpc_path {
+            // Use gRPC path as fallback
+            self.authz_header_storage
+                .push((":path".to_string(), grpc_path.to_string()));
+        }
+
+        // Use the original client's :authority header (default reverse proxy behavior)
+        // Authority is now always present in stored_headers (injected for response direction)
+        if let Some(authority) = found_authority {
+            self.authz_header_storage
+                .push((":authority".to_string(), authority.to_string()));
+        } else {
+            // This should rarely happen as we inject authority for responses
+            error!("[grpc_authz_filter] CRITICAL: No :authority header found");
+            // Use cluster name as fallback (should never reach here)
+            self.authz_header_storage
+                .push((":authority".to_string(), self.ext_authz_cluster.clone()));
+        }
+
+        if let Some(scheme) = found_scheme {
+            self.authz_header_storage
+                .push((":scheme".to_string(), scheme.to_string()));
+        }
+
+        // Add content-type as application/json
+        self.authz_header_storage
+            .push(("content-type".to_string(), "application/json".to_string()));
+
+        // Add custom gRPC identification headers
+        self.authz_header_storage
+            .push(("x-grpc-direction".to_string(), direction.to_string()));
+
+        if let Some(grpc_type) = grpc_type {
+            self.authz_header_storage
+                .push(("x-grpc-type".to_string(), grpc_type.to_string()));
+        }
+
+        if let Some(grpc_path) = grpc_path {
+            self.authz_header_storage
+                .push(("x-grpc-path".to_string(), grpc_path.to_string()));
+        }
+
+        // Add WAF inspection indicator header for debugging/monitoring
+        self.authz_header_storage
+            .push(("x-waf-inspection".to_string(), "true".to_string()));
+
+        // If :status was found (from response headers), add it as grpc-status
+        if let Some(status) = found_status {
+            self.authz_header_storage
+                .push(("grpc-status".to_string(), status.to_string()));
+        }
+
+        // Add other regular headers, filtering out problematic ones
+        for (name, value) in stored_headers {
+            let name_lower = name.to_lowercase();
+
+            // Skip headers that shouldn't be forwarded
+            if name_lower.starts_with(':')
+                || name_lower == "content-type"
+                || name_lower == "transfer-encoding"
+                || name_lower == "connection"
+                || name_lower == "keep-alive"
+                || name_lower == "upgrade"
+            {
+                continue;
+            }
+
+            self.authz_header_storage
+                .push((name.clone(), value.clone()));
+        }
+
+        // Extend lifetimes from &str to &'static str for FFI boundary
+        // Safe because dispatch_http_call serializes immediately (standard FFI pattern)
+        self.authz_header_storage
+            .iter()
+            .map(|(name, value)| {
+                // SAFETY: This transmute is safe because:
+                // 1. The strings are stored in self.authz_header_storage which has the same lifetime as GrpcAuthzFilter
+                // 2. The headers are cleared after the HTTP call completes in on_http_call_response
+                // 3. This extends lifetime to 'static only for the FFI boundary (dispatch_http_call)
+                // 4. The actual memory remains valid throughout the authorization call
+                unsafe {
+                    (
+                        std::mem::transmute::<&str, &'static str>(name.as_str()),
+                        std::mem::transmute::<&str, &'static str>(value.as_str()),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// Internal helper to dispatch authorization HTTP call
+    ///
+    /// This function consolidates the common dispatch logic used by all authorization
+    /// functions (request with message, request header-only, response message).
+    ///
+    /// It handles:
+    /// - JSON validation with fail-open/fail-closed handling
+    /// - Request size validation (DOS protection)
+    /// - HTTP annotation caching and header building
+    /// - Authorization HTTP call dispatch
+    /// - Error handling with appropriate gRPC status codes
+    ///
+    /// # Parameters
+    ///
+    /// - `body_bytes`: The authorization request body (JSON message or empty object)
+    /// - `direction`: "request" or "response" for proper header building
+    /// - `is_response_authz`: true for response authorization (affects error responses)
+    /// - `validate_size`: true to check body size against MAX_AUTHZ_REQUEST_SIZE
+    ///
+    /// # Returns
+    ///
+    /// - `Action::Pause` if authorization is pending or denied
+    /// - `Action::Continue` if authorization passes or fails open
+    pub(super) fn dispatch_authz_call(
+        &mut self,
+        body_bytes: &[u8],
+        direction: &str,
+        is_response_authz: bool,
+        validate_size: bool,
+    ) -> Action {
+        if !self.authz_enabled {
+            return Action::Continue;
+        }
+
+        // Prepare request buffer
+        self.authz_request_buffer.clear();
+        self.authz_request_buffer.extend_from_slice(body_bytes);
+
+        // Validate JSON is valid (unless it's empty object)
+        if body_bytes != b"{}" {
+            if serde_json::from_slice::<serde_json::Value>(&self.authz_request_buffer).is_err() {
+                return self.handle_invalid_json(direction, is_response_authz);
+            }
+
+            // Security: Validate request size to prevent DOS
+            if validate_size && self.authz_request_buffer.len() > MAX_AUTHZ_REQUEST_SIZE {
+                return self.handle_request_too_large(direction, is_response_authz);
+            }
+        }
+
+        // Use HTTP annotation if available, otherwise use headers as-is
+        let http_method = self.cached_http_method.as_deref().map(|s| s.to_string());
+        let http_path = self.cached_http_path.as_deref().map(|s| s.to_string());
+        let grpc_service_path = self.grpc_service_path.clone();
+
+        if let (Some(method), Some(path)) = (&http_method, &http_path) {
+            debug!(
+                "[grpc_authz_filter] Using cached HTTP annotation: {} {}",
+                method, path
+            );
+        } else {
+            debug!("[grpc_authz_filter] No HTTP annotation cached, using headers as-is");
+        }
+
+        // Get gRPC type as string
+        let grpc_type_str = self.grpc_method_type.as_ref().map(|t| t.as_str());
+
+        // Clone headers to avoid borrow conflicts
+        // For response authorization, use response headers BUT inject request's :authority
+        // because responses don't have :authority pseudo-header (it's request-only)
+        let mut headers = if direction == "response" {
+            self.response_headers.clone()
+        } else {
+            self.request_headers.clone()
+        };
+
+        // Always inject request :authority for response direction
+        if direction == "response" {
+            if let Some((_, authority_value)) = self
+                .request_headers
+                .iter()
+                .find(|(name, _)| name.to_lowercase() == ":authority")
+            {
+                headers.push((":authority".to_string(), authority_value.clone()));
+            }
+        }
+
+        // Build authorization headers
+        let authz_headers = self.build_authz_headers(
+            &headers,
+            http_method.as_deref(),
+            http_path.as_deref(),
+            direction,
+            grpc_type_str,
+            grpc_service_path.as_deref(),
+        );
+
+        // Use configured Envoy cluster for authz calls
+        let cluster_name = &self.ext_authz_cluster;
+        debug!(
+            "[grpc_authz_filter] Using Envoy cluster: {} for authz call",
+            cluster_name
+        );
+
+        // Dispatch HTTP call
+        match self.dispatch_http_call(
+            cluster_name,
+            authz_headers,
+            Some(&self.authz_request_buffer),
+            vec![],
+            std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
+        ) {
+            Ok(call_id) => {
+                // Track single-call authorization with unified context
+                use crate::types::AuthzContext;
+                let ctx = AuthzContext::SingleCall {
+                    dispatch_time_ms: self.get_current_time_millis(),
+                    is_response: is_response_authz,
+                };
+                self.pending_authz.insert(call_id, ctx);
+                Action::Pause
+            }
+            Err(e) => self.handle_dispatch_error(e, direction, is_response_authz),
+        }
+    }
+
+    /// Generic error handler for authorization failures
+    ///
+    /// Handles fail-open/fail-closed logic consistently across all error types.
+    /// In fail-open mode: logs and allows the request to continue.
+    /// In fail-closed mode: logs error, sends appropriate HTTP response, and pauses.
+    ///
+    /// # Parameters
+    /// - `error_type`: Type of error (e.g., "Invalid JSON", "Request too large")
+    /// - `direction`: Request direction ("request" or "response")
+    /// - `is_response_authz`: true for response authorization, false for request
+    /// - `grpc_status`: gRPC status code ("7" for permission denied, "14" for unavailable)
+    /// - `http_status`: HTTP status code for request errors (403, 503, etc.)
+    /// - `grpc_message`: gRPC error message
+    fn handle_authz_error(
+        &mut self,
+        error_type: &str,
+        direction: &str,
+        is_response_authz: bool,
+        grpc_status: &str,
+        http_status: u32,
+        grpc_message: &str,
+    ) -> Action {
+        if self.fail_open {
+            // Fail-open: log warning and allow
+            warn!(
+                "[grpc_authz_filter] {} in {} message. Allowing (fail-open)",
+                error_type, direction
+            );
+            Action::Continue
+        } else {
+            // Fail-closed: log error, send response, and pause
+            error!(
+                "[grpc_authz_filter] {} in {} message. Denying (fail-closed)",
+                error_type, direction
+            );
+
+            if is_response_authz {
+                // Response authorization errors use 200 OK with grpc-status trailer
+                self.send_http_response(
+                    200,
+                    vec![
+                        ("content-type", "application/grpc"),
+                        ("grpc-status", grpc_status),
+                        ("grpc-message", grpc_message),
+                    ],
+                    None,
+                );
+            } else {
+                // Request authorization errors use HTTP status codes
+                self.send_http_response(
+                    http_status,
+                    vec![("grpc-status", grpc_status), ("grpc-message", grpc_message)],
+                    Some(format!("{}\n", grpc_message).as_bytes()),
+                );
+            }
+            Action::Pause
+        }
+    }
+
+    /// Handle invalid JSON validation errors
+    fn handle_invalid_json(&mut self, direction: &str, is_response_authz: bool) -> Action {
+        self.handle_authz_error(
+            "Invalid JSON",
+            direction,
+            is_response_authz,
+            "7",
+            403,
+            "Permission denied: invalid message format",
+        )
+    }
+
+    /// Handle request too large errors
+    fn handle_request_too_large(&mut self, direction: &str, is_response_authz: bool) -> Action {
+        self.handle_authz_error(
+            "Authz request too large",
+            direction,
+            is_response_authz,
+            "7",
+            403,
+            "Permission denied: request too large",
+        )
+    }
+
+    /// Handle dispatch HTTP call errors
+    fn handle_dispatch_error(
+        &mut self,
+        e: Status,
+        direction: &str,
+        is_response_authz: bool,
+    ) -> Action {
+        // Log the actual error for debugging
+        if self.fail_open {
+            info!(
+                "[grpc_authz_filter] {} authz call failed: {:?}. Allowing (fail-open)",
+                direction, e
+            );
+        } else {
+            error!(
+                "[grpc_authz_filter] {} authz service unavailable: {:?}. Denying (fail-closed)",
+                direction, e
+            );
+        }
+
+        self.handle_authz_error(
+            "Authz service unavailable",
+            direction,
+            is_response_authz,
+            "14",
+            503,
+            "Service unavailable: authz service unreachable",
+        )
+    }
+}

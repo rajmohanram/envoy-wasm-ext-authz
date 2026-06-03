@@ -1,0 +1,176 @@
+//! Response authorization functions and callback handling
+//!
+//! This module handles:
+//! - Authorization response callback handling for single-message requests
+//!
+//! Note: Response message authorization now uses parallel mode exclusively.
+//! This module only handles callbacks for single-message request authorization.
+
+use crate::constants::MAX_AUTHZ_RESPONSE_SIZE;
+use crate::types::GrpcAuthzFilter;
+use log::{debug, error, info, warn};
+use proxy_wasm::traits::{Context, HttpContext};
+
+impl GrpcAuthzFilter {
+    /// Handle authorization response callback for single-message requests
+    ///
+    /// This function handles HTTP call responses from the authorization service
+    /// for single-message requests (Unary, Server-Streaming request).
+    ///
+    /// Multi-message scenarios use parallel authorization with HashMap tracking.
+    ///
+    /// # Authorization Decision Flow
+    ///
+    /// - **Allowed**: Resume HTTP request processing
+    /// - **Denied**: Send 403 Forbidden with error message
+    ///
+    /// # Error Handling
+    ///
+    /// The function handles several error scenarios with fail-open/fail-closed modes:
+    ///
+    /// 1. **Response too large** (> MAX_AUTHZ_RESPONSE_SIZE = 64KB)
+    ///    - Fail-open: Allow request
+    ///    - Fail-closed: Deny with appropriate error code
+    ///
+    /// 2. **Invalid JSON response**
+    ///    - Fail-open: Allow request
+    ///    - Fail-closed: Deny with "authz service error"
+    ///
+    /// 3. **No response body**
+    ///    - Fail-open: Allow request
+    ///    - Fail-closed: Deny with "Service unavailable"
+    ///
+    /// # Parameters
+    ///
+    /// - `body_size`: Size of the authorization response body
+    ///
+    /// # Security
+    ///
+    /// - DOS protection: Validates response size before processing
+    /// - Always clears header storage after callback to prevent memory leaks
+    ///
+    /// # Parameters
+    /// - `body_size`: Size of the authorization response body
+    /// - `is_response`: true if this is response authorization, false for request
+    pub fn handle_authz_response(&mut self, body_size: usize, is_response: bool) {
+        debug!(
+            "[grpc_authz_filter] handle_authz_response called: body_size={}",
+            body_size
+        );
+
+        // Security: Validate response size to prevent DOS
+        if body_size > MAX_AUTHZ_RESPONSE_SIZE {
+            if self.fail_open {
+                warn!("[grpc_authz_filter] Authz response too large. Allowing (fail-open)");
+                // Resume the correct context based on is_response parameter
+                if is_response {
+                    self.resume_http_response();
+                } else {
+                    self.resume_http_request();
+                }
+                return;
+            } else {
+                error!("[grpc_authz_filter] Authz response too large. Denying (fail-closed)");
+                self.send_http_response(
+                    403,
+                    vec![
+                        ("grpc-status", "7"),
+                        (
+                            "grpc-message",
+                            "Permission denied: authz response too large",
+                        ),
+                    ],
+                    Some(b"Permission denied: authz response too large\n"),
+                );
+                return;
+            }
+        }
+
+        if let Some(body) = self.get_http_call_response_body(0, body_size) {
+            debug!(
+                "[grpc_authz_filter] Authz response body received: {} bytes, first 100: {:?}",
+                body.len(),
+                String::from_utf8_lossy(&body[..body.len().min(100)])
+            );
+            match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(response) => {
+                    let allowed = response["allowed"].as_bool().unwrap_or(false);
+                    let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
+
+                    if allowed {
+                        debug!("[grpc_authz_filter] AUTHZ ALLOW: {}", service_method);
+                        // Resume the correct context based on is_response parameter
+                        if is_response {
+                            self.resume_http_response();
+                        } else {
+                            self.resume_http_request();
+                        }
+                    } else {
+                        let reason = response["reason"].as_str().unwrap_or("Forbidden");
+                        warn!(
+                            "[grpc_authz_filter] AUTHZ DENY: {} - {}",
+                            service_method, reason
+                        );
+                        // Send deny response (no need to clear authz_pending, already removed from HashMap)
+                        self.send_http_response(
+                            403,
+                            vec![("content-type", "application/json")],
+                            Some(b"{\"error\":\"Forbidden\"}"),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if self.fail_open {
+                        info!(
+                            "[grpc_authz_filter] Failed to parse authz response: {}. Allowing (fail-open)",
+                            e
+                        );
+                        // Resume the correct context based on is_response parameter
+                        if is_response {
+                            self.resume_http_response();
+                        } else {
+                            self.resume_http_request();
+                        }
+                    } else {
+                        error!(
+                            "[grpc_authz_filter] Failed to parse authz response: {}. Denying (fail-closed)",
+                            e
+                        );
+                        self.send_http_response(
+                            403,
+                            vec![
+                                ("grpc-status", "7"),
+                                ("grpc-message", "Permission denied: authz service error"),
+                            ],
+                            Some(b"Permission denied: authz service error\n"),
+                        );
+                    }
+                }
+            }
+        } else {
+            // No response body from authz service
+            if self.fail_open {
+                info!("[grpc_authz_filter] No response from authz service. Allowing (fail-open)");
+                // Resume the correct context based on is_response parameter
+                if is_response {
+                    self.resume_http_response();
+                } else {
+                    self.resume_http_request();
+                }
+            } else {
+                error!("[grpc_authz_filter] No response from authz service. Denying (fail-closed)");
+                self.send_http_response(
+                    503,
+                    vec![
+                        ("grpc-status", "14"),
+                        ("grpc-message", "Service unavailable: no authz response"),
+                    ],
+                    Some(b"Service unavailable: no authz response\n"),
+                );
+            }
+        }
+
+        // Clean up header storage after callback completes
+        self.authz_header_storage.clear();
+    }
+}
