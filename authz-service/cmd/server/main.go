@@ -11,6 +11,7 @@ import (
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/middleware"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/waf"
 	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof on its own listener (opt-in via PPROF_ADDR)
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,6 +48,20 @@ func main() {
 	}
 
 	log.Info("Log Level: %s", cfg.LogLevel)
+	log.Info("Access logging: %s", cfg.AccessLog)
+
+	// Optional pprof endpoint for performance profiling. Disabled unless
+	// PPROF_ADDR is set; bind to localhost (e.g. "127.0.0.1:6060") since the
+	// profiler exposes internal details and must not be publicly reachable.
+	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+		go func() {
+			log.Info("pprof profiling endpoint listening on %s", pprofAddr)
+			//nolint:gosec // pprof listener: operator-controlled, intended for localhost
+			if err := http.ListenAndServe(pprofAddr, nil); err != nil && err != http.ErrServerClosed {
+				log.Error("pprof server error: %v", err)
+			}
+		}()
+	}
 
 	// Initialize metrics
 	m := metrics.New()
@@ -91,7 +106,7 @@ func main() {
 	log.Info("Descriptors loaded: %d", descriptorStore.Count())
 
 	// Initialize handlers
-	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled)
+	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog)
 	healthHandler := handlers.NewHealthHandler(log)
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
 	wafProxyHandler := handlers.NewWafProxyHandler(log)

@@ -18,6 +18,7 @@ values fall back to the defaults below).
 | `SHUTDOWN_TIMEOUT`    | `15`                       | Graceful shutdown timeout (seconds).                                                          |
 | `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics`.                                                                        |
 | `FAIL_OPEN`           | `true`                     | `true` = allow all; `false` = delegate decision to the WAF.                                   |
+| `ACCESS_LOG`          | `deny`                     | Which decisions to log: `deny` (denials only), `all` (every decision), `off` (none).         |
 | `WAF_ENABLED`         | `false`                    | Enable WAF integration. With `FAIL_OPEN=false` **and** this `false`, all requests are denied. |
 | `WAF_URL`             | `https://waf-service:8443` | WAF service base URL.                                                                         |
 | `WAF_TIMEOUT`         | `5`                        | WAF request timeout (seconds).                                                                |
@@ -30,6 +31,7 @@ Not in the `Config` struct but read directly in `main.go`:
 | `DESCRIPTOR_FILE` | **Yes**   | Path to the Protobuf descriptor set file. The service **exits** if unset or unreadable. Its base filename becomes the descriptor's served name. |
 | `TLS_CERT_FILE`   | Optional  | TLS certificate. If set with `TLS_KEY_FILE`, both servers serve HTTPS (HTTP/2); otherwise plain HTTP.                                           |
 | `TLS_KEY_FILE`    | Optional  | TLS private key (paired with `TLS_CERT_FILE`).                                                                                                  |
+| `PPROF_ADDR`      | Optional  | If set (e.g. `127.0.0.1:6060`), starts a `net/http/pprof` profiling listener on that address. Bind to localhost — never expose it publicly.      |
 
 ## WASM filter — plugin JSON config
 

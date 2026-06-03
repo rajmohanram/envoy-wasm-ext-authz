@@ -109,6 +109,7 @@ temp/
 authz-service/bin/
 authz-service/authz-service
 authz-service/authz-service-*
+authz-service/server
 authz-service/coverage.out
 authz-service/coverage.html
 

@@ -14,6 +14,7 @@
 //   - WAF_URL: WAF service URL - default: "https://waf-service:8443"
 //   - WAF_TIMEOUT: WAF request timeout in seconds - default: 5
 //   - WAF_TLS_SKIP_VERIFY: Skip TLS verification (insecure, use only in dev) - default: false
+//   - ACCESS_LOG: Which decisions to log: "deny" (default), "all", or "off"
 package config
 
 import (
@@ -31,6 +32,7 @@ type Config struct {
 	ShutdownTimeout int    // Graceful shutdown timeout in seconds
 	EnableMetrics   bool   // Enable /metrics endpoint for performance monitoring
 	FailOpen        bool   // Authorization mode: true=allow all, false=check with WAF
+	AccessLog       string // Which decisions to log: "deny" (default), "all", "off"
 	// WAF Integration Settings
 	WAFEnabled       bool   // Enable Web Application Firewall integration
 	WAFURL           string // WAF service base URL
@@ -52,7 +54,8 @@ func Load() *Config {
 		WriteTimeout:    utils.GetInt("WRITE_TIMEOUT", 10),    // 10 seconds
 		ShutdownTimeout: utils.GetInt("SHUTDOWN_TIMEOUT", 15), // 15 seconds
 		EnableMetrics:   utils.GetBool("ENABLE_METRICS", false),
-		FailOpen:        utils.GetBool("FAIL_OPEN", true), // Default: true (allow-all mode)
+		FailOpen:        utils.GetBool("FAIL_OPEN", true),      // Default: true (allow-all mode)
+		AccessLog:       utils.GetString("ACCESS_LOG", "deny"), // Default: log denials only
 		// WAF Integration
 		WAFEnabled:       utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
 		WAFURL:           utils.GetString("WAF_URL", "https://waf-service:8443"),

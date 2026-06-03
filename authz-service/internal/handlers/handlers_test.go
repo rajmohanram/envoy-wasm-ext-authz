@@ -15,7 +15,7 @@ import (
 func TestAuthzHandlerFailOpen(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false) // fail_open=true, no WAF
+	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true, no WAF
 
 	req := httptest.NewRequest("POST", "/v1/test", strings.NewReader(`{"test":"data"}`))
 	w := httptest.NewRecorder()
@@ -43,7 +43,7 @@ func TestAuthzHandlerFailOpen(t *testing.T) {
 func TestAuthzHandlerFailClosed(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, false, nil, false) // fail_open=false, no WAF
+	handler := NewAuthzHandler(log, m, false, nil, false, "all") // fail_open=false, no WAF
 
 	req := httptest.NewRequest("POST", "/v1/test", strings.NewReader(`{"test":"data"}`))
 	w := httptest.NewRecorder()
@@ -73,7 +73,7 @@ func TestAuthzHandlerFailClosed(t *testing.T) {
 func TestAuthzHandlerMaxBodySize(t *testing.T) {
 	log := logger.New("debug")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false) // fail_open=true
+	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true
 
 	// Create large body
 	largeBody := strings.Repeat("x", 200)
@@ -103,7 +103,7 @@ func TestAuthzHandlerMaxBodySize(t *testing.T) {
 func TestAuthzHandlerMetrics(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	// Make multiple requests
 	for i := 0; i < 5; i++ {
@@ -184,7 +184,7 @@ func TestMetricsHandler(t *testing.T) {
 func TestAuthzHandlerDifferentMethods(t *testing.T) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH"}
 
@@ -206,7 +206,7 @@ func TestAuthzHandlerDifferentMethods(t *testing.T) {
 func TestAuthzHandlerEmptyBody(t *testing.T) {
 	log := logger.New("debug")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	req := httptest.NewRequest("POST", "/v1/test", nil)
 	w := httptest.NewRecorder()
@@ -223,7 +223,7 @@ func TestAuthzHandlerEmptyBody(t *testing.T) {
 func BenchmarkAuthzHandler(b *testing.B) {
 	log := logger.New("error") // Minimal logging
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	req := httptest.NewRequest("POST", "/v1/test", nil)
 
@@ -238,7 +238,7 @@ func BenchmarkAuthzHandler(b *testing.B) {
 func BenchmarkAuthzHandlerWithBody(b *testing.B) {
 	log := logger.New("error")
 	m := metrics.New()
-	handler := NewAuthzHandler(log, m, true, nil, false)
+	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
 	body := `{"user":"test","action":"read","resource":"document"}`
 

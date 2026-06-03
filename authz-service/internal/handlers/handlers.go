@@ -18,6 +18,30 @@ import (
 	"time"
 )
 
+// accessLogMode controls which authorization decisions are written to the
+// access log. Denials are logged by default so that high-RPS, mostly-allow
+// traffic stays out of container logs.
+type accessLogMode int
+
+const (
+	accessLogDeny accessLogMode = iota // log denials only (default)
+	accessLogAll                       // log every decision (allow and deny)
+	accessLogOff                       // disable access logging
+)
+
+// parseAccessLogMode maps the ACCESS_LOG env value to a mode. Unknown/empty
+// values default to deny-only.
+func parseAccessLogMode(s string) accessLogMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "all":
+		return accessLogAll
+	case "off", "none":
+		return accessLogOff
+	default:
+		return accessLogDeny
+	}
+}
+
 // AuthzHandler handles authorization requests (reverse proxy mode)
 // Supports two modes based on fail_open configuration:
 // - fail_open=true: Allow all requests immediately
@@ -28,16 +52,19 @@ type AuthzHandler struct {
 	failOpen   bool // If true, allow all; if false, forward to WAF
 	wafClient  *waf.Client
 	wafEnabled bool
+	accessLog  accessLogMode
 }
 
-// NewAuthzHandler creates a new authorization handler
-func NewAuthzHandler(log *logger.Logger, m *metrics.Metrics, failOpen bool, wafClient *waf.Client, wafEnabled bool) *AuthzHandler {
+// NewAuthzHandler creates a new authorization handler.
+// accessLog selects which decisions are logged ("deny" [default], "all", "off").
+func NewAuthzHandler(log *logger.Logger, m *metrics.Metrics, failOpen bool, wafClient *waf.Client, wafEnabled bool, accessLog string) *AuthzHandler {
 	return &AuthzHandler{
 		logger:     log,
 		metrics:    m,
 		failOpen:   failOpen,
 		wafClient:  wafClient,
 		wafEnabled: wafEnabled,
+		accessLog:  parseAccessLogMode(accessLog),
 	}
 }
 
@@ -54,37 +81,46 @@ func NewAuthzHandler(log *logger.Logger, m *metrics.Metrics, failOpen bool, wafC
 func (h *AuthzHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	// Log request with client IP chain (supports X-Forwarded-For)
-	h.logRequest(r)
+	// Make authorization decision, respond, record metrics.
+	allowed, reason := h.authorize(r)
+	h.sendAuthzResponse(w, allowed, reason)
+	dur := time.Since(start)
+	h.recordMetrics(allowed, dur)
 
-	// Only log headers when DEBUG logging is enabled to minimize overhead
+	// Access logging (denials by default; see logDecision).
+	h.logDecision(r, allowed, reason, dur)
+}
+
+// logDecision emits a single access-log line per request. To keep high-RPS,
+// mostly-allow traffic out of container logs, only DENY decisions are logged by
+// default (ACCESS_LOG=deny). ACCESS_LOG=all also logs allows; ACCESS_LOG=off
+// disables access logging. Errors and warnings elsewhere are unaffected.
+//
+// The allocating source string is only built on a path that actually logs, so
+// the default allow path performs no logging work here.
+func (h *AuthzHandler) logDecision(r *http.Request, allowed bool, reason string, dur time.Duration) {
+	if h.accessLog == accessLogOff || (allowed && h.accessLog != accessLogAll) {
+		return
+	}
+
+	if allowed {
+		h.logger.Info("AUTHZ ALLOW: %s %s from %s in %v", r.Method, r.URL.Path, clientSource(r), dur)
+	} else {
+		h.logger.Warn("AUTHZ DENY: %s %s from %s in %v (%s)", r.Method, r.URL.Path, clientSource(r), dur, reason)
+	}
+
 	if h.logger.IsDebugEnabled() {
 		h.logHeaders(r)
 	}
-
-	// Make authorization decision
-	allowed, reason := h.authorize(r)
-
-	// Send response and record metrics
-	h.sendAuthzResponse(w, allowed, reason)
-	h.recordMetrics(allowed, time.Since(start))
-
-	// Log final decision
-	decision := "allowed"
-	if !allowed {
-		decision = "denied"
-	}
-	h.logger.Info("Request %s %s processed in %v (%s)", r.Method, r.URL.Path, time.Since(start), decision)
 }
 
-// logRequest logs the incoming request with source IP information
-func (h *AuthzHandler) logRequest(r *http.Request) {
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		h.logger.Info("AUTHZ REQUEST: %s %s from %s (XFF: %s)", r.Method, r.URL.Path, r.RemoteAddr, xff)
-	} else {
-		h.logger.Info("AUTHZ REQUEST: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+// clientSource returns the caller address with the X-Forwarded-For chain (if
+// present). Only called for logged requests (denials by default).
+func clientSource(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		return r.RemoteAddr + " (XFF: " + xff + ")"
 	}
+	return r.RemoteAddr
 }
 
 // authorize makes the authorization decision based on configuration
@@ -138,58 +174,82 @@ func (h *AuthzHandler) logHeaders(r *http.Request) {
 	}
 }
 
-// sendAuthzResponse sends authorization response
-func (h *AuthzHandler) sendAuthzResponse(w http.ResponseWriter, allowed bool, reason string) {
-	decision := types.AuthzResponse{
-		Allowed: allowed,
-		Reason:  reason,
+// responseCache holds pre-marshaled JSON for the fixed-text decisions on the
+// hot path, so the common allow/deny responses are served with a single Write
+// and no per-request JSON encoding. Bytes are byte-for-byte identical to
+// json.NewEncoder(w).Encode(...) (compact JSON + trailing newline).
+var responseCache = buildResponseCache()
+
+func buildResponseCache() map[string][]byte {
+	responses := []types.AuthzResponse{
+		{Allowed: true, Reason: "Allow-all mode (fail_open=true)"},
+		{Allowed: false, Reason: "WAF not enabled (fail_open=false)"},
+		{Allowed: true, Reason: "WAF unavailable (fail-open)"},
+		{Allowed: false, Reason: "WAF unavailable (fail-closed)"},
+	}
+	// Pre-cache common WAF status decisions (e.g. "WAF decision: 200"), which
+	// are the hot responses when a WAF is enabled.
+	for _, code := range []int{200, 204, 301, 302, 400, 401, 403, 404, 429, 500, 502, 503} {
+		responses = append(responses, types.AuthzResponse{
+			Allowed: waf.IsAllowed(code),
+			Reason:  fmt.Sprintf("WAF decision: %d", code),
+		})
 	}
 
+	cache := make(map[string][]byte, len(responses))
+	for _, resp := range responses {
+		b, err := json.Marshal(resp)
+		if err != nil {
+			continue
+		}
+		cache[resp.Reason] = append(b, '\n') // match json.Encoder's trailing newline
+	}
+	return cache
+}
+
+// sendAuthzResponse writes the authorization decision as JSON (HTTP 200).
+// Fixed-text decisions are served from responseCache; any dynamic reason falls
+// back to streaming JSON encoding.
+func (h *AuthzHandler) sendAuthzResponse(w http.ResponseWriter, allowed bool, reason string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
-	if err := json.NewEncoder(w).Encode(decision); err != nil {
+	if cached, ok := responseCache[reason]; ok {
+		if _, err := w.Write(cached); err != nil {
+			h.logger.Error("Failed to write response: %v", err)
+			h.metrics.IncErrors()
+		}
+		return
+	}
+
+	if err := json.NewEncoder(w).Encode(types.AuthzResponse{Allowed: allowed, Reason: reason}); err != nil {
 		h.logger.Error("Failed to encode response: %v", err)
 		h.metrics.IncErrors()
 	}
 }
 
-// callWAF forwards the request to WAF and makes authorization decision
-// Uses streaming reverse proxy for optimal performance (zero-copy) in all scenarios
+// callWAF forwards the request to the WAF and derives the decision from the
+// WAF's HTTP status code. The body is streamed (not buffered) and the inbound
+// request context is propagated so a cancelled caller cancels the WAF call.
 func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
-	// Add AUTHZ service's client IP to X-Forwarded-For chain
-	// This ensures WAF knows the full proxy chain
+	// Add this service's client IP to the X-Forwarded-For chain so the WAF
+	// sees the full proxy path.
 	h.appendClientIPToXFF(r)
 
-	h.logger.Info("Forwarding request to WAF: %s %s", r.Method, r.URL.Path)
+	h.logger.Debug("Forwarding request to WAF: %s %s", r.Method, r.URL.Path)
 
-	// Create a custom response writer to capture the status code
-	captureWriter := &statusCapturingWriter{
-		ResponseWriter: h.createDummyResponseWriter(),
-		statusCode:     200, // Default
-	}
-
-	// Stream to WAF using reverse proxy (zero-copy, maximum performance)
-	err := h.wafClient.StreamRequest(captureWriter, r)
+	status, err := h.wafClient.Decide(r)
 	if err != nil {
-		h.logger.Error("WAF streaming call failed: %v", err)
+		h.logger.Error("WAF call failed: %v", err)
 		if h.failOpen {
 			return true, "WAF unavailable (fail-open)"
 		}
 		return false, "WAF unavailable (fail-closed)"
 	}
 
-	// Decision based on captured status code
-	allowed := waf.IsAllowed(captureWriter.statusCode)
-	reason := fmt.Sprintf("WAF decision: %d", captureWriter.statusCode)
-
-	if allowed {
-		h.logger.Info("WAF allowed request: status=%d", captureWriter.statusCode)
-	} else {
-		h.logger.Warn("WAF denied request: status=%d", captureWriter.statusCode)
-	}
-
-	return allowed, reason
+	allowed := waf.IsAllowed(status)
+	h.logger.Debug("WAF decision: status=%d allowed=%t", status, allowed)
+	return allowed, fmt.Sprintf("WAF decision: %d", status)
 }
 
 // appendClientIPToXFF adds the client IP from RemoteAddr to X-Forwarded-For header
@@ -209,45 +269,6 @@ func (h *AuthzHandler) appendClientIPToXFF(r *http.Request) {
 	}
 
 	h.logger.Debug("Updated X-Forwarded-For: %s", r.Header.Get("X-Forwarded-For"))
-}
-
-// statusCapturingWriter captures the HTTP status code from WAF response
-type statusCapturingWriter struct {
-	http.ResponseWriter
-	statusCode int
-}
-
-func (w *statusCapturingWriter) WriteHeader(code int) {
-	w.statusCode = code
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusCapturingWriter) Write(b []byte) (int, error) {
-	return w.ResponseWriter.Write(b)
-}
-
-// createDummyResponseWriter creates a dummy response writer for capturing WAF response
-func (h *AuthzHandler) createDummyResponseWriter() http.ResponseWriter {
-	// Create a minimal response writer that discards the body
-	return &dummyResponseWriter{
-		header: make(http.Header),
-	}
-}
-
-type dummyResponseWriter struct {
-	header http.Header
-}
-
-func (w *dummyResponseWriter) Header() http.Header {
-	return w.header
-}
-
-func (w *dummyResponseWriter) Write(b []byte) (int, error) {
-	return len(b), nil // Discard body
-}
-
-func (w *dummyResponseWriter) WriteHeader(statusCode int) {
-	// No-op
 }
 
 // sendJSONResponse is a shared utility for sending JSON responses
