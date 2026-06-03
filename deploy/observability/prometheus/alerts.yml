@@ -1,0 +1,96 @@
+# Prometheus alerting rules for authz-service.
+#
+# Load via prometheus.yml:
+#   rule_files:
+#     - /etc/prometheus/alerts.yml
+#
+# Assumes the scrape job is named "authz-service" (see scrape-config.example.yml).
+# Tune thresholds to your SLOs before using in production.
+
+groups:
+  - name: authz-service.rules
+    rules:
+      # --- Availability ---
+      - alert: AuthzServiceDown
+        expr: up{job="authz-service"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "authz-service target down ({{ $labels.instance }})"
+          description: "Prometheus has not been able to scrape {{ $labels.instance }} for 2 minutes."
+
+      # --- WAF resilience ---
+      - alert: WAFCircuitBreakerOpen
+        expr: waf_circuit_breaker_state == 2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "WAF circuit breaker OPEN ({{ $labels.instance }})"
+          description: "The WAF is failing; authz decisions are falling back to the fail-open/closed posture instead of consulting the WAF."
+
+      - alert: WAFHighErrorRate
+        expr: |
+          sum by (instance) (rate(waf_requests_total{result="error"}[5m]))
+            / clamp_min(sum by (instance) (rate(waf_requests_total[5m])), 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: ">5% of WAF calls failing ({{ $labels.instance }})"
+          description: "{{ $value | humanizePercentage }} of WAF calls returned a transport error over the last 5m."
+
+      - alert: WAFLoadShedding
+        expr: sum by (instance) (rate(waf_requests_total{result="shed"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "authz-service is shedding WAF load ({{ $labels.instance }})"
+          description: "The concurrency limit (WAF_MAX_CONCURRENCY) is being hit and requests bypass the WAF. Raise the limit or scale the WAF."
+
+      # --- Decisions ---
+      - alert: AuthzHighDenyRatio
+        expr: |
+          sum by (instance) (rate(authz_requests_total{decision="deny"}[5m]))
+            / clamp_min(sum by (instance) (rate(authz_requests_total[5m])), 1) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High deny ratio >50% ({{ $labels.instance }})"
+          description: "{{ $value | humanizePercentage }} of requests were denied over 5m. Inspect the `reason` breakdown (authz_requests_total)."
+
+      # --- Latency (SLO) ---
+      - alert: AuthzHighLatencyP99
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, instance) (rate(authz_request_duration_seconds_bucket[5m]))) > 0.25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "authz p99 latency > 250ms ({{ $labels.instance }})"
+          description: "p99 authz handling latency is {{ $value | humanizeDuration }}."
+
+      - alert: WAFHighLatencyP99
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, instance) (rate(waf_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "WAF p99 latency > 1s ({{ $labels.instance }})"
+          description: "p99 authz→WAF call latency is {{ $value | humanizeDuration }}."
+
+      # --- Process health ---
+      - alert: AuthzPanics
+        expr: increase(authz_panics_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "authz-service recovered a panic ({{ $labels.instance }})"
+          description: "{{ $value | printf \"%.0f\" }} panic(s) were recovered in the last 5m."
