@@ -1,7 +1,8 @@
 # authz-service (Go) — Implementation Details
 
-A small, dependency-light HTTP service (Go 1.26; only third-party dep is
-`zerolog`) that acts as the control + decision plane for the WASM filter. It:
+A small, dependency-light HTTP service (Go 1.26; runtime deps are `zerolog` for
+logging and `automaxprocs` for container CPU-quota awareness) that acts as the
+control + decision plane for the WASM filter. It:
 
 1. **Serves Protobuf descriptors** to the plugin (`/descriptors`).
 2. **Renders allow/deny decisions** on `/authorize` — either fail-open

@@ -88,7 +88,7 @@ the sample at them (see [`deploy/README.md`](./deploy/README.md)).
 
 - **WASM plugin:** `cargo build --target wasm32-wasip1 --release`; size-optimized
   (`opt-level="z"`, LTO, stripped → ~0.5 MB).
-- **authz-service:** Go 1.26, single third-party dep (`zerolog`); multi-arch
+- **authz-service:** Go 1.26, small dep set (`zerolog`, `automaxprocs`); multi-arch
   (`linux/amd64`, `linux/arm64`) Docker image.
 - **GitHub Actions:** path-filtered CI (fmt/lint/vet/test/build for both), and
   tag-driven releases (`v*.*.*`) publishing the Docker image to GHCR plus the

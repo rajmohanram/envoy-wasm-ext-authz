@@ -54,3 +54,22 @@ func PanicRecovery(log *logger.Logger, m *metrics.Metrics) func(http.Handler) ht
 		})
 	}
 }
+
+// BodyLimit returns middleware that caps the request body size to maxBytes by
+// wrapping it in http.MaxBytesReader. Reads beyond the limit fail, protecting
+// the service (and the downstream WAF) from oversized-body DoS. A maxBytes of 0
+// or less disables the limit (pass-through). Bodies that are never read (e.g.
+// fail-open mode) are unaffected.
+func BodyLimit(maxBytes int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if maxBytes <= 0 {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

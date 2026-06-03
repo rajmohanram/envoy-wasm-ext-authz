@@ -13,6 +13,7 @@ import (
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/types"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/utils"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/waf"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -255,10 +256,11 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 // appendClientIPToXFF adds the client IP from RemoteAddr to X-Forwarded-For header
 // This maintains the proxy chain: client -> envoy -> authz -> waf
 func (h *AuthzHandler) appendClientIPToXFF(r *http.Request) {
-	// Extract IP from RemoteAddr (format: "ip:port")
+	// Extract host from RemoteAddr ("ip:port"). net.SplitHostPort handles IPv6
+	// (e.g. "[::1]:443") correctly, unlike a naive LastIndex(":").
 	clientIP := r.RemoteAddr
-	if idx := strings.LastIndex(clientIP, ":"); idx != -1 {
-		clientIP = clientIP[:idx] // Remove port
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		clientIP = host
 	}
 
 	// Append to X-Forwarded-For chain

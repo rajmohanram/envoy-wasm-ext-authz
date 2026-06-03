@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"go.uber.org/automaxprocs/maxprocs"
 )
 
 func main() {
@@ -33,6 +35,12 @@ func main() {
 	}()
 	log.Info("=== gRPC Authorization Service (Reverse Proxy Mode) ===")
 	log.Info("Version: 3.0.0")
+
+	// Align GOMAXPROCS with the container's CPU quota (cgroup). Without this, Go
+	// sees all host cores under a k8s CPU limit and thrashes the scheduler.
+	if _, err := maxprocs.Set(maxprocs.Logger(log.Info)); err != nil {
+		log.Warn("Failed to set GOMAXPROCS from cgroup quota: %v", err)
+	}
 
 	// Log fail_open mode
 	if cfg.FailOpen {
@@ -139,12 +147,17 @@ func main() {
 		authzHandler.ServeHTTP(w, r)
 	})
 
-	// Apply middleware: Only panic recovery (KISS principle)
-	// Rate limiting, logging, and request IDs are handled by Envoy
+	// Apply middleware: body-size limit (DoS hardening) wrapped by panic recovery.
+	// Rate limiting, logging, and request IDs are handled by Envoy.
 	var handler http.Handler = mux
+	handler = middleware.BodyLimit(cfg.MaxRequestBodyBytes)(handler)
 	handler = middleware.PanicRecovery(log, m)(handler)
 
-	log.Info("Middleware enabled: panic-recovery only (KISS - other concerns handled by Envoy)")
+	if cfg.MaxRequestBodyBytes > 0 {
+		log.Info("Middleware enabled: panic-recovery + body-limit (%d bytes)", cfg.MaxRequestBodyBytes)
+	} else {
+		log.Info("Middleware enabled: panic-recovery (body-limit disabled)")
+	}
 
 	// Get TLS configuration from environment variables
 	certFile := os.Getenv("TLS_CERT_FILE")
@@ -162,6 +175,10 @@ func main() {
 	wafProxyHandlerWrapped = middleware.PanicRecovery(log, m)(wafProxyHandlerWrapped)
 
 	wafProxyServer := createHTTPServer(":"+cfg.WAFProxyPort, wafProxyHandlerWrapped, cfg)
+
+	// Fatal listener errors are surfaced here so both servers can shut down
+	// gracefully and the logger can flush (log.Fatal would os.Exit and skip that).
+	serverErr := make(chan error, 2)
 
 	// Start server in a goroutine
 	go func() {
@@ -185,7 +202,7 @@ func main() {
 		}
 
 		if err != nil && err != http.ErrServerClosed {
-			log.Fatal("Failed to start main server: %v", err)
+			serverErr <- fmt.Errorf("main server: %w", err)
 		}
 	}()
 
@@ -204,18 +221,21 @@ func main() {
 		}
 
 		if err != nil && err != http.ErrServerClosed {
-			log.Fatal("Failed to start WAF proxy server: %v", err)
+			serverErr <- fmt.Errorf("WAF proxy server: %w", err)
 		}
 	}()
 
 	log.Info("Server started successfully")
 
-	// Wait for interrupt signal to gracefully shutdown the server
+	// Wait for an interrupt signal or a fatal server error, then shut down both.
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	log.Info("Servers shutting down...")
+	select {
+	case sig := <-quit:
+		log.Info("Received signal %v, shutting down...", sig)
+	case err := <-serverErr:
+		log.Error("Fatal server error, shutting down: %v", err)
+	}
 
 	// Graceful shutdown with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownTimeout)*time.Second)
@@ -254,13 +274,17 @@ func main() {
 	}
 }
 
-// createHTTPServer creates an HTTP server with common configuration
+// createHTTPServer creates an HTTP server with common configuration.
+// ReadHeaderTimeout bounds the header-read phase (Slowloris protection) and
+// MaxHeaderBytes caps header size to limit memory-exhaustion attacks.
 func createHTTPServer(addr string, handler http.Handler, cfg *config.Config) *http.Server {
 	return &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  time.Duration(cfg.ReadTimeout) * time.Second,
-		WriteTimeout: time.Duration(cfg.WriteTimeout) * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:              addr,
+		Handler:           handler,
+		ReadTimeout:       time.Duration(cfg.ReadTimeout) * time.Second,
+		ReadHeaderTimeout: time.Duration(cfg.ReadTimeout) * time.Second,
+		WriteTimeout:      time.Duration(cfg.WriteTimeout) * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    cfg.MaxHeaderBytes,
 	}
 }

@@ -23,6 +23,8 @@ values fall back to the defaults below).
 | `WAF_URL`             | `https://waf-service:8443` | WAF service base URL.                                                                         |
 | `WAF_TIMEOUT`         | `5`                        | WAF request timeout (seconds).                                                                |
 | `WAF_TLS_SKIP_VERIFY` | `false`                    | Skip WAF TLS verification — **dev only**, insecure.                                           |
+| `MAX_HEADER_BYTES`    | `1048576`                  | Max request header size in bytes (1 MiB). Caps header memory-exhaustion attacks.             |
+| `MAX_REQUEST_BODY_BYTES` | `4194304`               | Max request body size in bytes (4 MiB; `0` = unlimited). Far above the WASM 256 KiB cap.     |
 
 Not in the `Config` struct but read directly in `main.go`:
 
@@ -32,6 +34,15 @@ Not in the `Config` struct but read directly in `main.go`:
 | `TLS_CERT_FILE`   | Optional  | TLS certificate. If set with `TLS_KEY_FILE`, both servers serve HTTPS (HTTP/2); otherwise plain HTTP.                                           |
 | `TLS_KEY_FILE`    | Optional  | TLS private key (paired with `TLS_CERT_FILE`).                                                                                                  |
 | `PPROF_ADDR`      | Optional  | If set (e.g. `127.0.0.1:6060`), starts a `net/http/pprof` profiling listener on that address. Bind to localhost — never expose it publicly.      |
+
+### Go runtime tuning (containers)
+
+- **`GOMAXPROCS`** is set automatically from the container's CPU quota at startup
+  (via `automaxprocs`), so the Go scheduler matches the cgroup limit instead of
+  the host core count. Set `GOMAXPROCS` explicitly only to override.
+- **`GOMEMLIMIT`** (read natively by the Go runtime) should be set to a soft
+  memory ceiling (e.g. `GOMEMLIMIT=450MiB` under a 512 MiB limit) so the GC runs
+  before the container is OOM-killed.
 
 ## WASM filter — plugin JSON config
 

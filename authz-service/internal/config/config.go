@@ -15,6 +15,8 @@
 //   - WAF_TIMEOUT: WAF request timeout in seconds - default: 5
 //   - WAF_TLS_SKIP_VERIFY: Skip TLS verification (insecure, use only in dev) - default: false
 //   - ACCESS_LOG: Which decisions to log: "deny" (default), "all", or "off"
+//   - MAX_HEADER_BYTES: Max request header size in bytes - default: 1048576 (1 MiB)
+//   - MAX_REQUEST_BODY_BYTES: Max request body size in bytes (0 = unlimited) - default: 4194304 (4 MiB)
 package config
 
 import (
@@ -33,6 +35,9 @@ type Config struct {
 	EnableMetrics   bool   // Enable /metrics endpoint for performance monitoring
 	FailOpen        bool   // Authorization mode: true=allow all, false=check with WAF
 	AccessLog       string // Which decisions to log: "deny" (default), "all", "off"
+	// Inbound request limits (DoS hardening)
+	MaxHeaderBytes      int   // Max request header size in bytes
+	MaxRequestBodyBytes int64 // Max request body size in bytes (0 = unlimited)
 	// WAF Integration Settings
 	WAFEnabled       bool   // Enable Web Application Firewall integration
 	WAFURL           string // WAF service base URL
@@ -56,6 +61,10 @@ func Load() *Config {
 		EnableMetrics:   utils.GetBool("ENABLE_METRICS", false),
 		FailOpen:        utils.GetBool("FAIL_OPEN", true),      // Default: true (allow-all mode)
 		AccessLog:       utils.GetString("ACCESS_LOG", "deny"), // Default: log denials only
+		// Inbound request limits (DoS hardening). Body default (4MiB) is far above
+		// the WASM plugin's 256KiB authz-request cap, so real traffic is unaffected.
+		MaxHeaderBytes:      utils.GetInt("MAX_HEADER_BYTES", 1<<20),              // 1 MiB
+		MaxRequestBodyBytes: int64(utils.GetInt("MAX_REQUEST_BODY_BYTES", 4<<20)), // 4 MiB
 		// WAF Integration
 		WAFEnabled:       utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
 		WAFURL:           utils.GetString("WAF_URL", "https://waf-service:8443"),

@@ -2,7 +2,10 @@ module github.com/rajmohanram/envoy-wasm-ext-authz/authz-service
 
 go 1.26
 
-require github.com/rs/zerolog v1.34.0
+require (
+	github.com/rs/zerolog v1.34.0
+	go.uber.org/automaxprocs v1.6.0
+)
 
 require (
 	github.com/mattn/go-colorable v0.1.13 // indirect
