@@ -87,20 +87,22 @@ are commented out). Highlights:
 - **`ci-success`** summary job fails if any required job failed; skipped WASM jobs
   are tolerated.
 
-## Releases — `.github/workflows/release.yml`
+## Releases — `.github/workflows/release-please.yml`
 
-Triggers: pushing a tag matching `v*.*.*` (or manual dispatch with a tag input).
-It:
+Versioning and releases for **authz-service** are automated from Conventional
+Commits via **release-please** — the version (major/minor/patch) is derived from
+commit messages, and merging the generated "Release PR" cuts the tag
+(`authz-service-vX.Y.Z`), creates the GitHub Release, and triggers the artifact
+builds:
 
-- Builds the Go binary for linux amd64 & arm64 with version stamping
-  (`-X main.Version=<tag>`) and packages each as a `.tar.gz`.
-- Builds and **pushes** a multi-arch Docker image to GHCR at
-  `ghcr.io/<owner>/<repo>/authz-service`, tagged via `docker/metadata-action`
-  (`{{version}}`, `{{major}}.{{minor}}`, `{{major}}`, and `sha`).
-- Builds the WASM plugin (if `Cargo.toml` exists) and uploads the `.wasm`.
-- Creates a GitHub Release (`softprops/action-gh-release`) attaching the
-  tarballs and `.wasm`, with auto-generated notes. Tags containing
-  `alpha`/`beta`/`rc` are marked pre-release.
+- Server binaries for linux amd64 & arm64, version-stamped
+  (`-X main.Version=<semver>`), attached to the release as `.tar.gz`.
+- A multi-arch Docker image pushed to GHCR at
+  `ghcr.io/<owner>/<repo>/authz-service`, tagged `{{version}}`,
+  `{{major}}.{{minor}}`, `{{major}}`, and `latest`.
+
+See **[releasing.md](./releasing.md)** for the full flow and how to add the
+wasm-plugin as a second release component.
 
 ## Dependency automation
 

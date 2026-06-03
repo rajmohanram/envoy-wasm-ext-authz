@@ -18,13 +18,18 @@ help:
 	@echo "  make docker-build   - Build Docker image"
 	@echo "  make docker-run     - Run in Docker container"
 
+# Version stamped into the binary. Released builds inject the semver; local
+# builds derive it from git (nearest tag) and fall back to "dev".
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.Version=$(VERSION)
+
 build:
-	@echo "→ Building authz-service..."
+	@echo "→ Building authz-service ($(VERSION))..."
 	@mkdir -p bin
-	go build -o bin/authz-service ./cmd/server
+	go build -ldflags="$(LDFLAGS)" -o bin/authz-service ./cmd/server
 	@echo "→ Building for Linux ARM64/AMD64..."
-	GOOS=linux GOARCH=arm64 go build -o bin/authz-service-arm64 ./cmd/server
-	GOOS=linux GOARCH=amd64 go build -o bin/authz-service-amd64 ./cmd/server
+	GOOS=linux GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o bin/authz-service-arm64 ./cmd/server
+	GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/authz-service-amd64 ./cmd/server
 	@echo "✓ Build complete: bin/authz-service-arm64 and bin/authz-service-amd64"
 
 run:
