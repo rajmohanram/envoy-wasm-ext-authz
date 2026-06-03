@@ -125,7 +125,9 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
 ## Health & metrics
 
 - `GET /health` → liveness alias (backward compatible) →
-  `{ "status": "healthy", "timestamp": <unix>, "service": "grpc-authz-service" }`.
+  `{ "status": "healthy", "timestamp": <unix>, "service": "grpc-authz-service", "version": "<build version>" }`.
+  The `version` is the release-stamped build version (see
+  [releasing.md](./releasing.md)) — handy for confirming what is deployed.
 - `GET /health/live` → **liveness** (process is up; always 200).
 - `GET /health/ready` → **readiness** (200 `{"status":"ready"}` / 503
   `{"status":"not_ready",...}`). In fail-closed mode it reports not-ready while
