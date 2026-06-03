@@ -88,6 +88,29 @@ output, no per-request JSON encoding). Every decision records metrics
 **logs denials only by default** (`ACCESS_LOG=deny|all|off`); headers are logged
 only at debug level, with sensitive headers masked.
 
+### Access-log format
+
+By default (`LOG_FORMAT=json`) the access log is **field-level** (queryable in
+log aggregators); with `LOG_FORMAT=console` it is the human-readable single line.
+Denials log at `warn`, allows at `info`. JSON fields:
+
+| Field | Meaning |
+| --- | --- |
+| `event` | Always `authz_decision` — stable key to select all access logs. |
+| `decision` | `allow` or `deny`. |
+| `method`, `path` | HTTP method and gRPC path (`/package.Service/Method`). |
+| `peer` | Immediate caller (Envoy) `RemoteAddr`. |
+| `xff` | `X-Forwarded-For` chain (real client → proxies), if present. |
+| `reason` | Decision reason; for denials mirrors the WAF/fallback cause. Pairs with the `authz_requests_total` metric `reason` label. |
+| `duration_ms` | Handler latency in milliseconds. |
+| `level`, `time`, `message` | zerolog standard fields (`message` is `authz allow`/`authz deny`). |
+
+```json
+{"level":"warn","time":"2026-06-03T12:34:56Z","message":"authz deny","event":"authz_decision",
+ "decision":"deny","method":"POST","path":"/pkg.Svc/Method","peer":"10.0.0.5:54321",
+ "reason":"WAF decision: 403","duration_ms":3.1}
+```
+
 ## The `/descriptors` endpoints (`DescriptorHandler`)
 
 ```

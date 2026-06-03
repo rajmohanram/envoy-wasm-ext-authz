@@ -43,8 +43,8 @@ Not in the `Config` struct but read directly in `main.go`:
 
 Read directly by the logger:
 
-- **`LOG_FORMAT`** — `json` (structured, recommended for production log
-  aggregation) or `console` (human-readable text, default).
+- **`LOG_FORMAT`** — `json` (structured, machine-parseable; **default**) or
+  `console` (human-readable text; set `LOG_FORMAT=console` for local dev).
 - **`LOG_ASYNC`** (default `true`), **`LOG_BUFFER_SIZE`** (default `5000`),
   **`LOG_DROP_ON_OVERFLOW`** (default `true`) — async ring-buffer logging.
 - Access logging is controlled by `ACCESS_LOG` (above): denials only by default.

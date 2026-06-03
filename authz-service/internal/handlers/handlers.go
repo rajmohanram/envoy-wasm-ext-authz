@@ -131,15 +131,51 @@ func (h *AuthzHandler) logDecision(r *http.Request, allowed bool, reason string,
 		return
 	}
 
-	if allowed {
-		h.logger.Info("AUTHZ ALLOW: %s %s from %s in %v", r.Method, r.URL.Path, clientSource(r), dur)
+	// In json mode emit queryable fields; in console mode keep the human line.
+	if h.logger.IsStructured() {
+		h.logAccessJSON(r, allowed, reason, dur)
 	} else {
-		h.logger.Warn("AUTHZ DENY: %s %s from %s in %v (%s)", r.Method, r.URL.Path, clientSource(r), dur, reason)
+		h.logAccessText(r, allowed, reason, dur)
 	}
 
 	if h.logger.IsDebugEnabled() {
 		h.logHeaders(r)
 	}
+}
+
+// logAccessText emits the human-readable single-line access log (console mode).
+func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason string, dur time.Duration) {
+	if allowed {
+		h.logger.Info("AUTHZ ALLOW: %s %s from %s in %v", r.Method, r.URL.Path, clientSource(r), dur)
+	} else {
+		h.logger.Warn("AUTHZ DENY: %s %s from %s in %v (%s)", r.Method, r.URL.Path, clientSource(r), dur, reason)
+	}
+}
+
+// logAccessJSON emits a field-level access log (json mode). Denials log at warn
+// so they stand out; allows (ACCESS_LOG=all) log at info. The "event" field is a
+// stable key for filtering all access logs; "reason" pairs with the
+// authz_requests_total metric's reason label for log/metric correlation.
+func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason string, dur time.Duration) {
+	level := logger.InfoLevel
+	decision := "allow"
+	if !allowed {
+		level = logger.WarnLevel
+		decision = "deny"
+	}
+
+	e := h.logger.Entry(level).
+		Str("event", "authz_decision").
+		Str("decision", decision).
+		Str("method", r.Method).
+		Str("path", r.URL.Path).
+		Str("peer", r.RemoteAddr).
+		Str("reason", reason).
+		Dur("duration_ms", dur)
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		e = e.Str("xff", xff)
+	}
+	e.Msg("authz " + decision)
 }
 
 // clientSource returns the caller address with the X-Forwarded-For chain (if
@@ -158,7 +194,9 @@ func (h *AuthzHandler) authorize(r *http.Request) (allowed bool, reason string) 
 	}
 
 	if !h.wafEnabled {
-		h.logger.Warn("WAF not enabled but fail_open=false - denying request by default")
+		// Per-request detail stays at Debug to avoid flooding; the deny is
+		// captured by the access log (reason) and the authz_requests_total metric.
+		h.logger.Debug("WAF not enabled but fail_open=false - denying request by default")
 		return false, "WAF not enabled (fail_open=false)"
 	}
 
