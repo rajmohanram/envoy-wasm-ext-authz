@@ -1,0 +1,138 @@
+# Configuration Reference
+
+Two things are configured independently: the **Go authz-service** (environment
+variables) and the **Rust WASM filter** (JSON in the Envoy config).
+
+## authz-service — environment variables
+
+Loaded by `internal/config/config.go` (`Load()` never fails; missing/invalid
+values fall back to the defaults below).
+
+| Variable              | Default                    | Description                                                                                   |
+| --------------------- | -------------------------- | --------------------------------------------------------------------------------------------- |
+| `PORT`                | `443`                      | Main authorization server port.                                                               |
+| `WAF_PROXY_PORT`      | `8443`                     | Port for the WAF-proxy server (receives WAF-inspected traffic).                               |
+| `LOG_LEVEL`           | `info`                     | `debug` \| `info` \| `warn` \| `error`. Lower-cased on load.                                  |
+| `READ_TIMEOUT`        | `10`                       | HTTP read timeout (seconds).                                                                  |
+| `WRITE_TIMEOUT`       | `10`                       | HTTP write timeout (seconds).                                                                 |
+| `SHUTDOWN_TIMEOUT`    | `15`                       | Graceful shutdown timeout (seconds).                                                          |
+| `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics`.                                                                        |
+| `FAIL_OPEN`           | `true`                     | `true` = allow all; `false` = delegate decision to the WAF.                                   |
+| `WAF_ENABLED`         | `false`                    | Enable WAF integration. With `FAIL_OPEN=false` **and** this `false`, all requests are denied. |
+| `WAF_URL`             | `https://waf-service:8443` | WAF service base URL.                                                                         |
+| `WAF_TIMEOUT`         | `5`                        | WAF request timeout (seconds).                                                                |
+| `WAF_TLS_SKIP_VERIFY` | `false`                    | Skip WAF TLS verification — **dev only**, insecure.                                           |
+
+Not in the `Config` struct but read directly in `main.go`:
+
+| Variable          | Required? | Description                                                                                                                                     |
+| ----------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DESCRIPTOR_FILE` | **Yes**   | Path to the Protobuf descriptor set file. The service **exits** if unset or unreadable. Its base filename becomes the descriptor's served name. |
+| `TLS_CERT_FILE`   | Optional  | TLS certificate. If set with `TLS_KEY_FILE`, both servers serve HTTPS (HTTP/2); otherwise plain HTTP.                                           |
+| `TLS_KEY_FILE`    | Optional  | TLS private key (paired with `TLS_CERT_FILE`).                                                                                                  |
+
+## WASM filter — plugin JSON config
+
+Passed to the filter through the Envoy `Wasm` filter `configuration` field and
+parsed into `PluginConfig` (`wasm-plugin/src/config.rs`).
+
+| Field                     | Default         | Description                                                                                                                                         |
+| ------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `descriptor_path`         | —               | Path the filter GETs to fetch the descriptor, e.g. `/descriptors/service.pb?format=base64`. **Required in fail-closed mode**; ignored in fail-open. |
+| `ext_authz_cluster`       | `authz_cluster` | Envoy **cluster** name used for descriptor fetch and authz calls.                                                                                   |
+| `authz_service_authority` | `authz-service` | `:authority` header sent on those calls — must match the service's DNS name / TLS cert CN.                                                          |
+| `request_message_type`    | auto-detect     | Override the request message type instead of detecting it from the gRPC path.                                                                       |
+| `response_message_type`   | auto-detect     | Override the response message type.                                                                                                                 |
+| `authz_enabled`           | `false`         | Whether authorization runs. Must be consistent with `fail_open` (see below).                                                                        |
+| `fail_open`               | `true`          | `true` = pass-through (no authz, no descriptor); `false` = strict authorization.                                                                    |
+| `log_level`               | `info`          | `trace` \| `debug` \| `info` \| `warn`/`warning` \| `error` \| `critical`.                                                                          |
+
+### Validation rules (enforced in `on_configure`)
+
+An invalid combination returns `false`, which **stops the Envoy filter**:
+
+| `fail_open` | Requires                                             | Behavior                                                                                      |
+| ----------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `true`      | `authz_enabled = false`                              | Pure pass-through. No descriptor is loaded (any `descriptor_path` is ignored with a warning). |
+| `false`     | `authz_enabled = true` **and** `descriptor_path` set | Strict authorization. Descriptor fetched with retries; requests denied until it loads.        |
+
+### Minimal fail-open (pass-through) example
+
+```json
+{ "fail_open": true, "authz_enabled": false, "log_level": "info" }
+```
+
+### Fail-closed (strict) example
+
+```json
+{
+  "fail_open": false,
+  "authz_enabled": true,
+  "descriptor_path": "/descriptors/service.pb?format=base64",
+  "ext_authz_cluster": "authz_cluster",
+  "authz_service_authority": "authz-service",
+  "log_level": "info"
+}
+```
+
+### Envoy filter snippet
+
+```yaml
+http_filters:
+  - name: envoy.filters.http.wasm
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+      config:
+        name: "grpc_authz_filter"
+        root_id: "grpc_authz_filter"
+        vm_config:
+          runtime: "envoy.wasm.runtime.v8"
+          code:
+            local:
+              filename: "/etc/envoy/grpc_authz_filter.wasm"
+        configuration:
+          "@type": "type.googleapis.com/google.protobuf.StringValue"
+          value: |
+            {
+              "fail_open": false,
+              "authz_enabled": true,
+              "descriptor_path": "/descriptors/service.pb?format=base64",
+              "ext_authz_cluster": "authz_cluster",
+              "authz_service_authority": "authz-service"
+            }
+```
+
+You must also define an Envoy **cluster** named to match `ext_authz_cluster`
+that routes to the authz-service (with TLS configured so SNI/Host match
+`authz_service_authority`).
+
+## Generating the descriptor set
+
+```bash
+protoc \
+  --descriptor_set_out=service.pb \
+  --include_imports \
+  your_service.proto
+```
+
+Point `DESCRIPTOR_FILE` at `service.pb` on the authz-service, and set the
+plugin's `descriptor_path` to `/descriptors/service.pb?format=base64`.
+
+## Tunable constants (compile-time, `wasm-plugin/src/constants.rs`)
+
+These are not runtime config but document the safety/perf envelope:
+
+| Constant                              | Value     | Meaning                                          |
+| ------------------------------------- | --------- | ------------------------------------------------ |
+| `MAX_BODY_SIZE`                       | 16 MB     | Max request/response body.                       |
+| `MAX_AUTHZ_REQUEST_SIZE`              | 256 KB    | Max authz request payload.                       |
+| `MAX_AUTHZ_RESPONSE_SIZE`             | 64 KB     | Max authz response.                              |
+| `MAX_BYTES_FIELD_SIZE`                | 64 KB     | Max Protobuf `bytes` field for base64.           |
+| `MAX_ARRAY_ITEMS`                     | 1000      | Max items per repeated field.                    |
+| `MAX_RECURSION_DEPTH`                 | 32        | Max message nesting depth.                       |
+| `MAX_PATH_LENGTH` / `MAX_NAME_LENGTH` | 512 / 256 | Path / service-method name caps.                 |
+| `AUTHZ_TIMEOUT_SECS`                  | 5         | authz HTTP call timeout.                         |
+| `DEFAULT_MAX_RETRIES`                 | 8         | Descriptor fetch retries.                        |
+| `DESCRIPTOR_FETCH_INITIAL_DELAY_SECS` | 3         | Delay before first descriptor fetch.             |
+| `MAX_PARALLEL_AUTHZ`                  | 50        | Max concurrent authz calls (HTTP/2 multiplexed). |
+| `GRPC_FRAME_HEADER_SIZE`              | 5         | 1-byte flag + 4-byte BE length.                  |

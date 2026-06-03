@@ -111,3 +111,19 @@ authz-service/authz-service
 authz-service/authz-service-*
 authz-service/coverage.out
 authz-service/coverage.html
+
+# Never commit secrets or environment-specific artifacts.
+
+# TLS certificates and private keys (generated locally)
+certs/
+*.pem
+*.key
+*.crt
+*.csr
+
+# Protobuf descriptor sets (service-specific, generated from your .proto)
+descriptors/*.pb
+descriptors/*.pb.bak
+
+# Local environment overrides
+.env
