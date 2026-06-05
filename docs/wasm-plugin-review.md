@@ -307,10 +307,21 @@ Section B lists the per-call allocations. This section is about **scaling
 behavior** — what gets worse as message rate and concurrent-stream count grow.
 
 > **Compliance constraint (GRC mandate):** **every** request and response
-> message must be inspected and authorized. This rules out reducing the *number*
-> of authorizations — no `request_only` mode, no decision caching, no sampling.
-> The scale strategy below therefore keeps full per-message authorization and
-> optimizes everything *around* it (transport/host overhead and per-message CPU).
+> message must be **synchronously** inspected and authorized — each message is
+> held until its own verdict and only forwarded if allowed (a denial terminates
+> the stream). This rules out reducing the *number* of authorizations (no
+> `request_only`, no caching, no sampling) **and** any async/audit-mode
+> shortcut. Two consequences:
+>
+> 1. It **validates the current architecture** — the pause-until-verdict model
+>    (`Action::Pause` → resume on the authz callback) is exactly right and must
+>    be preserved. The refactor must keep the invariant that *no message is
+>    forwarded before its verdict* (verify denied messages actually terminate the
+>    stream and aren't released by the buffer-drain — see H3).
+> 2. Every message's forwarding latency = plugin overhead + the authz/WAF
+>    round-trip. There is no hiding it, so **per-message overhead (Phase 2) and
+>    authz-service/WAF latency are the only levers**, and concurrent in-flight
+>    messages must stay **parallel** (current behavior — latency ≈ max, not sum).
 
 **The scaling model to internalize:** the WASM VM is single-threaded *per Envoy
 worker* (no locks, scales by adding workers), but this filter issues **one authz
@@ -321,26 +332,32 @@ what loads the authz service and bounds per-worker throughput. Because the count
 of authorizations is fixed by the mandate, scaling is about making each one
 cheaper and reducing transport overhead.
 
-### H1. 🔴 Batch the per-message authz dispatches (compliant overhead reduction)
+### H1. 🟠 Batch the per-message authz dispatches — throughput win, with a latency caveat
 Every streaming message does: decode → JSON → `dispatch_http_call` → pause →
-resume (`context.rs:773-814`), i.e. **one HTTP dispatch per message**. The filter
-already collects up to `MAX_PARALLEL_AUTHZ` messages into
-`messages_to_authorize` (`context.rs:735`) before pausing, but then dispatches
-them as N separate calls. **Batch them into one authz request** (a JSON array of
-messages → an array of allow/deny decisions): every message is still individually
-inspected and authorized (mandate satisfied), but the WASM↔host call count and
-HTTP/connection overhead drop N-fold, and the single pause/resume replaces N.
-This is the one architectural lever that's compatible with full inspection.
+resume (`context.rs:773-814`). The filter already collects up to
+`MAX_PARALLEL_AUTHZ` messages buffered in one body callback into
+`messages_to_authorize` (`context.rs:735`), then dispatches them as N **parallel**
+calls and pauses once for all of them. Batching those already-collected messages
+into **one** authz request (array of messages → array of verdicts) keeps full
+per-message inspection (mandate satisfied) and cuts the WASM↔host call count and
+HTTP/connection overhead N-fold.
 
-- Requires a coordinated **authz-service batch endpoint** (accept an array,
-  return per-message verdicts) — note the WAF still inspects each message, so the
-  authz-service→WAF hop may remain per-message unless the WAF supports batch;
-  the win is the plugin→authz hop + host-call/pause overhead.
-- Keep `MAX_PARALLEL_AUTHZ` as the batch size and make it configurable (H8).
+**Caveat under synchronous enforcement:** the current parallel dispatch gives
+per-message latency ≈ *max* of the batch (each authz runs concurrently). A single
+batched request only preserves that if the **authz-service processes the batch's
+messages concurrently** (fan-out to the WAF in parallel). If it inspects them
+serially, batch latency becomes the *sum*, regressing every message's tail
+latency — which is unacceptable when each message is held in-line. So batching is
+a **throughput/CPU** optimization to weigh against latency, not a free win:
+- Only pursue it with an authz-service batch endpoint that inspects concurrently.
+- It does not batch across body callbacks (no artificial delay) — only messages
+  that already arrived together.
+- Keep `MAX_PARALLEL_AUTHZ` as the batch cap and make it configurable (H8).
 
-Because we cannot reduce the *number* of authorizations, the per-message
-efficiency items (H2–H6) and horizontal scaling of the authz-service/WAF to
-message-rate throughput become the load-bearing optimizations, not nice-to-haves.
+Because we cannot reduce the *number* of authorizations and each is in-line, the
+per-message efficiency items (H2–H6) and horizontal scaling of the
+authz-service/WAF to message-rate throughput are the **load-bearing** levers; H1
+is a secondary overhead optimization to evaluate against its latency trade-off.
 
 ### H2. 🟠 Amortize per-stream work that's currently redone per message
 Request/authority headers don't change across a stream, but
@@ -395,15 +412,17 @@ connection pool / multiplexing to it (operator config), with `MAX_PARALLEL_AUTHZ
 (50) capping in-flight per stream. Make it configurable and document the
 interaction so it can be tuned to the deployed authz-service capacity.
 
-**Scale priority order (full per-message authz is mandatory):** H3 (fix the
-O(n²) response buffering) and H2/H5 (amortize + de-churn the per-message hot
-path) are the load-bearing wins, since every message is authorized and must be
-cheap. H1 (batch the dispatches) reduces transport/host overhead without skipping
-any authorization and is the main architectural lever left. Then H4 (concurrency
-memory) > H6/H7/H8. Separately, the **authz-service/WAF must scale horizontally
-to message-rate throughput** — the authz-service hardening already done
-(concurrency limiter, circuit breaker, connection pooling, metrics) supports
-this; size it to peak messages/sec, not requests/sec.
+**Scale priority order (synchronous full per-message authz is mandatory):** H3
+(fix the O(n²) response buffering) and H2/H5 (amortize + de-churn the per-message
+hot path) are the load-bearing wins, since every message is authorized in-line
+and must be cheap. The other dominant factor is the **authz-service/WAF
+round-trip latency** (it's on every message's critical path) — scale it
+horizontally to peak messages/sec and keep it fast; the authz-service hardening
+already done (concurrency limiter, circuit breaker, connection pooling, metrics)
+supports this. H1 (batch dispatches) is a secondary throughput/CPU optimization
+to weigh against its latency caveat. Then H4 (concurrency memory) > H6/H7/H8.
+Keep per-message authz **parallel** (current behavior) so concurrent messages
+don't serialize.
 
 ---
 
@@ -423,12 +442,14 @@ mirrors the authz-service phasing.
   response-path O(n²)/spanning-frame bug), **H2** (build authz headers once per
   stream), **H5/H6** (de-churn + incremental pending counter), **H4** (lazy
   per-context buffers). Benchmark before/after.
-- **Phase 2b — Authz dispatch batching (🟠 scale, architectural).** **H1** — send
-  the already-collected batch of messages in one authz request instead of N
-  (every message still authorized; GRC mandate preserved), and make
-  `MAX_PARALLEL_AUTHZ` configurable (H8). Requires a coordinated authz-service
-  batch endpoint, so it's a cross-component change with its own step. _No
-  `request_only`/caching/sampling — full per-message inspection is mandated._
+- **Phase 2b — Authz dispatch batching (🟠 scale, optional).** **H1** — send the
+  already-collected batch in one authz request instead of N, **only if** the
+  authz-service inspects the batch concurrently (else it regresses the in-line
+  per-message latency the GRC mandate cares about). Make `MAX_PARALLEL_AUTHZ`
+  configurable (H8). Cross-component change (needs an authz-service batch
+  endpoint); evaluate the throughput-vs-latency trade-off before committing. _No
+  `request_only`/caching/sampling/async — synchronous full per-message inspection
+  is mandated; keep the pause-until-verdict model and parallel dispatch._
 - **Phase 3 — De-duplication (🟠).** Unify C1–C8 into shared helpers (one header
   builder, one dispatch+fallback, one frame parser, one decode/authorize),
   routing all error paths through `handle_dispatch_error` so the 502/503/403
