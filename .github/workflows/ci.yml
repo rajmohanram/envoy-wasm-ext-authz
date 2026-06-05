@@ -276,10 +276,13 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
+          target: wasm32-wasip1
           components: clippy
 
+      # Lint the actual build target (wasm32-wasip1) so target-specific issues
+      # (e.g. 32-bit usize arithmetic) are caught — matches the Makefile.
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --target wasm32-wasip1 --all-targets --all-features -- -D warnings
 
   wasm-test:
     name: "Rust: Test"
@@ -307,7 +310,9 @@ jobs:
   wasm-build:
     name: "Rust: Build WASM"
     runs-on: ubuntu-latest
-    needs: [check-wasm, wasm-format, wasm-clippy, wasm-test]
+    # `changes` must be in needs to read needs.changes.outputs.* below; without it
+    # the condition was always false and this job was skipped on PRs.
+    needs: [changes, check-wasm, wasm-format, wasm-clippy, wasm-test]
     if: |
       needs.check-wasm.outputs.has-cargo-toml == 'true' && (
         needs.changes.outputs.wasm-plugin == 'true' ||

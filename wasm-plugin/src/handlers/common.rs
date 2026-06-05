@@ -372,8 +372,10 @@ impl GrpcAuthzFilter {
         let json_bytes = self.json_buffer.as_bytes().to_vec();
         let current_message_index = self.message_count;
 
-        // Dispatch authorization call
-        match self.dispatch_authz_call_parallel(&json_bytes, "response", true, false) {
+        // Dispatch authorization call (validate_size=true so response messages are
+        // size-capped like requests — a message too large to authorize is denied,
+        // not silently forwarded).
+        match self.dispatch_authz_call_parallel(&json_bytes, "response", true, true) {
             Ok(call_id) => {
                 // Track this pending authorization with unified context
                 let ctx = AuthzContext::GrpcResponse {

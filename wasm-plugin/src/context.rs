@@ -735,30 +735,20 @@ impl HttpContext for GrpcAuthzFilter {
         let mut messages_to_authorize: Vec<(Vec<u8>, usize)> = Vec::new();
 
         // gRPC Frame Format: [1 byte compression flag][4 bytes BE length][N bytes payload]
-        // Phase 1: Parse all complete frames and collect messages to authorize
-        while offset + GRPC_FRAME_HEADER_SIZE <= self.response_buffer.len() {
-            let _flags = self.response_buffer[offset];
-            let length = u32::from_be_bytes([
-                self.response_buffer[offset + 1],
-                self.response_buffer[offset + 2],
-                self.response_buffer[offset + 3],
-                self.response_buffer[offset + 4],
-            ]) as usize;
-
-            if offset + GRPC_FRAME_HEADER_SIZE + length > self.response_buffer.len() {
-                break;
-            }
-
+        // Phase 1: Parse all complete frames and collect messages to authorize.
+        // grpc_frame_payload_range uses checked arithmetic so an oversized/crafted
+        // length cannot overflow usize and panic on the slice (wasm32 is 32-bit).
+        while let Some((payload_start, frame_end)) =
+            crate::utils::grpc_frame_payload_range(&self.response_buffer, offset)
+        {
             // Safe copy to satisfy borrow checker (handlers need mutable self)
-            let message_bytes: Vec<u8> = self.response_buffer
-                [offset + GRPC_FRAME_HEADER_SIZE..offset + GRPC_FRAME_HEADER_SIZE + length]
-                .to_vec();
+            let message_bytes: Vec<u8> = self.response_buffer[payload_start..frame_end].to_vec();
             self.message_count += 1;
 
             // Collect message for parallel authorization
             messages_to_authorize.push((message_bytes, offset));
 
-            offset += GRPC_FRAME_HEADER_SIZE + length;
+            offset = frame_end;
 
             // Limit batch size to MAX_PARALLEL_AUTHZ to avoid overwhelming authz service
             if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
@@ -953,25 +943,14 @@ impl GrpcAuthzFilter {
         // NEW: Parallel authorization - collect messages to authorize in batch
         let mut messages_to_authorize: Vec<(Vec<u8>, usize)> = Vec::new();
 
-        // Phase 1: Parse all complete gRPC frames and collect messages
-        while offset + GRPC_FRAME_HEADER_SIZE <= self.request_body.len() {
-            // Read gRPC frame header (1 byte compression + 4 bytes length)
-            let length = u32::from_be_bytes([
-                self.request_body[offset + 1],
-                self.request_body[offset + 2],
-                self.request_body[offset + 3],
-                self.request_body[offset + 4],
-            ]) as usize;
-
-            if offset + GRPC_FRAME_HEADER_SIZE + length > self.request_body.len() {
-                // Incomplete message, wait for more data
-                break;
-            }
-
+        // Phase 1: Parse all complete gRPC frames and collect messages.
+        // grpc_frame_payload_range uses checked arithmetic so an oversized/crafted
+        // length cannot overflow usize and panic on the slice (wasm32 is 32-bit).
+        while let Some((payload_start, frame_end)) =
+            crate::utils::grpc_frame_payload_range(&self.request_body, offset)
+        {
             // Extract message bytes
-            let message_bytes: Vec<u8> = self.request_body
-                [offset + GRPC_FRAME_HEADER_SIZE..offset + GRPC_FRAME_HEADER_SIZE + length]
-                .to_vec();
+            let message_bytes: Vec<u8> = self.request_body[payload_start..frame_end].to_vec();
             self.message_count += 1;
 
             debug!(
@@ -984,7 +963,7 @@ impl GrpcAuthzFilter {
             // Collect message for parallel authorization
             messages_to_authorize.push((message_bytes, offset));
 
-            offset += GRPC_FRAME_HEADER_SIZE + length;
+            offset = frame_end;
 
             // Limit batch size to MAX_PARALLEL_AUTHZ to avoid overwhelming authz service
             if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
