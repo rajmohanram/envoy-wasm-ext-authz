@@ -370,6 +370,8 @@ impl RootContext for GrpcAuthzRoot {
             websocket_message_count: 0,
             is_websocket_connection: false,
             is_websocket_closing: false,
+            ws_req_reassembly: crate::types::WsReassembly::default(),
+            ws_resp_reassembly: crate::types::WsReassembly::default(),
         }))
     }
 
