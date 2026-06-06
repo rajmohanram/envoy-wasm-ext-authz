@@ -103,6 +103,11 @@ impl GrpcAuthzFilter {
             original_method, original_path, content_type, self.request_body.len(), is_websocket
         );
 
+        // Security: cap the body forwarded to the authz service (DoS protection).
+        if let Some(action) = self.enforce_authz_body_size(self.request_body.len()) {
+            return action;
+        }
+
         // Clear header storage for this request
         self.authz_header_storage.clear();
 
@@ -300,6 +305,11 @@ impl GrpcAuthzFilter {
     pub fn authorize_non_grpc_response(&mut self) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
+        }
+
+        // Security: cap the body forwarded to the authz service (DoS protection).
+        if let Some(action) = self.enforce_authz_body_size(self.response_buffer.len()) {
+            return action;
         }
 
         // Extract headers from cached response_headers (avoid hostcalls during body phase)

@@ -409,6 +409,33 @@ impl GrpcAuthzFilter {
         )
     }
 
+    /// Enforce the authz request-size limit on a raw (non-JSON) body before it is
+    /// forwarded to the authz service. Used by the non-gRPC (REST) and WebSocket
+    /// paths, which dispatch raw bodies that the gRPC `validate_size` check does
+    /// not cover. A body too large to forward cannot be inspected, so it is denied
+    /// (consistent with the gRPC path and the inspect-every-message requirement).
+    ///
+    /// Returns `Some(Action::Pause)` after sending a 403 when the body exceeds the
+    /// limit, or `None` when it is within bounds and dispatch should proceed.
+    pub(crate) fn enforce_authz_body_size(&mut self, len: usize) -> Option<Action> {
+        if len <= MAX_AUTHZ_REQUEST_SIZE {
+            return None;
+        }
+        error!(
+            "[grpc_authz_filter] Authz body too large ({} > {} bytes); denying (cannot inspect)",
+            len, MAX_AUTHZ_REQUEST_SIZE
+        );
+        self.send_http_response(
+            403,
+            vec![
+                ("content-type", "text/plain"),
+                ("x-authz-error", "body-too-large"),
+            ],
+            Some(b"Permission denied: request too large\n"),
+        );
+        Some(Action::Pause)
+    }
+
     /// Handle dispatch HTTP call errors
     fn handle_dispatch_error(
         &mut self,

@@ -283,6 +283,11 @@ impl GrpcAuthzFilter {
     fn dispatch_single_frame_authz(&mut self, frame: &WebSocketFrame, is_request: bool) -> Action {
         self.websocket_message_count += 1;
 
+        // Security: cap the frame payload forwarded to the authz service (DoS protection).
+        if let Some(action) = self.enforce_authz_body_size(frame.payload.len()) {
+            return action;
+        }
+
         let direction = direction_str(is_request);
         let content_type = content_type_for_opcode(frame.opcode);
         let path = self
