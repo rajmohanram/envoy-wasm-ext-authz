@@ -176,6 +176,9 @@ pub struct GrpcAuthzFilter {
 
     // Failure mode handling
     pub fail_open: bool,
+    /// When true (default), deny messages that cannot be inspected (decode
+    /// failure, unresolved descriptor, compressed); when false, allow them.
+    pub deny_on_uninspectable: bool,
     pub descriptor_load_failed: bool,
 
     // Envoy cluster configuration

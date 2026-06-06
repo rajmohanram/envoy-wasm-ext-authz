@@ -412,13 +412,16 @@ impl GrpcAuthzFilter {
     /// Decision for a message whose body cannot be inspected — decode failure,
     /// an unresolved message type/descriptor, or a compressed frame (compression
     /// is not used in this deployment, so compressed bytes fail to decode here).
-    /// Per the inspect-every-message requirement, fail-closed denies; fail-open
-    /// allows with a warning. Only call when authorization is enabled.
+    ///
+    /// Denies only when `deny_on_uninspectable` is set (the default) and the
+    /// filter is in fail-closed mode; otherwise the message is allowed through
+    /// with a warning. `deny_on_uninspectable=false` lets operators opt into
+    /// pass-through for un-inspectable messages.
     pub(crate) fn deny_uninspectable(&mut self, reason: &str) -> Action {
-        if self.fail_open {
+        if !self.deny_on_uninspectable || self.fail_open {
             warn!(
-                "[grpc_authz_filter] Allowing uninspectable message ({}) — fail-open",
-                reason
+                "[grpc_authz_filter] Allowing uninspectable message ({}) — deny_on_uninspectable={}, fail_open={}",
+                reason, self.deny_on_uninspectable, self.fail_open
             );
             return Action::Continue;
         }
