@@ -409,6 +409,37 @@ impl GrpcAuthzFilter {
         )
     }
 
+    /// Decision for a message whose body cannot be inspected — decode failure,
+    /// an unresolved message type/descriptor, or a compressed frame (compression
+    /// is not used in this deployment, so compressed bytes fail to decode here).
+    /// Per the inspect-every-message requirement, fail-closed denies; fail-open
+    /// allows with a warning. Only call when authorization is enabled.
+    pub(crate) fn deny_uninspectable(&mut self, reason: &str) -> Action {
+        if self.fail_open {
+            warn!(
+                "[grpc_authz_filter] Allowing uninspectable message ({}) — fail-open",
+                reason
+            );
+            return Action::Continue;
+        }
+        error!(
+            "[grpc_authz_filter] Denying uninspectable message ({}) — fail-closed",
+            reason
+        );
+        self.send_http_response(
+            403,
+            vec![
+                ("grpc-status", "7"),
+                (
+                    "grpc-message",
+                    "Permission denied: message could not be inspected",
+                ),
+            ],
+            Some(b"Permission denied: message could not be inspected\n"),
+        );
+        Action::Pause
+    }
+
     /// Enforce the authz request-size limit on a raw (non-JSON) body before it is
     /// forwarded to the authz service. Used by the non-gRPC (REST) and WebSocket
     /// paths, which dispatch raw bodies that the gRPC `validate_size` check does
