@@ -35,6 +35,140 @@ use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::*;
 
 impl GrpcAuthzFilter {
+    /// Build the REST (non-gRPC) **request** authz subrequest headers into
+    /// `authz_header_storage`, in the exact order sent to the WAF, and return the
+    /// FFI-ready `&'static` refs.
+    ///
+    /// Order: pseudo-headers + fixed metadata, then (for a WebSocket upgrade) the
+    /// `x-original-header-*` metadata, then the original client headers forwarded
+    /// verbatim (so the WAF inspects real Cookie / User-Agent / Authorization /
+    /// etc.) with pseudo-headers, the rewritten content-type/accept, hop-by-hop,
+    /// and already-captured `sec-websocket-*` headers excluded.
+    ///
+    /// Extracted verbatim from `authorize_non_grpc_request` so the WAF-facing
+    /// header set is unit-testable and built in one place (no behavior change).
+    fn build_non_grpc_request_authz_headers(
+        &mut self,
+        original_method: &str,
+        original_path: &str,
+        original_authority: &str,
+        content_type: &str,
+        original_accept: &str,
+        is_websocket: bool,
+    ) -> Vec<(&'static str, &'static str)> {
+        self.authz_header_storage.clear();
+
+        // Pseudo-headers + fixed metadata (owned, in dispatch order).
+        let fixed: [(&str, &str); 12] = [
+            (":method", "POST"),
+            (":path", original_path), // ORIGINAL path for WAF inspection
+            (":authority", original_authority), // client's original authority (not cluster)
+            ("content-type", content_type),
+            ("accept", "*/*"),
+            ("x-original-method", original_method),
+            ("x-original-path", original_path),
+            ("x-original-authority", original_authority),
+            ("x-original-accept", original_accept),
+            ("x-authz-direction", "request"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"), // marks authz traffic to prevent loops
+        ];
+        for (name, value) in fixed {
+            self.authz_header_storage
+                .push((name.to_string(), value.to_string()));
+        }
+
+        // WebSocket upgrade: capture handshake headers as x-original-header-* metadata.
+        if is_websocket {
+            debug!("[grpc_authz_filter] WebSocket upgrade detected - adding metadata headers");
+            for (orig, meta) in [
+                ("upgrade", "x-original-header-upgrade"),
+                ("origin", "x-original-header-origin"),
+                (
+                    "sec-websocket-protocol",
+                    "x-original-header-sec-websocket-protocol",
+                ),
+                (
+                    "sec-websocket-extensions",
+                    "x-original-header-sec-websocket-extensions",
+                ),
+                ("sec-websocket-key", "x-original-header-sec-websocket-key"),
+                (
+                    "sec-websocket-version",
+                    "x-original-header-sec-websocket-version",
+                ),
+            ] {
+                if let Some((_, value)) = self
+                    .request_headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(orig))
+                {
+                    self.authz_header_storage
+                        .push((meta.to_string(), value.clone()));
+                }
+            }
+        }
+
+        // Forward original client headers AS-IS for proper WAF inspection (Cookie,
+        // User-Agent, Authorization, etc.), excluding pseudo-headers, the already
+        // set content-type/accept, hop-by-hop, and sec-websocket-* (captured above).
+        for (name, value) in &self.request_headers {
+            let is_sec_websocket = name
+                .get(..14)
+                .is_some_and(|p| p.eq_ignore_ascii_case("sec-websocket-"));
+            if !name.starts_with(':')
+                && !name.eq_ignore_ascii_case("content-type")
+                && !name.eq_ignore_ascii_case("accept")
+                && !name.eq_ignore_ascii_case("upgrade")
+                && !name.eq_ignore_ascii_case("connection")
+                && !is_sec_websocket
+            {
+                self.authz_header_storage
+                    .push((name.clone(), value.clone()));
+            }
+        }
+
+        self.authz_header_refs()
+    }
+
+    /// Build the REST (non-gRPC) **response** authz subrequest headers into
+    /// `authz_header_storage`, in dispatch order, and return the FFI-ready refs.
+    ///
+    /// Unlike the request path, the response path forwards NO upstream response
+    /// headers verbatim — only the request context + response status as metadata
+    /// (the raw response body is what the WAF inspects). Extracted verbatim from
+    /// `authorize_non_grpc_response` (no behavior change).
+    fn build_non_grpc_response_authz_headers(
+        &mut self,
+        status: &str,
+        original_method: &str,
+        original_path: &str,
+        original_authority: &str,
+        content_type: &str,
+    ) -> Vec<(&'static str, &'static str)> {
+        self.authz_header_storage.clear();
+
+        let fixed: [(&str, &str); 11] = [
+            (":method", "POST"),
+            (":path", original_path), // ORIGINAL path for WAF inspection
+            (":authority", original_authority), // client's original authority (not cluster)
+            ("content-type", content_type),
+            ("accept", "*/*"),
+            ("x-response-status", status),
+            ("x-original-method", original_method),
+            ("x-original-path", original_path),
+            ("x-authz-direction", "response"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"), // marks authz traffic to prevent loops
+        ];
+        for (name, value) in fixed {
+            self.authz_header_storage
+                .push((name.to_string(), value.to_string()));
+        }
+
+        self.authz_header_refs()
+    }
+
     /// Authorize non-gRPC request by forwarding RAW body to authz service
     ///
     /// This function sends the ORIGINAL request body without encoding,
@@ -108,139 +242,17 @@ impl GrpcAuthzFilter {
             return action;
         }
 
-        // Clear header storage for this request
-        self.authz_header_storage.clear();
-
-        // Build authz request headers with metadata
-        // Note: We use X-Original-* headers to pass metadata instead of JSON wrapping
-        let mut authz_headers = vec![
-            (":method", "POST"),
-            (":path", original_path.as_str()), // Use ORIGINAL path for WAF inspection
-            (":authority", original_authority.as_str()), // Use client's original :authority (not cluster name)
-            ("content-type", content_type.as_str()),
-            ("accept", "*/*"), // Set fixed Accept header for authz service
-            // Metadata headers for authz service
-            ("x-original-method", original_method.as_str()),
-            ("x-original-path", original_path.as_str()),
-            ("x-original-authority", original_authority.as_str()),
-            ("x-original-accept", original_accept.as_str()), // Preserve original Accept
-            ("x-authz-direction", "request"),
-            ("x-authz-traffic-type", "non_grpc"),
-            // CRITICAL: Mark as authz traffic to prevent infinite loop
-            ("x-waf-inspection", "true"),
-        ];
-
-        // Add WebSocket-specific metadata with X-Original-Header- prefix
-        if is_websocket {
-            debug!("[grpc_authz_filter] WebSocket upgrade detected - adding metadata headers");
-
-            // Add Upgrade header as metadata
-            if let Some((_, value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("upgrade"))
-            {
-                self.authz_header_storage
-                    .push(("x-original-header-upgrade".to_string(), value.clone()));
-            }
-
-            // Add Origin header as metadata (for CSRF protection)
-            if let Some((_, value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
-            {
-                self.authz_header_storage
-                    .push(("x-original-header-origin".to_string(), value.clone()));
-            }
-
-            // Add Sec-WebSocket-Protocol if present
-            if let Some((_, value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
-            {
-                self.authz_header_storage.push((
-                    "x-original-header-sec-websocket-protocol".to_string(),
-                    value.clone(),
-                ));
-            }
-
-            // Add Sec-WebSocket-Extensions if present
-            if let Some((_, value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-extensions"))
-            {
-                self.authz_header_storage.push((
-                    "x-original-header-sec-websocket-extensions".to_string(),
-                    value.clone(),
-                ));
-            }
-
-            // Add Sec-WebSocket-Key if present
-            if let Some((_, value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-            {
-                self.authz_header_storage.push((
-                    "x-original-header-sec-websocket-key".to_string(),
-                    value.clone(),
-                ));
-            }
-
-            // Add Sec-WebSocket-Version if present
-            if let Some((_, value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-version"))
-            {
-                self.authz_header_storage.push((
-                    "x-original-header-sec-websocket-version".to_string(),
-                    value.clone(),
-                ));
-            }
-        }
-
-        // Forward original headers AS-IS (without prefix) for proper WAF inspection
-        // WAF needs to see actual Cookie, User-Agent, Authorization, etc. headers
-        // Store in header storage to extend lifetime
-        for (name, value) in &self.request_headers {
-            // Skip pseudo-headers, content-type (already set), accept (we set our own),
-            // and WebSocket-specific headers (already captured as X-Original-Header-* metadata).
-            // Names are matched case-insensitively without allocating a lowercased copy.
-            let is_sec_websocket = name
-                .get(..14)
-                .is_some_and(|p| p.eq_ignore_ascii_case("sec-websocket-"));
-            if !name.starts_with(':')
-                && !name.eq_ignore_ascii_case("content-type")
-                && !name.eq_ignore_ascii_case("accept")
-                && !name.eq_ignore_ascii_case("upgrade")
-                && !name.eq_ignore_ascii_case("connection")
-                && !is_sec_websocket
-            {
-                // Forward headers with their ORIGINAL names (no X-Original-Header- prefix)
-                // so the WAF can inspect cookies, user-agent, authorization, etc.
-                self.authz_header_storage
-                    .push((name.clone(), value.clone()));
-            }
-        }
-
-        // Add stored headers with 'static lifetime via transmute (safe for FFI)
-        for (name, value) in &self.authz_header_storage {
-            // SAFETY: This transmute is safe because:
-            // 1. Strings are stored in self.authz_header_storage, not temporary/stack memory
-            // 2. Header storage is cleared after HTTP call completes, preventing use-after-free
-            // 3. The 'static lifetime extension is only for the FFI call boundary
-            // 4. The underlying memory remains valid during the entire authorization call
-            authz_headers.push(unsafe {
-                (
-                    std::mem::transmute::<&str, &'static str>(name.as_str()),
-                    std::mem::transmute::<&str, &'static str>(value.as_str()),
-                )
-            });
-        }
+        // Build the REST authz subrequest headers (into authz_header_storage) and
+        // get the FFI-ready refs. Extracted so the exact WAF-facing header set is
+        // unit-testable and built in one place.
+        let authz_headers = self.build_non_grpc_request_authz_headers(
+            &original_method,
+            &original_path,
+            &original_authority,
+            &content_type,
+            &original_accept,
+            is_websocket,
+        );
 
         // Dispatch HTTP call with RAW body (no base64 encoding!)
         // The body is sent AS-IS so WAF can inspect the actual format
@@ -358,25 +370,16 @@ impl GrpcAuthzFilter {
             original_method, original_path, status, content_type, self.response_buffer.len()
         );
 
-        // Clear header storage
-        self.authz_header_storage.clear();
-
-        // Build authz response headers
-        let authz_headers = vec![
-            (":method", "POST"),
-            (":path", original_path.as_str()), // Use ORIGINAL path for WAF inspection
-            (":authority", original_authority.as_str()), // Use client's original :authority (not cluster name)
-            ("content-type", content_type.as_str()),
-            ("accept", "*/*"), // Set fixed Accept header for authz service
-            // Metadata headers
-            ("x-response-status", status.as_str()),
-            ("x-original-method", original_method.as_str()),
-            ("x-original-path", original_path.as_str()),
-            ("x-authz-direction", "response"),
-            ("x-authz-traffic-type", "non_grpc"),
-            // CRITICAL: Mark as authz traffic to prevent infinite loop
-            ("x-waf-inspection", "true"),
-        ];
+        // Build the REST response authz subrequest headers (into authz_header_storage)
+        // and get the FFI-ready refs. Extracted so the WAF-facing header set is
+        // unit-testable and built in one place.
+        let authz_headers = self.build_non_grpc_response_authz_headers(
+            &status,
+            &original_method,
+            &original_path,
+            &original_authority,
+            &content_type,
+        );
 
         // Dispatch with RAW response body (no encoding!)
         match self.dispatch_http_call(
@@ -424,5 +427,159 @@ impl GrpcAuthzFilter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod non_grpc_subrequest_tests {
+    //! WAF-faithfulness snapshot tests for the REST (non-gRPC) authz subrequest.
+    //!
+    //! Locks the exact HTTP/1.1 header set sent to the WAF. REST forwards the RAW
+    //! body and PRESERVES the original content-type (unlike gRPC, which rewrites to
+    //! JSON), and forwards original client headers verbatim so the WAF can inspect
+    //! real Cookie / User-Agent / X-Forwarded-For etc.
+
+    use crate::types::GrpcAuthzFilter;
+
+    fn owned(headers: Vec<(&str, &str)>) -> Vec<(String, String)> {
+        headers
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn rest_request_subrequest_forwards_client_headers_verbatim() {
+        let mut f = GrpcAuthzFilter::test_default();
+        f.request_headers = owned(vec![
+            (":method", "POST"),
+            (":path", "/api/login"),
+            (":authority", "api.example.com"),
+            (":scheme", "https"),
+            ("content-type", "application/json"),
+            ("accept", "text/html"),
+            ("user-agent", "curl/8.0"),
+            ("x-forwarded-for", "198.51.100.5"),
+            ("cookie", "session=xyz"),
+            ("connection", "keep-alive"), // hop-by-hop, stripped
+        ]);
+
+        f.build_non_grpc_request_authz_headers(
+            "POST",
+            "/api/login",
+            "api.example.com",
+            "application/json",
+            "text/html",
+            false,
+        );
+
+        let expected = owned(vec![
+            (":method", "POST"),
+            (":path", "/api/login"),
+            (":authority", "api.example.com"),
+            ("content-type", "application/json"), // PRESERVED (raw body), not rewritten
+            ("accept", "*/*"),
+            ("x-original-method", "POST"),
+            ("x-original-path", "/api/login"),
+            ("x-original-authority", "api.example.com"),
+            ("x-original-accept", "text/html"),
+            ("x-authz-direction", "request"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"),
+            // Forwarded verbatim (pseudo/content-type/accept/connection excluded):
+            ("user-agent", "curl/8.0"),
+            ("x-forwarded-for", "198.51.100.5"),
+            ("cookie", "session=xyz"),
+        ]);
+
+        assert_eq!(f.authz_header_storage, expected);
+    }
+
+    #[test]
+    fn rest_response_subrequest_is_metadata_only() {
+        let mut f = GrpcAuthzFilter::test_default();
+        // Request context (for x-original-*) comes from request_headers.
+        f.request_headers = owned(vec![
+            (":method", "POST"),
+            (":path", "/api/login"),
+            (":authority", "api.example.com"),
+        ]);
+
+        f.build_non_grpc_response_authz_headers(
+            "200",
+            "POST",
+            "/api/login",
+            "api.example.com",
+            "application/json",
+        );
+
+        let expected = owned(vec![
+            (":method", "POST"),
+            (":path", "/api/login"),
+            (":authority", "api.example.com"),
+            ("content-type", "application/json"), // response content-type, preserved
+            ("accept", "*/*"),
+            ("x-response-status", "200"),
+            ("x-original-method", "POST"),
+            ("x-original-path", "/api/login"),
+            ("x-authz-direction", "response"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"),
+            // No upstream response headers forwarded — metadata-only by design.
+        ]);
+
+        assert_eq!(f.authz_header_storage, expected);
+    }
+
+    #[test]
+    fn rest_websocket_upgrade_captures_handshake_metadata() {
+        let mut f = GrpcAuthzFilter::test_default();
+        f.request_headers = owned(vec![
+            (":method", "GET"),
+            (":path", "/ws"),
+            (":authority", "ws.example.com"),
+            ("upgrade", "websocket"),
+            ("connection", "Upgrade"),
+            ("origin", "https://app.example.com"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZQ=="),
+            ("sec-websocket-version", "13"),
+            ("user-agent", "Mozilla/5.0"),
+        ]);
+
+        f.build_non_grpc_request_authz_headers(
+            "GET",
+            "/ws",
+            "ws.example.com",
+            "application/octet-stream",
+            "*/*",
+            true,
+        );
+
+        let expected = owned(vec![
+            (":method", "POST"),
+            (":path", "/ws"),
+            (":authority", "ws.example.com"),
+            ("content-type", "application/octet-stream"),
+            ("accept", "*/*"),
+            ("x-original-method", "GET"),
+            ("x-original-path", "/ws"),
+            ("x-original-authority", "ws.example.com"),
+            ("x-original-accept", "*/*"),
+            ("x-authz-direction", "request"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"),
+            // Handshake headers captured as metadata (upgrade, origin, key, version):
+            ("x-original-header-upgrade", "websocket"),
+            ("x-original-header-origin", "https://app.example.com"),
+            ("x-original-header-sec-websocket-key", "dGhlIHNhbXBsZQ=="),
+            ("x-original-header-sec-websocket-version", "13"),
+            // Then forwarded verbatim; only pseudo/content-type/accept/upgrade/
+            // connection/sec-websocket-* are excluded, so `origin` ALSO appears here
+            // (in addition to its x-original-header-origin metadata copy above).
+            ("origin", "https://app.example.com"),
+            ("user-agent", "Mozilla/5.0"),
+        ]);
+
+        assert_eq!(f.authz_header_storage, expected);
     }
 }

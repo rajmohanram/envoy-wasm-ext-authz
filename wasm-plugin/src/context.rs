@@ -595,16 +595,8 @@ impl HttpContext for GrpcAuthzFilter {
 
             // Dispatch to appropriate handler based on method type
             return match &self.grpc_method_type {
-                Some(GrpcMethodType::Unary) => self.decode_and_authorize_request(&message_bytes),
-                Some(GrpcMethodType::ClientStreaming) => {
-                    self.decode_and_authorize_request(&message_bytes)
-                }
-                Some(GrpcMethodType::ServerStreaming) => {
-                    self.decode_and_authorize_request(&message_bytes)
-                }
-                Some(GrpcMethodType::BidirectionalStreaming) => {
-                    self.decode_and_authorize_request(&message_bytes)
-                }
+                // All known method types take the same buffered single-message path.
+                Some(_) => self.decode_and_authorize_request(&message_bytes),
                 None => {
                     // Unknown method type - use default authorization
                     if let (Some(pool), Some(msg_type)) =
@@ -729,35 +721,17 @@ impl HttpContext for GrpcAuthzFilter {
             debug!("[grpc_authz_filter] Failed to read response body bytes");
         }
 
-        let mut offset = 0;
-
-        // NEW: Parallel authorization - dispatch multiple authz calls before pausing
-        let mut messages_to_authorize: Vec<(Vec<u8>, usize)> = Vec::new();
-
         // gRPC Frame Format: [1 byte compression flag][4 bytes BE length][N bytes payload]
-        // Phase 1: Parse all complete frames and collect messages to authorize.
-        // grpc_frame_payload_range uses checked arithmetic so an oversized/crafted
-        // length cannot overflow usize and panic on the slice (wasm32 is 32-bit).
-        while let Some((payload_start, frame_end)) =
-            crate::utils::grpc_frame_payload_range(&self.response_buffer, offset)
-        {
-            // Safe copy to satisfy borrow checker (handlers need mutable self)
-            let message_bytes: Vec<u8> = self.response_buffer[payload_start..frame_end].to_vec();
-            self.message_count += 1;
-
-            // Collect message for parallel authorization
-            messages_to_authorize.push((message_bytes, offset));
-
-            offset = frame_end;
-
-            // Limit batch size to MAX_PARALLEL_AUTHZ to avoid overwhelming authz service
-            if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
-                debug!(
-                    "[grpc_authz_filter] Reached max parallel authz limit ({}), will process in batches",
-                    MAX_PARALLEL_AUTHZ
-                );
-                break;
-            }
+        // Phase 1: Parse all complete frames (capped at MAX_PARALLEL_AUTHZ per
+        // callback) into messages to authorize, plus the consumed byte count.
+        let (messages_to_authorize, offset) =
+            crate::utils::parse_grpc_frames(&self.response_buffer, MAX_PARALLEL_AUTHZ);
+        self.message_count += messages_to_authorize.len();
+        if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
+            debug!(
+                "[grpc_authz_filter] Reached max parallel authz limit ({}), will process in batches",
+                MAX_PARALLEL_AUTHZ
+            );
         }
 
         // Phase 2: Dispatch authorization for all collected messages in parallel
@@ -765,16 +739,8 @@ impl HttpContext for GrpcAuthzFilter {
         for (message_bytes, buffer_offset) in messages_to_authorize {
             // Dispatch to appropriate handler based on method type
             let action = match &self.grpc_method_type {
-                Some(GrpcMethodType::ServerStreaming) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::BidirectionalStreaming) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::Unary) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::ClientStreaming) => {
+                // All known method types authorize responses the same way.
+                Some(_) => {
                     self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
                 }
                 None => Action::Continue,
@@ -931,47 +897,22 @@ impl GrpcAuthzFilter {
     //
     // NEW: Parallel authorization - dispatches multiple authz calls before pausing
     fn process_streaming_request_messages(&mut self, end_of_stream: bool) -> Action {
-        let mut offset = 0;
-
         let stream_type = match &self.grpc_method_type {
             Some(GrpcMethodType::ClientStreaming) => "Client streaming",
             Some(GrpcMethodType::BidirectionalStreaming) => "Bidirectional streaming",
             _ => "Streaming",
         };
 
-        // NEW: Parallel authorization - collect messages to authorize in batch
-        let mut messages_to_authorize: Vec<(Vec<u8>, usize)> = Vec::new();
-
-        // Phase 1: Parse all complete gRPC frames and collect messages.
-        // grpc_frame_payload_range uses checked arithmetic so an oversized/crafted
-        // length cannot overflow usize and panic on the slice (wasm32 is 32-bit).
-        while let Some((payload_start, frame_end)) =
-            crate::utils::grpc_frame_payload_range(&self.request_body, offset)
-        {
-            // Extract message bytes
-            let message_bytes: Vec<u8> = self.request_body[payload_start..frame_end].to_vec();
-            self.message_count += 1;
-
+        // Phase 1: Parse all complete gRPC frames (capped at MAX_PARALLEL_AUTHZ per
+        // callback) into messages to authorize, plus the consumed byte count.
+        let (messages_to_authorize, offset) =
+            crate::utils::parse_grpc_frames(&self.request_body, MAX_PARALLEL_AUTHZ);
+        self.message_count += messages_to_authorize.len();
+        if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
             debug!(
-                "[grpc_authz_filter] {} msg #{}: {} bytes",
-                stream_type,
-                self.message_count,
-                message_bytes.len()
+                "[grpc_authz_filter] Reached max parallel authz limit ({}) for requests, will process in batches",
+                MAX_PARALLEL_AUTHZ
             );
-
-            // Collect message for parallel authorization
-            messages_to_authorize.push((message_bytes, offset));
-
-            offset = frame_end;
-
-            // Limit batch size to MAX_PARALLEL_AUTHZ to avoid overwhelming authz service
-            if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
-                debug!(
-                    "[grpc_authz_filter] Reached max parallel authz limit ({}) for requests, will process in batches",
-                    MAX_PARALLEL_AUTHZ
-                );
-                break;
-            }
         }
 
         // Phase 2: Dispatch authorization for all collected messages in parallel

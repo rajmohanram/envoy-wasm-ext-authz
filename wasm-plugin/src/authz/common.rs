@@ -12,6 +12,23 @@ use log::{debug, error, info, warn};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::*;
 
+/// Typed failure from [`GrpcAuthzFilter::dispatch_authz_core`].
+///
+/// The core builds and dispatches the authz subrequest identically for the
+/// synchronous and parallel paths; each path maps these variants to its own
+/// outcome (an Envoy `Action` with fail-open/closed handling for the single-call
+/// path, or a `proxy_wasm::types::Status` for the parallel batch path).
+pub(crate) enum AuthzDispatchError {
+    /// Authorization is disabled (`authz_enabled == false`).
+    Disabled,
+    /// The body is not valid JSON (would risk tripping the WAF body parser).
+    InvalidJson,
+    /// The body exceeds `MAX_AUTHZ_REQUEST_SIZE` (DoS guard).
+    TooLarge,
+    /// `dispatch_http_call` to the WAF cluster failed.
+    Dispatch(Status),
+}
+
 impl GrpcAuthzFilter {
     /// Build authorization headers from stored headers
     ///
@@ -181,22 +198,31 @@ impl GrpcAuthzFilter {
                 .push((name.clone(), value.clone()));
         }
 
-        // Extend lifetimes from &str to &'static str for FFI boundary
-        // Safe because dispatch_http_call serializes immediately (standard FFI pattern)
+        // Extend lifetimes to &'static str for the FFI boundary (single site).
+        self.authz_header_refs()
+    }
+
+    /// Convert the owned headers currently in `authz_header_storage` into the
+    /// `(&'static str, &'static str)` pairs that `dispatch_http_call` requires.
+    ///
+    /// Centralizes the one `unsafe` lifetime-extension used by every authz header
+    /// builder (gRPC / REST / WebSocket), so the safety reasoning lives in exactly
+    /// one place (was duplicated across builders — review item A8).
+    ///
+    /// # Safety
+    /// proxy-wasm's `dispatch_http_call` serializes the header map into the ABI
+    /// buffer immediately and never dereferences these pointers afterward, and
+    /// `authz_header_storage` outlives the call (it is cleared only on the next
+    /// dispatch). Extending the borrow to `'static` purely for the FFI boundary is
+    /// therefore sound — the standard proxy-wasm FFI pattern.
+    pub(crate) fn authz_header_refs(&self) -> Vec<(&'static str, &'static str)> {
         self.authz_header_storage
             .iter()
-            .map(|(name, value)| {
-                // SAFETY: This transmute is safe because:
-                // 1. The strings are stored in self.authz_header_storage which has the same lifetime as GrpcAuthzFilter
-                // 2. The headers are cleared after the HTTP call completes in on_http_call_response
-                // 3. This extends lifetime to 'static only for the FFI boundary (dispatch_http_call)
-                // 4. The actual memory remains valid throughout the authorization call
-                unsafe {
-                    (
-                        std::mem::transmute::<&str, &'static str>(name.as_str()),
-                        std::mem::transmute::<&str, &'static str>(value.as_str()),
-                    )
-                }
+            .map(|(name, value)| unsafe {
+                (
+                    std::mem::transmute::<&str, &'static str>(name.as_str()),
+                    std::mem::transmute::<&str, &'static str>(value.as_str()),
+                )
             })
             .collect()
     }
@@ -231,23 +257,67 @@ impl GrpcAuthzFilter {
         is_response_authz: bool,
         validate_size: bool,
     ) -> Action {
+        // Synchronous (single-call) wrapper over the shared dispatch core. The core
+        // builds the exact same HTTP/1.1 authz subrequest as the parallel path; only
+        // the success/failure handling differs (Action here vs Result there).
+        match self.dispatch_authz_core(body_bytes, direction, validate_size) {
+            Ok(call_id) => {
+                // Track single-call authorization with unified context
+                use crate::types::AuthzContext;
+                let ctx = AuthzContext::SingleCall {
+                    dispatch_time_ms: self.get_current_time_millis(),
+                    is_response: is_response_authz,
+                };
+                self.pending_authz.insert(call_id, ctx);
+                Action::Pause
+            }
+            Err(AuthzDispatchError::Disabled) => Action::Continue,
+            Err(AuthzDispatchError::InvalidJson) => {
+                self.handle_invalid_json(direction, is_response_authz)
+            }
+            Err(AuthzDispatchError::TooLarge) => {
+                self.handle_request_too_large(direction, is_response_authz)
+            }
+            Err(AuthzDispatchError::Dispatch(e)) => {
+                self.handle_dispatch_error(e, direction, is_response_authz)
+            }
+        }
+    }
+
+    /// Shared core for dispatching an authorization HTTP call to the WAF cluster.
+    ///
+    /// Builds the HTTP/1.1 authz subrequest (request buffer, headers, cluster,
+    /// timeout) identically for both the synchronous single-call path
+    /// ([`dispatch_authz_call`]) and the parallel streaming path
+    /// (`dispatch_authz_call_parallel`), returning the dispatched `call_id` or a
+    /// typed failure. Keeping a single builder guarantees both paths send the WAF a
+    /// byte-identical subrequest. The caller decides how a failure maps to an
+    /// Envoy action (fail-open/closed Action vs Result for batch tracking).
+    pub(crate) fn dispatch_authz_core(
+        &mut self,
+        body_bytes: &[u8],
+        direction: &str,
+        validate_size: bool,
+    ) -> Result<u32, AuthzDispatchError> {
         if !self.authz_enabled {
-            return Action::Continue;
+            return Err(AuthzDispatchError::Disabled);
         }
 
         // Prepare request buffer
         self.authz_request_buffer.clear();
         self.authz_request_buffer.extend_from_slice(body_bytes);
 
-        // Validate JSON is valid (unless it's empty object)
+        // Validate JSON is valid (unless it's empty object). This guards against
+        // sending a malformed body to the WAF, which could trip its body parser and
+        // get genuine traffic dropped — keep it even though our serializer is trusted.
         if body_bytes != b"{}" {
             if serde_json::from_slice::<serde_json::Value>(&self.authz_request_buffer).is_err() {
-                return self.handle_invalid_json(direction, is_response_authz);
+                return Err(AuthzDispatchError::InvalidJson);
             }
 
             // Security: Validate request size to prevent DOS
             if validate_size && self.authz_request_buffer.len() > MAX_AUTHZ_REQUEST_SIZE {
-                return self.handle_request_too_large(direction, is_response_authz);
+                return Err(AuthzDispatchError::TooLarge);
             }
         }
 
@@ -306,25 +376,14 @@ impl GrpcAuthzFilter {
         );
 
         // Dispatch HTTP call
-        match self.dispatch_http_call(
+        self.dispatch_http_call(
             cluster_name,
             authz_headers,
             Some(&self.authz_request_buffer),
             vec![],
             std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
-        ) {
-            Ok(call_id) => {
-                // Track single-call authorization with unified context
-                use crate::types::AuthzContext;
-                let ctx = AuthzContext::SingleCall {
-                    dispatch_time_ms: self.get_current_time_millis(),
-                    is_response: is_response_authz,
-                };
-                self.pending_authz.insert(call_id, ctx);
-                Action::Pause
-            }
-            Err(e) => self.handle_dispatch_error(e, direction, is_response_authz),
-        }
+        )
+        .map_err(AuthzDispatchError::Dispatch)
     }
 
     /// Generic error handler for authorization failures
@@ -499,5 +558,125 @@ impl GrpcAuthzFilter {
             503,
             "Service unavailable: authz service unreachable",
         )
+    }
+}
+
+#[cfg(test)]
+mod authz_subrequest_tests {
+    //! WAF-faithfulness snapshot tests for the gRPC authz subrequest.
+    //!
+    //! These lock the exact HTTP/1.1 header set the plugin presents to the WAF so
+    //! a refactor cannot silently change what the WAF inspects (which could cause
+    //! genuine traffic to be mis-scored / false-dropped). See the WAF inspection
+    //! contract: standard inputs preserved, content-type rewritten to the body we
+    //! actually send (JSON), hop-by-hop headers stripped.
+
+    use crate::types::GrpcAuthzFilter;
+
+    fn owned(headers: Vec<(&str, &str)>) -> Vec<(String, String)> {
+        headers
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn grpc_request_subrequest_is_faithful_http1() {
+        let mut f = GrpcAuthzFilter::test_default();
+        f.ext_authz_cluster = "waf_cluster".to_string();
+
+        // Representative captured headers for a gRPC-over-HTTP/2 request.
+        let stored = owned(vec![
+            (":method", "POST"),
+            (":path", "/echo.EchoService/Echo"),
+            (":authority", "api.example.com"),
+            (":scheme", "https"),
+            ("content-type", "application/grpc"), // must be rewritten to json
+            ("user-agent", "grpc-go/1.62"),       // WAF rules on this
+            ("x-forwarded-for", "203.0.113.7"),   // WAF IP reputation/geo
+            ("cookie", "session=abc123"),         // WAF rules on this
+            ("te", "trailers"),
+            ("connection", "keep-alive"), // hop-by-hop, must be stripped
+        ]);
+
+        let produced: Vec<(String, String)> = f
+            .build_authz_headers(
+                &stored,
+                None,
+                None,
+                "request",
+                Some("unary"),
+                Some("/echo.EchoService/Echo"),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+
+        let expected = owned(vec![
+            // Pseudo-headers first (Envoy serializes these to the HTTP/1.1 request
+            // line + Host for the HTTP/1.1 WAF cluster).
+            (":method", "POST"),
+            (":path", "/echo.EchoService/Echo"),
+            (":authority", "api.example.com"),
+            (":scheme", "https"),
+            // Body is sent as JSON, so the WAF must parse it as JSON.
+            ("content-type", "application/json"),
+            // Inspection metadata.
+            ("x-grpc-direction", "request"),
+            ("x-grpc-type", "unary"),
+            ("x-grpc-path", "/echo.EchoService/Echo"),
+            ("x-waf-inspection", "true"),
+            // Forwarded client headers the WAF rules on — original content-type and
+            // the hop-by-hop "connection" are intentionally NOT here.
+            ("user-agent", "grpc-go/1.62"),
+            ("x-forwarded-for", "203.0.113.7"),
+            ("cookie", "session=abc123"),
+            ("te", "trailers"),
+        ]);
+
+        assert_eq!(produced, expected);
+    }
+
+    #[test]
+    fn grpc_response_subrequest_maps_status_and_strips_hop_by_hop() {
+        let mut f = GrpcAuthzFilter::test_default();
+        f.ext_authz_cluster = "waf_cluster".to_string();
+
+        // Response headers + injected request :authority (as dispatch_authz_core does).
+        let stored = owned(vec![
+            (":status", "200"),
+            ("content-type", "application/grpc"),
+            ("transfer-encoding", "chunked"), // hop-by-hop, stripped
+            ("server", "envoy"),
+            (":authority", "api.example.com"), // injected for response direction
+        ]);
+
+        let produced: Vec<(String, String)> = f
+            .build_authz_headers(
+                &stored,
+                None,
+                None,
+                "response",
+                Some("server_streaming"),
+                Some("/echo.EchoService/Echo"),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+
+        let expected = owned(vec![
+            (":method", "POST"),                 // no :method in a response → default POST
+            (":path", "/echo.EchoService/Echo"), // no :path → gRPC path fallback
+            (":authority", "api.example.com"),
+            ("content-type", "application/json"),
+            ("x-grpc-direction", "response"),
+            ("x-grpc-type", "server_streaming"),
+            ("x-grpc-path", "/echo.EchoService/Echo"),
+            ("x-waf-inspection", "true"),
+            ("grpc-status", "200"), // :status mapped to grpc-status
+            ("server", "envoy"),    // forwarded; transfer-encoding stripped
+        ]);
+
+        assert_eq!(produced, expected);
     }
 }

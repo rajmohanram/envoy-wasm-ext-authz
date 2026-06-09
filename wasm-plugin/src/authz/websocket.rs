@@ -325,8 +325,6 @@ impl GrpcAuthzFilter {
     /// - `Action::Pause` - Authorization dispatched successfully
     /// - `Action::Continue` - Dispatch failed (fail-open) or denied (fail-closed)
     fn dispatch_single_frame_authz(&mut self, frame: &WebSocketFrame, is_request: bool) -> Action {
-        self.websocket_message_count += 1;
-
         // Security: cap the frame payload forwarded to the authz service (DoS protection).
         if let Some(action) = self.enforce_authz_body_size(frame.payload.len()) {
             return action;
@@ -358,7 +356,7 @@ impl GrpcAuthzFilter {
             std::time::Duration::from_secs(crate::constants::AUTHZ_TIMEOUT_SECS),
         ) {
             Ok(call_id) => {
-                self.track_pending_frame_authz(call_id, frame, is_request);
+                self.track_pending_frame_authz(call_id, is_request);
                 debug!(
                     "[grpc_authz_filter] [WebSocket] {} frame #{} authz dispatched (call_id: {})",
                     direction, self.websocket_frame_count, call_id
@@ -440,12 +438,7 @@ impl GrpcAuthzFilter {
     /// - **Response**: `pending_websocket_response_authz`
     ///
     /// Separate tracking allows independent stream resumption.
-    fn track_pending_frame_authz(
-        &mut self,
-        call_id: u32,
-        _frame: &WebSocketFrame,
-        is_request: bool,
-    ) {
+    fn track_pending_frame_authz(&mut self, call_id: u32, is_request: bool) {
         use crate::types::AuthzContext;
 
         let ctx = if is_request {
@@ -761,5 +754,50 @@ mod reassembly_tests {
         // and memory stays bounded at the cap.
         assert_eq!(out[0].payload.len(), WS_REASSEMBLY_CAP);
         assert!(out[0].payload.len() > MAX_AUTHZ_REQUEST_SIZE);
+    }
+}
+
+#[cfg(test)]
+mod ws_subrequest_tests {
+    //! WAF-faithfulness snapshot test for the WebSocket authz subrequest.
+    //!
+    //! Locks the HTTP/1.1 header set sent to the WAF for each WS frame. NOTE: the
+    //! WS path deliberately forwards NO original client headers — only the frame
+    //! payload + metadata. This is a known WAF blind spot for post-upgrade frames
+    //! (see the WAF inspection contract); this test exists so that property is
+    //! explicit and cannot change silently.
+
+    use crate::types::GrpcAuthzFilter;
+
+    #[test]
+    fn websocket_frame_subrequest_is_metadata_only() {
+        let mut f = GrpcAuthzFilter::test_default();
+        // Only :authority is read from the original client headers.
+        f.request_headers = vec![
+            (":authority".to_string(), "ws.example.com".to_string()),
+            ("user-agent".to_string(), "Mozilla/5.0".to_string()),
+            ("cookie".to_string(), "session=abc".to_string()),
+        ];
+
+        f.build_websocket_authz_headers("/ws/chat", "text/plain; charset=utf-8", "request", "text");
+
+        let produced: Vec<(String, String)> = f.authz_header_storage.clone();
+        let expected: Vec<(String, String)> = vec![
+            (":method", "POST"),
+            (":path", "/ws/chat"),
+            (":authority", "ws.example.com"), // client's original authority
+            ("content-type", "text/plain; charset=utf-8"), // from opcode
+            ("accept", "*/*"),
+            ("x-authz-direction", "request"),
+            ("x-authz-traffic-type", "websocket"),
+            ("x-websocket-opcode", "text"),
+            ("x-waf-inspection", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        // No user-agent / cookie forwarded — metadata-only by design.
+        assert_eq!(produced, expected);
     }
 }

@@ -44,7 +44,7 @@
 use crate::types::GrpcAuthzFilter;
 use log::{debug, error, warn};
 use prost_reflect::{DynamicMessage, MessageDescriptor};
-use proxy_wasm::traits::{Context, HttpContext};
+use proxy_wasm::traits::HttpContext;
 use proxy_wasm::types::*;
 use std::sync::Arc;
 
@@ -150,8 +150,7 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz (buffer_offset: {})",
                             self.message_count, buffer_offset
                         );
-                        return self
-                            .authorize_request_message_parallel(&dynamic_msg, buffer_offset);
+                        return self.authorize_request_message_parallel(&dynamic_msg);
                     }
                     Err(e) => {
                         debug!(
@@ -181,7 +180,6 @@ impl GrpcAuthzFilter {
     ///
     /// # Parameters
     /// - `message`: The decoded protobuf request message
-    /// - `_buffer_offset`: Position in request buffer (for context tracking)
     ///
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
@@ -189,7 +187,6 @@ impl GrpcAuthzFilter {
     fn authorize_request_message_parallel(
         &mut self,
         message: &prost_reflect::DynamicMessage,
-        _buffer_offset: usize,
     ) -> Action {
         use crate::types::AuthzContext;
         use crate::utils::dynamic_message_to_json_string;
@@ -209,8 +206,7 @@ impl GrpcAuthzFilter {
         // Move the JSON out to satisfy the borrow checker, then restore it (see
         // call_authz). dispatch copies the body, so no per-message heap copy.
         let json = std::mem::take(&mut self.json_buffer);
-        let dispatch_result =
-            self.dispatch_authz_call_parallel(json.as_bytes(), "request", false, true);
+        let dispatch_result = self.dispatch_authz_call_parallel(json.as_bytes(), "request", true);
         self.json_buffer = json;
 
         // Dispatch authorization call
@@ -310,8 +306,7 @@ impl GrpcAuthzFilter {
                             self.message_count
                         );
                         // Dispatch parallel authorization
-                        return self
-                            .authorize_response_message_parallel(&dynamic_msg, buffer_offset);
+                        return self.authorize_response_message_parallel(&dynamic_msg);
                     }
                     Err(e) => {
                         debug!(
@@ -341,7 +336,6 @@ impl GrpcAuthzFilter {
     ///
     /// # Parameters
     /// - `message`: The decoded protobuf response message
-    /// - `buffer_offset`: Position in response buffer (for context tracking)
     ///
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
@@ -349,7 +343,6 @@ impl GrpcAuthzFilter {
     fn authorize_response_message_parallel(
         &mut self,
         message: &prost_reflect::DynamicMessage,
-        _buffer_offset: usize,
     ) -> Action {
         use crate::types::AuthzContext;
         use crate::utils::{dynamic_message_to_json_string, mask_json_for_logging};
@@ -379,8 +372,7 @@ impl GrpcAuthzFilter {
         // Dispatch authorization call (validate_size=true so response messages are
         // size-capped like requests — a message too large to authorize is denied,
         // not silently forwarded).
-        let dispatch_result =
-            self.dispatch_authz_call_parallel(json.as_bytes(), "response", true, true);
+        let dispatch_result = self.dispatch_authz_call_parallel(json.as_bytes(), "response", true);
         self.json_buffer = json;
 
         match dispatch_result {
@@ -440,10 +432,13 @@ impl GrpcAuthzFilter {
         }
     }
 
-    /// Internal helper to dispatch authorization HTTP call in parallel mode
+    /// Internal helper to dispatch authorization HTTP call in parallel mode.
     ///
-    /// Similar to dispatch_authz_call but returns Result<u32, Status> with call_id
-    /// instead of returning Action, allowing caller to track multiple pending calls.
+    /// Thin wrapper over the shared `dispatch_authz_core` (which builds the exact
+    /// same HTTP/1.1 authz subrequest as the synchronous path). Returns
+    /// `Result<u32, Status>` with the call_id so the caller can track multiple
+    /// pending calls; the typed core failure is mapped back to the same `Status`
+    /// values the parallel callers already handle.
     ///
     /// # Returns
     /// - `Ok(call_id)` if dispatch succeeded
@@ -452,77 +447,17 @@ impl GrpcAuthzFilter {
         &mut self,
         body_bytes: &[u8],
         direction: &str,
-        _is_response_authz: bool,
         validate_size: bool,
     ) -> Result<u32, proxy_wasm::types::Status> {
-        use crate::constants::{AUTHZ_TIMEOUT_SECS, MAX_AUTHZ_REQUEST_SIZE};
+        use crate::authz::AuthzDispatchError;
+        use proxy_wasm::types::Status;
 
-        if !self.authz_enabled {
-            return Err(proxy_wasm::types::Status::InternalFailure);
-        }
-
-        // Prepare request buffer
-        self.authz_request_buffer.clear();
-        self.authz_request_buffer.extend_from_slice(body_bytes);
-
-        // Validate JSON is valid (unless it's empty object)
-        if body_bytes != b"{}" {
-            if serde_json::from_slice::<serde_json::Value>(&self.authz_request_buffer).is_err() {
-                return Err(proxy_wasm::types::Status::ParseFailure);
-            }
-
-            // Security: Validate request size to prevent DOS
-            if validate_size && self.authz_request_buffer.len() > MAX_AUTHZ_REQUEST_SIZE {
-                return Err(proxy_wasm::types::Status::BadArgument);
-            }
-        }
-
-        // Use HTTP annotation if available
-        let http_method = self.cached_http_method.as_deref().map(|s| s.to_string());
-        let http_path = self.cached_http_path.as_deref().map(|s| s.to_string());
-        let grpc_service_path = self.grpc_service_path.clone();
-
-        // Get gRPC type as string
-        let grpc_type_str = self.grpc_method_type.as_ref().map(|t| t.as_str());
-
-        // Clone headers to avoid borrow conflicts
-        let mut headers = if direction == "response" {
-            self.response_headers.clone()
-        } else {
-            self.request_headers.clone()
-        };
-
-        // Always inject request :authority for response direction
-        if direction == "response" {
-            if let Some((_, authority_value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(":authority"))
-            {
-                headers.push((":authority".to_string(), authority_value.clone()));
-            }
-        }
-
-        // Build authorization headers
-        let authz_headers = self.build_authz_headers(
-            &headers,
-            http_method.as_deref(),
-            http_path.as_deref(),
-            direction,
-            grpc_type_str,
-            grpc_service_path.as_deref(),
-        );
-
-        // Use configured Envoy cluster for authz calls
-        let cluster_name = &self.ext_authz_cluster;
-
-        // Dispatch HTTP call
-        self.dispatch_http_call(
-            cluster_name,
-            authz_headers,
-            Some(&self.authz_request_buffer),
-            vec![],
-            std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
-        )
+        self.dispatch_authz_core(body_bytes, direction, validate_size)
+            .map_err(|e| match e {
+                AuthzDispatchError::Disabled => Status::InternalFailure,
+                AuthzDispatchError::InvalidJson => Status::ParseFailure,
+                AuthzDispatchError::TooLarge => Status::BadArgument,
+                AuthzDispatchError::Dispatch(s) => s,
+            })
     }
 }

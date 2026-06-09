@@ -41,39 +41,15 @@ use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, ReflectMes
 // - /ServiceName/MethodName -> "ServiceName/MethodName"
 // Security: Validates input length and format
 pub fn extract_service_method(path: &str) -> String {
-    // Security: Validate path length to prevent overflow
-    if path.is_empty() || path.len() > MAX_PATH_LENGTH {
-        return "unknown".to_string();
-    }
-
-    let path = path.trim_start_matches('/');
-    let parts: Vec<&str> = path.split('/').collect();
-
-    if parts.len() == 2 {
-        let method_name = parts[1];
-        let service_part = parts[0];
-
-        // Extract service name (handle both with and without package)
-        let service_name = if service_part.contains('.') {
-            // Format: package.ServiceName - extract ServiceName
-            let service_method_parts: Vec<&str> = service_part.rsplitn(2, '.').collect();
-            if service_method_parts.len() == 2 {
-                service_method_parts[0]
-            } else {
-                service_part
-            }
-        } else {
-            // Format: ServiceName (no package)
-            service_part
-        };
-
-        // Security: Validate component lengths
-        if method_name.len() <= MAX_NAME_LENGTH && service_name.len() <= MAX_NAME_LENGTH {
-            return format!("{}/{}", service_name, method_name);
+    // Reuse the single canonical gRPC path parser (C8 de-duplication). It applies
+    // the same length/format validation and drops the package, leaving the
+    // service name — exactly what this "service/method" form wants.
+    match parse_grpc_path(path) {
+        Some((_package, service_name, method_name)) => {
+            format!("{}/{}", service_name, method_name)
         }
+        None => "unknown".to_string(),
     }
-
-    "unknown".to_string()
 }
 
 // Detect gRPC method type from path
@@ -489,6 +465,29 @@ pub fn grpc_frame_payload_range(buf: &[u8], offset: usize) -> Option<(usize, usi
     Some((payload_start, frame_end))
 }
 
+/// Parse all complete gRPC frames from `buf`, starting at offset 0.
+///
+/// Returns the collected `(payload_bytes, frame_start_offset)` pairs plus the
+/// total number of bytes consumed — the offset past the last complete frame,
+/// used to drain the processed prefix from the streaming buffer. Parsing stops
+/// at the first incomplete frame or once `max` frames are collected (the
+/// per-callback batch cap).
+///
+/// Uses [`grpc_frame_payload_range`] (checked arithmetic), so a crafted or
+/// oversized frame length cannot overflow `usize` and panic on wasm32 (32-bit).
+pub fn parse_grpc_frames(buf: &[u8], max: usize) -> (Vec<(Vec<u8>, usize)>, usize) {
+    let mut offset = 0;
+    let mut messages = Vec::new();
+    while let Some((payload_start, frame_end)) = grpc_frame_payload_range(buf, offset) {
+        messages.push((buf[payload_start..frame_end].to_vec(), offset));
+        offset = frame_end;
+        if messages.len() >= max {
+            break;
+        }
+    }
+    (messages, offset)
+}
+
 #[cfg(test)]
 mod grpc_frame_tests {
     use super::*;
@@ -548,5 +547,40 @@ mod grpc_frame_tests {
         let buf = frame(0, b"x");
         assert_eq!(grpc_frame_payload_range(&buf, buf.len()), None);
         assert_eq!(grpc_frame_payload_range(&buf, usize::MAX), None);
+    }
+
+    #[test]
+    fn parse_grpc_frames_collects_all_complete_frames() {
+        let mut buf = frame(0, b"aa");
+        buf.extend(frame(0, b"bbbb"));
+        let total = buf.len();
+        let (msgs, consumed) = parse_grpc_frames(&buf, 50);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0, b"aa");
+        assert_eq!(msgs[0].1, 0); // first frame starts at offset 0
+        assert_eq!(msgs[1].0, b"bbbb");
+        assert_eq!(consumed, total); // everything drained
+    }
+
+    #[test]
+    fn parse_grpc_frames_stops_at_incomplete_trailing_frame() {
+        let mut buf = frame(0, b"aa");
+        let complete = buf.len();
+        buf.extend(frame(0, b"bbbb"));
+        buf.truncate(complete + 4); // header + partial payload of 2nd frame
+        let (msgs, consumed) = parse_grpc_frames(&buf, 50);
+        assert_eq!(msgs.len(), 1); // only the first complete frame
+        assert_eq!(consumed, complete); // partial frame left in buffer
+    }
+
+    #[test]
+    fn parse_grpc_frames_honors_batch_cap() {
+        let mut buf = Vec::new();
+        for _ in 0..5 {
+            buf.extend(frame(0, b"x"));
+        }
+        let (msgs, consumed) = parse_grpc_frames(&buf, 3);
+        assert_eq!(msgs.len(), 3); // capped
+        assert_eq!(consumed, 3 * frame(0, b"x").len()); // only 3 frames consumed
     }
 }

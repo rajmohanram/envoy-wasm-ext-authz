@@ -372,7 +372,6 @@ impl RootContext for GrpcAuthzRoot {
             authz_header_storage: Vec::new(),
             // WebSocket tracking
             websocket_frame_count: 0,
-            websocket_message_count: 0,
             is_websocket_connection: false,
             is_websocket_closing: false,
             ws_req_reassembly: crate::types::WsReassembly::default(),
