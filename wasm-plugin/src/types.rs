@@ -214,9 +214,6 @@ pub struct GrpcAuthzFilter {
     /// Counter for total WebSocket frames processed
     pub websocket_frame_count: usize,
 
-    /// Counter for complete WebSocket messages (after reassembly)
-    pub websocket_message_count: usize,
-
     /// Flag indicating WebSocket connection is established (after 101 upgrade)
     pub is_websocket_connection: bool,
 

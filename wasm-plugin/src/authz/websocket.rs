@@ -325,8 +325,6 @@ impl GrpcAuthzFilter {
     /// - `Action::Pause` - Authorization dispatched successfully
     /// - `Action::Continue` - Dispatch failed (fail-open) or denied (fail-closed)
     fn dispatch_single_frame_authz(&mut self, frame: &WebSocketFrame, is_request: bool) -> Action {
-        self.websocket_message_count += 1;
-
         // Security: cap the frame payload forwarded to the authz service (DoS protection).
         if let Some(action) = self.enforce_authz_body_size(frame.payload.len()) {
             return action;
@@ -358,7 +356,7 @@ impl GrpcAuthzFilter {
             std::time::Duration::from_secs(crate::constants::AUTHZ_TIMEOUT_SECS),
         ) {
             Ok(call_id) => {
-                self.track_pending_frame_authz(call_id, frame, is_request);
+                self.track_pending_frame_authz(call_id, is_request);
                 debug!(
                     "[grpc_authz_filter] [WebSocket] {} frame #{} authz dispatched (call_id: {})",
                     direction, self.websocket_frame_count, call_id
@@ -440,12 +438,7 @@ impl GrpcAuthzFilter {
     /// - **Response**: `pending_websocket_response_authz`
     ///
     /// Separate tracking allows independent stream resumption.
-    fn track_pending_frame_authz(
-        &mut self,
-        call_id: u32,
-        _frame: &WebSocketFrame,
-        is_request: bool,
-    ) {
+    fn track_pending_frame_authz(&mut self, call_id: u32, is_request: bool) {
         use crate::types::AuthzContext;
 
         let ctx = if is_request {

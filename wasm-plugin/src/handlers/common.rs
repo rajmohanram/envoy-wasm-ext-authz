@@ -150,8 +150,7 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz (buffer_offset: {})",
                             self.message_count, buffer_offset
                         );
-                        return self
-                            .authorize_request_message_parallel(&dynamic_msg, buffer_offset);
+                        return self.authorize_request_message_parallel(&dynamic_msg);
                     }
                     Err(e) => {
                         debug!(
@@ -181,7 +180,6 @@ impl GrpcAuthzFilter {
     ///
     /// # Parameters
     /// - `message`: The decoded protobuf request message
-    /// - `_buffer_offset`: Position in request buffer (for context tracking)
     ///
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
@@ -189,7 +187,6 @@ impl GrpcAuthzFilter {
     fn authorize_request_message_parallel(
         &mut self,
         message: &prost_reflect::DynamicMessage,
-        _buffer_offset: usize,
     ) -> Action {
         use crate::types::AuthzContext;
         use crate::utils::dynamic_message_to_json_string;
@@ -310,8 +307,7 @@ impl GrpcAuthzFilter {
                             self.message_count
                         );
                         // Dispatch parallel authorization
-                        return self
-                            .authorize_response_message_parallel(&dynamic_msg, buffer_offset);
+                        return self.authorize_response_message_parallel(&dynamic_msg);
                     }
                     Err(e) => {
                         debug!(
@@ -341,7 +337,6 @@ impl GrpcAuthzFilter {
     ///
     /// # Parameters
     /// - `message`: The decoded protobuf response message
-    /// - `buffer_offset`: Position in response buffer (for context tracking)
     ///
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
@@ -349,7 +344,6 @@ impl GrpcAuthzFilter {
     fn authorize_response_message_parallel(
         &mut self,
         message: &prost_reflect::DynamicMessage,
-        _buffer_offset: usize,
     ) -> Action {
         use crate::types::AuthzContext;
         use crate::utils::{dynamic_message_to_json_string, mask_json_for_logging};
