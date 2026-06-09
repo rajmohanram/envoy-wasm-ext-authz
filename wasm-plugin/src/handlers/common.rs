@@ -209,7 +209,8 @@ impl GrpcAuthzFilter {
         // Move the JSON out to satisfy the borrow checker, then restore it (see
         // call_authz). dispatch copies the body, so no per-message heap copy.
         let json = std::mem::take(&mut self.json_buffer);
-        let dispatch_result = self.dispatch_authz_call_parallel(json.as_bytes(), "request", false, true);
+        let dispatch_result =
+            self.dispatch_authz_call_parallel(json.as_bytes(), "request", false, true);
         self.json_buffer = json;
 
         // Dispatch authorization call
