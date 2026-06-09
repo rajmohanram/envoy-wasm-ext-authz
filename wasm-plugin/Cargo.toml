@@ -20,4 +20,6 @@ opt-level = "z"     # Optimize for size
 lto = true          # Enable Link Time Optimization
 codegen-units = 1   # Reduce number of codegen units to increase optimizations
 strip = true        # Strip symbols from binary
-panic = "abort"     # No unwinding tables (smaller wasm; panics abort the VM call)
+# NB: do NOT set panic = "abort" — it breaks linking of the proxy-wasm host
+# imports (undefined symbol: proxy_*) on current toolchains. wasm-opt -Oz
+# provides the size reduction instead.
