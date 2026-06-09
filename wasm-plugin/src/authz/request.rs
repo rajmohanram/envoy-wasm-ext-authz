@@ -43,11 +43,15 @@ impl GrpcAuthzFilter {
         // Phase 2 optimization: Reuse json_buffer for message conversion
         dynamic_message_to_json_string(message, &mut self.json_buffer);
 
-        // Copy to avoid borrow checker issues (json_buffer may be reused in dispatch_authz_call)
-        let json_bytes = self.json_buffer.as_bytes().to_vec();
-
+        // Move the JSON out of self to satisfy the borrow checker (dispatch takes
+        // &mut self), then restore it afterwards. dispatch copies the body into
+        // authz_request_buffer, so this avoids a per-message heap copy while
+        // keeping json_buffer's allocation for reuse.
+        let json = std::mem::take(&mut self.json_buffer);
         // Use the internal helper: validate size, request direction, not response authz
-        self.dispatch_authz_call(&json_bytes, "request", false, true)
+        let action = self.dispatch_authz_call(json.as_bytes(), "request", false, true);
+        self.json_buffer = json;
+        action
     }
 
     /// Call authorization service with headers only (no message body)

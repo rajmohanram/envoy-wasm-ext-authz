@@ -204,12 +204,16 @@ impl GrpcAuthzFilter {
             self.message_count, service_method
         );
 
-        // Copy to avoid borrow checker issues
-        let json_bytes = self.json_buffer.as_bytes().to_vec();
         let current_message_index = self.message_count;
 
+        // Move the JSON out to satisfy the borrow checker, then restore it (see
+        // call_authz). dispatch copies the body, so no per-message heap copy.
+        let json = std::mem::take(&mut self.json_buffer);
+        let dispatch_result = self.dispatch_authz_call_parallel(json.as_bytes(), "request", false, true);
+        self.json_buffer = json;
+
         // Dispatch authorization call
-        match self.dispatch_authz_call_parallel(&json_bytes, "request", false, true) {
+        match dispatch_result {
             Ok(call_id) => {
                 // Track this pending authorization with unified context (KISS)
                 // Single HashMap insert replaces complex multi-field tracking
@@ -366,14 +370,19 @@ impl GrpcAuthzFilter {
             self.message_count, service_method
         );
 
-        // Copy to avoid borrow checker issues
-        let json_bytes = self.json_buffer.as_bytes().to_vec();
         let current_message_index = self.message_count;
 
+        // Move the JSON out to satisfy the borrow checker, then restore it (see
+        // call_authz). dispatch copies the body, so no per-message heap copy.
+        let json = std::mem::take(&mut self.json_buffer);
         // Dispatch authorization call (validate_size=true so response messages are
         // size-capped like requests — a message too large to authorize is denied,
         // not silently forwarded).
-        match self.dispatch_authz_call_parallel(&json_bytes, "response", true, true) {
+        let dispatch_result =
+            self.dispatch_authz_call_parallel(json.as_bytes(), "response", true, true);
+        self.json_buffer = json;
+
+        match dispatch_result {
             Ok(call_id) => {
                 // Track this pending authorization with unified context
                 let ctx = AuthzContext::GrpcResponse {
