@@ -8,22 +8,20 @@
 //!
 //! # Module Structure
 //!
-//! - `common` - Shared utilities (header building, validation, internal helpers)
-//! - `request` - Request authorization (call_authz, call_authz_no_message)
-//! - `response` - Response authorization (authorize_response_message, handle_authz_response)
+//! - `common`    - Shared utilities (header building, dispatch, validation, error handling)
+//! - `request`   - gRPC request authorization (`call_authz`, `call_authz_no_message`)
+//! - `response`  - gRPC response authorization
+//! - `non_grpc`  - REST/JSON request & response authorization
+//! - `websocket` - WebSocket frame authorization (RFC 6455 framing, reassembly)
+//!
+//! Parallel per-message dispatch for streaming gRPC lives in `crate::handlers`,
+//! and the authorization-response callback router lives in `crate::context`.
 //!
 //! # Authorization Flow
 //!
-//! ## Request Authorization (Non-blocking)
-//! 1. `call_authz()` - Authorize request with message body
-//! 2. `call_authz_no_message()` - Authorize request with headers only
-//! 3. Authorization service returns decision
-//! 4. `handle_authz_response()` - Resume or deny request
-//!
-//! ## Response Authorization (Blocking)
-//! 1. `authorize_response_message()` - Authorize each response message
-//! 2. Pauses response until authorization decision received
-//! 3. `handle_authz_response()` - Resume or terminate stream
+//! Every request and response message is synchronously inspected and authorized
+//! in-line: the stream is paused until that message's verdict arrives, the
+//! message is forwarded only if allowed, and a denial terminates the stream.
 //!
 //! # Security Features
 //!
