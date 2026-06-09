@@ -81,11 +81,26 @@ pub fn parse_frame_header(
     // Calculate payload length (variable encoding)
     let (payload_length, header_size) = parse_payload_length(buffer, payload_len_indicator)?;
 
+    // Reject oversized payloads BEFORE any size arithmetic. An attacker-controlled
+    // 64-bit length (indicator 127) could otherwise overflow `usize` on the
+    // total-frame-size computation (wasm32 is 32-bit), wrap to a small value,
+    // bypass the max_frame_size check below, and panic on the later payload slice.
+    if payload_length > config.max_frame_size {
+        warn!(
+            "[websocket] Payload length {} exceeds maximum {} bytes",
+            payload_length, config.max_frame_size
+        );
+        return Err(ParseError::FrameTooLarge);
+    }
+
     // RFC 6455 Section 5.5: Control frames validation
     validate_control_frame(opcode, fin, payload_length)?;
 
-    // Validate frame size against limit
-    let total_frame_size = header_size + (if masked { 4 } else { 0 }) + payload_length;
+    // Validate total frame size against the limit. payload_length is already
+    // bounded above, so this saturating sum cannot overflow.
+    let total_frame_size = header_size
+        .saturating_add(if masked { 4 } else { 0 })
+        .saturating_add(payload_length);
     if total_frame_size > config.max_frame_size {
         warn!(
             "[websocket] Frame size {} exceeds maximum {} bytes",

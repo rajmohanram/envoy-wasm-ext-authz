@@ -112,16 +112,24 @@ pub fn parse_websocket_frames_with_config(
             Err(e) => return Err(e),                   // Validation error
         };
 
-        let total_frame_size = header_size + frame_info.payload_length;
+        // header.rs already bounds payload_length <= max_frame_size, so these adds
+        // cannot overflow; checked_add is defense-in-depth on untrusted input.
+        let frame_end = match header_size
+            .checked_add(frame_info.payload_length)
+            .and_then(|total| offset.checked_add(total))
+        {
+            Some(end) => end,
+            None => break, // overflow → treat as incomplete, wait for more data
+        };
 
         // Check if full frame is available
-        if offset + total_frame_size > buffer.len() {
+        if frame_end > buffer.len() {
             break; // Incomplete payload - wait for more data
         }
 
         // Extract payload
         let payload_start = offset + header_size;
-        let payload_end = payload_start + frame_info.payload_length;
+        let payload_end = frame_end;
         let payload = if let Some(key) = frame_info.masking_key {
             header::unmask_payload(&buffer[payload_start..payload_end], &key)
         } else {
@@ -145,8 +153,84 @@ pub fn parse_websocket_frames_with_config(
             payload,
         });
 
-        offset += total_frame_size;
+        offset = frame_end;
     }
 
     Ok((frames, offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build an unmasked (server→client) text frame, FIN=1, payload ≤ 125.
+    fn unmasked_text(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 125);
+        let mut v = vec![0x81, payload.len() as u8];
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn parses_two_complete_frames() {
+        let mut buf = unmasked_text(b"Hello");
+        buf.extend(unmasked_text(b"World"));
+        let cfg = ParserConfig::server_to_client();
+        let (frames, consumed) = parse_websocket_frames_with_config(&buf, &cfg).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(consumed, buf.len());
+        assert_eq!(frames[0].payload, b"Hello");
+        assert_eq!(frames[1].payload, b"World");
+    }
+
+    #[test]
+    fn adversarial_64bit_length_is_rejected_without_panic() {
+        // Binary frame, 127 indicator, declared length = u64::MAX. The old code
+        // overflowed the total-frame-size add and could panic on the slice.
+        let mut buf = vec![0x82, 127];
+        buf.extend_from_slice(&u64::MAX.to_be_bytes());
+        buf.extend_from_slice(b"only a few bytes");
+        let cfg = ParserConfig::server_to_client();
+        let res = parse_websocket_frames_with_config(&buf, &cfg);
+        assert!(matches!(res, Err(ParseError::FrameTooLarge)));
+    }
+
+    #[test]
+    fn payload_length_just_over_max_is_rejected() {
+        let cfg = ParserConfig::server_to_client();
+        let over = cfg.max_frame_size + 1;
+        // 127 indicator with a 64-bit length just past the limit.
+        let mut buf = vec![0x82, 127];
+        buf.extend_from_slice(&(over as u64).to_be_bytes());
+        let res = parse_websocket_frames_with_config(&buf, &cfg);
+        assert!(matches!(res, Err(ParseError::FrameTooLarge)));
+    }
+
+    #[test]
+    fn incomplete_extended_length_header_waits() {
+        // 127 indicator but fewer than the 8 length bytes present → wait, no panic.
+        let buf = vec![0x82, 127, 0, 0];
+        let cfg = ParserConfig::server_to_client();
+        let (frames, consumed) = parse_websocket_frames_with_config(&buf, &cfg).unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(consumed, 0);
+    }
+
+    #[test]
+    fn incomplete_payload_waits_for_more_data() {
+        let mut buf = unmasked_text(b"Hello");
+        buf.truncate(4); // header + 2 of 5 payload bytes
+        let cfg = ParserConfig::server_to_client();
+        let (frames, consumed) = parse_websocket_frames_with_config(&buf, &cfg).unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(consumed, 0);
+    }
+
+    #[test]
+    fn unmasked_client_frame_is_rejected() {
+        // client_to_server expects masking; an unmasked frame must error, not panic.
+        let buf = unmasked_text(b"hi");
+        let cfg = ParserConfig::client_to_server();
+        assert!(parse_websocket_frames_with_config(&buf, &cfg).is_err());
+    }
 }

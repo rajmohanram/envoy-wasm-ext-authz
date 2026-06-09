@@ -8,6 +8,15 @@ build-rust:
 	cargo build --target wasm32-wasip1 --release
 	@mkdir -p bin
 	cp target/wasm32-wasip1/release/grpc_authz_filter.wasm bin/grpc_authz_filter.wasm
+	@# Further size-optimize with binaryen's wasm-opt if available (-Oz).
+	@# -all enables the wasm features (bulk-memory, etc.) rustc emits; wasm-opt
+	@# disables them by default and otherwise fails validation.
+	@if command -v wasm-opt >/dev/null 2>&1; then \
+		echo "→ wasm-opt -Oz -all"; \
+		wasm-opt -Oz -all bin/grpc_authz_filter.wasm -o bin/grpc_authz_filter.wasm; \
+	else \
+		echo "⚠ wasm-opt not found (install binaryen) — skipping extra size optimization"; \
+	fi
 	@echo "✓ Built and copied grpc_authz_filter.wasm"
 	@ls -lh bin/grpc_authz_filter.wasm
 

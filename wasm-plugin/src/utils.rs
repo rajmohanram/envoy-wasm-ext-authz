@@ -27,8 +27,8 @@
 //! - Bidirectional streaming: Stream of requests → stream of responses
 
 use crate::constants::{
-    GOOGLE_API_HTTP_EXTENSION, MAX_ARRAY_ITEMS, MAX_BASE64_INPUT, MAX_BYTES_FIELD_SIZE,
-    MAX_NAME_LENGTH, MAX_PATH_LENGTH, MAX_RECURSION_DEPTH,
+    GOOGLE_API_HTTP_EXTENSION, GRPC_FRAME_HEADER_SIZE, MAX_ARRAY_ITEMS, MAX_BASE64_INPUT,
+    MAX_BYTES_FIELD_SIZE, MAX_NAME_LENGTH, MAX_PATH_LENGTH, MAX_RECURSION_DEPTH,
 };
 use crate::types::GrpcMethodType;
 use base64::Engine;
@@ -456,4 +456,97 @@ fn mask_json_value(value: &serde_json::Value) -> serde_json::Value {
 /// - false if traffic is non-gRPC (regular HTTP/REST traffic)
 pub fn is_grpc_traffic(content_type: &str) -> bool {
     content_type.contains("application/grpc")
+}
+
+/// Compute the payload byte range of the next complete gRPC frame at `offset`.
+///
+/// gRPC framing: `[1-byte compression flag][4-byte big-endian length][payload]`.
+/// Returns `Some((payload_start, frame_end))` when a complete frame is available
+/// (payload is `buf[payload_start..frame_end]`, and the next frame starts at
+/// `frame_end`), or `None` when the frame is incomplete.
+///
+/// # Panic safety
+///
+/// All arithmetic is checked, so an attacker-controlled 4-byte length near
+/// `u32::MAX` cannot overflow `usize` (which is 32-bit on `wasm32`) and bypass
+/// the bounds check — the previous `offset + 5 + length` form could wrap and
+/// then panic on the slice. This function never panics for any `buf`/`offset`.
+pub fn grpc_frame_payload_range(buf: &[u8], offset: usize) -> Option<(usize, usize)> {
+    let payload_start = offset.checked_add(GRPC_FRAME_HEADER_SIZE)?;
+    if payload_start > buf.len() {
+        return None; // header not fully present yet
+    }
+    let length = u32::from_be_bytes([
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+        buf[offset + 4],
+    ]) as usize;
+    let frame_end = payload_start.checked_add(length)?;
+    if frame_end > buf.len() {
+        return None; // payload not fully present yet (or length overflowed)
+    }
+    Some((payload_start, frame_end))
+}
+
+#[cfg(test)]
+mod grpc_frame_tests {
+    use super::*;
+
+    fn frame(flag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![flag];
+        v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn parses_a_complete_frame() {
+        let buf = frame(0, b"hello");
+        let (start, end) = grpc_frame_payload_range(&buf, 0).expect("complete frame");
+        assert_eq!(&buf[start..end], b"hello");
+        assert_eq!(end, buf.len());
+    }
+
+    #[test]
+    fn parses_back_to_back_frames() {
+        let mut buf = frame(0, b"aa");
+        buf.extend(frame(0, b"bbbb"));
+        let (s1, e1) = grpc_frame_payload_range(&buf, 0).unwrap();
+        assert_eq!(&buf[s1..e1], b"aa");
+        let (s2, e2) = grpc_frame_payload_range(&buf, e1).unwrap();
+        assert_eq!(&buf[s2..e2], b"bbbb");
+        assert_eq!(e2, buf.len());
+        assert_eq!(grpc_frame_payload_range(&buf, e2), None); // nothing left
+    }
+
+    #[test]
+    fn incomplete_header_returns_none() {
+        assert_eq!(grpc_frame_payload_range(&[], 0), None);
+        assert_eq!(grpc_frame_payload_range(&[0, 0, 0], 0), None); // < 5 header bytes
+    }
+
+    #[test]
+    fn incomplete_payload_returns_none() {
+        let mut buf = frame(0, b"hello");
+        buf.truncate(7); // header + 2 of 5 payload bytes
+        assert_eq!(grpc_frame_payload_range(&buf, 0), None);
+    }
+
+    #[test]
+    fn adversarial_length_does_not_panic_or_overflow() {
+        // Declared length = u32::MAX. On wasm32 `offset + 5 + length` would wrap
+        // and the old code would then slice-panic. Must safely report incomplete.
+        let mut buf = vec![0u8];
+        buf.extend_from_slice(&u32::MAX.to_be_bytes());
+        buf.extend_from_slice(b"only a few payload bytes");
+        assert_eq!(grpc_frame_payload_range(&buf, 0), None);
+    }
+
+    #[test]
+    fn offset_at_or_past_end_returns_none() {
+        let buf = frame(0, b"x");
+        assert_eq!(grpc_frame_payload_range(&buf, buf.len()), None);
+        assert_eq!(grpc_frame_payload_range(&buf, usize::MAX), None);
+    }
 }

@@ -72,6 +72,7 @@ parsed into `PluginConfig` (`wasm-plugin/src/config.rs`).
 | `response_message_type`   | auto-detect     | Override the response message type.                                                                                                                 |
 | `authz_enabled`           | `false`         | Whether authorization runs. Must be consistent with `fail_open` (see below).                                                                        |
 | `fail_open`               | `true`          | `true` = pass-through (no authz, no descriptor); `false` = strict authorization.                                                                    |
+| `deny_on_uninspectable`   | `true`          | When a message can't be inspected (decode failure, unresolved descriptor, compressed frame): `true` denies it (fail-closed), `false` allows it through. |
 | `log_level`               | `info`          | `trace` \| `debug` \| `info` \| `warn`/`warning` \| `error` \| `critical`.                                                                          |
 
 ### Validation rules (enforced in `on_configure`)

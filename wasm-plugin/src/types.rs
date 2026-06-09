@@ -176,6 +176,9 @@ pub struct GrpcAuthzFilter {
 
     // Failure mode handling
     pub fail_open: bool,
+    /// When true (default), deny messages that cannot be inspected (decode
+    /// failure, unresolved descriptor, compressed); when false, allow them.
+    pub deny_on_uninspectable: bool,
     pub descriptor_load_failed: bool,
 
     // Envoy cluster configuration
@@ -220,4 +223,20 @@ pub struct GrpcAuthzFilter {
     /// Flag indicating WebSocket is in closing state (Close frame received)
     /// RFC 6455 §7.1.2: After receiving Close, no more data frames should be processed
     pub is_websocket_closing: bool,
+
+    /// Reassembly state for fragmented client→server WebSocket messages.
+    pub ws_req_reassembly: WsReassembly,
+    /// Reassembly state for fragmented server→client WebSocket messages.
+    pub ws_resp_reassembly: WsReassembly,
+}
+
+/// In-progress reassembly of a fragmented WebSocket message (RFC 6455 §5.4),
+/// tracked independently per direction. A message is authorized only once it is
+/// fully reassembled, so fragmentation cannot bypass inspection.
+#[derive(Default)]
+pub struct WsReassembly {
+    /// Accumulated payload of the in-progress fragmented message.
+    pub buf: Vec<u8>,
+    /// Raw opcode of the first fragment (0 = no message currently in progress).
+    pub opcode: u8,
 }

@@ -45,6 +45,7 @@ pub struct PluginConfig {
     pub response_message_type: Option<String>,
     pub authz_enabled: Option<bool>,
     pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
+    pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
     pub log_level: Option<String>,
 }
 
@@ -57,6 +58,7 @@ pub struct GrpcAuthzRoot {
     pub response_message_type: Option<String>,
     pub authz_enabled: bool,
     pub fail_open: bool,                 // Default true for safety
+    pub deny_on_uninspectable: bool,     // Default true: deny messages that can't be inspected
     pub ext_authz_cluster: String,       // Envoy cluster name for authz service
     pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
     // For async descriptor loading
@@ -207,6 +209,8 @@ impl RootContext for GrpcAuthzRoot {
                     self.response_message_type = config.response_message_type;
                     let fail_open = config.fail_open.unwrap_or(true);
                     let authz_enabled = config.authz_enabled.unwrap_or(false);
+                    // Default to deny when a message cannot be inspected.
+                    self.deny_on_uninspectable = config.deny_on_uninspectable.unwrap_or(true);
                     let descriptor_path = config.descriptor_path;
                     let ext_authz_cluster = config
                         .ext_authz_cluster
@@ -346,6 +350,7 @@ impl RootContext for GrpcAuthzRoot {
             authz_allowed_count: 0,
             authz_denied_count: 0,
             fail_open: self.fail_open,
+            deny_on_uninspectable: self.deny_on_uninspectable,
             descriptor_load_failed: self.descriptor_load_failed,
             // Envoy cluster configuration
             ext_authz_cluster: self.ext_authz_cluster.clone(),
@@ -370,6 +375,8 @@ impl RootContext for GrpcAuthzRoot {
             websocket_message_count: 0,
             is_websocket_connection: false,
             is_websocket_closing: false,
+            ws_req_reassembly: crate::types::WsReassembly::default(),
+            ws_resp_reassembly: crate::types::WsReassembly::default(),
         }))
     }
 

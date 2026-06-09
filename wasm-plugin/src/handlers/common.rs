@@ -94,24 +94,22 @@ impl GrpcAuthzFilter {
     // Common utility: Decode and authorize request message
     // Used by all gRPC method types for request authorization
     pub fn decode_and_authorize_request(&mut self, message_bytes: &[u8]) -> Action {
+        if !self.authz_enabled {
+            return Action::Continue;
+        }
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
                 match DynamicMessage::decode(message_descriptor.as_ref().clone(), message_bytes) {
-                    Ok(dynamic_msg) => {
-                        if self.authz_enabled {
-                            return self.call_authz(&dynamic_msg);
-                        }
-                    }
+                    Ok(dynamic_msg) => return self.call_authz(&dynamic_msg),
                     Err(e) => {
                         debug!("[grpc_authz_filter] Failed to decode request: {}", e);
-                        if self.authz_enabled {
-                            return self.call_authz_no_message();
-                        }
+                        return self.deny_uninspectable("request decode failed");
                     }
                 }
             }
         }
-        Action::Continue
+        // No resolvable request message type/descriptor → body cannot be inspected.
+        self.deny_uninspectable("request message type/descriptor unavailable")
     }
 }
 
@@ -138,6 +136,9 @@ impl GrpcAuthzFilter {
         message_bytes: &[u8],
         buffer_offset: usize,
     ) -> Action {
+        if !self.authz_enabled {
+            return Action::Continue;
+        }
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
@@ -149,24 +150,21 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz (buffer_offset: {})",
                             self.message_count, buffer_offset
                         );
-                        if self.authz_enabled {
-                            return self
-                                .authorize_request_message_parallel(&dynamic_msg, buffer_offset);
-                        }
+                        return self
+                            .authorize_request_message_parallel(&dynamic_msg, buffer_offset);
                     }
                     Err(e) => {
                         debug!(
                             "[grpc_authz_filter] Failed to decode request msg #{}: {}",
                             self.message_count, e
                         );
-                        if self.authz_enabled {
-                            return self.call_authz_no_message();
-                        }
+                        return self.deny_uninspectable("request decode failed");
                     }
                 }
             }
         }
-        Action::Continue
+        // No resolvable request message type/descriptor → body cannot be inspected.
+        self.deny_uninspectable("request message type/descriptor unavailable")
     }
 
     /// Authorize streaming request message in parallel mode
@@ -317,11 +315,13 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Failed to decode response msg #{}: {}",
                             self.message_count, e
                         );
+                        return self.deny_uninspectable("response decode failed");
                     }
                 }
             }
         }
-        Action::Continue
+        // No resolvable response message type/descriptor → body cannot be inspected.
+        self.deny_uninspectable("response message type/descriptor unavailable")
     }
 
     /// Authorize streaming response message in parallel mode
@@ -372,8 +372,10 @@ impl GrpcAuthzFilter {
         let json_bytes = self.json_buffer.as_bytes().to_vec();
         let current_message_index = self.message_count;
 
-        // Dispatch authorization call
-        match self.dispatch_authz_call_parallel(&json_bytes, "response", true, false) {
+        // Dispatch authorization call (validate_size=true so response messages are
+        // size-capped like requests — a message too large to authorize is denied,
+        // not silently forwarded).
+        match self.dispatch_authz_call_parallel(&json_bytes, "response", true, true) {
             Ok(call_id) => {
                 // Track this pending authorization with unified context
                 let ctx = AuthzContext::GrpcResponse {

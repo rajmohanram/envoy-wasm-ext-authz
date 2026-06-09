@@ -30,13 +30,80 @@
 //! - **Fail-open**: Parse/dispatch errors allow traffic (degraded security)
 //! - **Fail-closed**: Parse/dispatch errors deny traffic (fail-safe)
 
-use crate::types::{AuthzContext, GrpcAuthzFilter};
+use crate::constants::MAX_AUTHZ_REQUEST_SIZE;
+use crate::types::{AuthzContext, GrpcAuthzFilter, WsReassembly};
 use crate::websocket::{
     parse_websocket_frames_with_config, ParserConfig, WebSocketFrame, WebSocketOpCode,
 };
 use log::{debug, error, warn};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::Action;
+
+/// Cap reassembly one byte over the authz size limit: bounds memory per direction
+/// while still letting an oversized reassembled message fail the dispatch-time
+/// size guard (`enforce_authz_body_size`), which denies it.
+const WS_REASSEMBLY_CAP: usize = MAX_AUTHZ_REQUEST_SIZE + 1;
+
+/// Append payload to the reassembly buffer, bounded by WS_REASSEMBLY_CAP.
+fn ws_append_capped(state: &mut WsReassembly, payload: &[u8]) {
+    if state.buf.len() >= WS_REASSEMBLY_CAP {
+        return;
+    }
+    let room = WS_REASSEMBLY_CAP - state.buf.len();
+    let take = room.min(payload.len());
+    state.buf.extend_from_slice(&payload[..take]);
+}
+
+/// Reassemble fragmented WebSocket messages into complete messages to authorize.
+///
+/// - Control frames (ping/pong/close) pass through without authorization and do
+///   not interrupt an in-progress fragmented message (RFC 6455 §5.4).
+/// - Unfragmented data frames (FIN=1, Text/Binary) pass straight through.
+/// - Fragments (a Text/Binary with FIN=0, then Continuation frames) accumulate
+///   until the final fragment, then emit as one message with the original opcode.
+///
+/// A reassembled message is only emitted once complete, so a fragmented payload
+/// cannot bypass inspection. An orphan Continuation (no message in progress) is
+/// ignored rather than panicking.
+fn reassemble_messages(state: &mut WsReassembly, frames: &[WebSocketFrame]) -> Vec<WebSocketFrame> {
+    let mut complete = Vec::new();
+    for frame in frames {
+        if frame.is_control_frame() {
+            continue;
+        }
+        match frame.opcode {
+            WebSocketOpCode::Text | WebSocketOpCode::Binary => {
+                if frame.fin {
+                    complete.push(frame.clone());
+                } else {
+                    // Start of a new fragmented message.
+                    state.buf.clear();
+                    state.opcode = frame.opcode as u8;
+                    ws_append_capped(state, &frame.payload);
+                }
+            }
+            WebSocketOpCode::Continuation => {
+                if state.opcode == 0 {
+                    debug!("[grpc_authz_filter] [WebSocket] Orphan continuation frame ignored");
+                    continue;
+                }
+                ws_append_capped(state, &frame.payload);
+                if frame.fin {
+                    let opcode =
+                        WebSocketOpCode::from_u8(state.opcode).unwrap_or(WebSocketOpCode::Binary);
+                    complete.push(WebSocketFrame {
+                        fin: true,
+                        opcode,
+                        payload: std::mem::take(&mut state.buf),
+                    });
+                    state.opcode = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    complete
+}
 
 impl GrpcAuthzFilter {
     /// Authorize WebSocket request frames (client → server)
@@ -161,10 +228,11 @@ impl GrpcAuthzFilter {
         // Check for Close frames and update state (RFC 6455 close handshake)
         self.check_for_close_frames(&frames);
 
-        // Filter to data frames only (skip control frames and fragments)
-        let frames_to_authorize = Self::filter_data_frames(&frames);
+        // Reassemble fragmented messages and collect complete data frames to
+        // authorize (control frames pass through; fragments are held until final).
+        let frames_to_authorize = reassemble_messages(self.ws_reassembly_mut(is_request), &frames);
 
-        // Dispatch authorization for all data frames in parallel
+        // Dispatch authorization for all complete data messages in parallel
         let any_paused = self.dispatch_frame_authorizations(&frames_to_authorize, is_request);
 
         // Drain processed bytes from buffer
@@ -204,47 +272,13 @@ impl GrpcAuthzFilter {
         }
     }
 
-    /// Filter frames to only include data frames that need authorization
-    ///
-    /// # Filtering Rules
-    ///
-    /// - **Skip control frames**: ping/pong/close are protocol-level, no authorization needed
-    ///   - Close frames are detected earlier in `check_for_close_frames()` to set connection state
-    ///   - Ping/Pong frames are allowed to pass through for connection keep-alive
-    /// - **Skip fragmented frames**: fragmentation not yet implemented (YAGNI)
-    ///
-    /// # Arguments
-    ///
-    /// * `frames` - All parsed frames from buffer
-    ///
-    /// # Returns
-    ///
-    /// Vector of data frames (Text/Binary) that require authorization
-    fn filter_data_frames(frames: &[WebSocketFrame]) -> Vec<WebSocketFrame> {
-        frames
-            .iter()
-            .filter(|frame| {
-                // Skip control frames (protocol-level, no authorization needed)
-                if frame.is_control_frame() {
-                    debug!(
-                        "[grpc_authz_filter] [WebSocket] Skipping control frame: {}",
-                        frame.opcode.as_str()
-                    );
-                    return false;
-                }
-
-                // Skip fragmented messages (not yet supported)
-                if frame.opcode == WebSocketOpCode::Continuation || !frame.fin {
-                    debug!(
-                        "[grpc_authz_filter] [WebSocket] Skipping fragmented message (not yet implemented)"
-                    );
-                    return false;
-                }
-
-                true
-            })
-            .cloned()
-            .collect()
+    /// Per-direction reassembly state accessor (client→server vs server→client).
+    fn ws_reassembly_mut(&mut self, is_request: bool) -> &mut WsReassembly {
+        if is_request {
+            &mut self.ws_req_reassembly
+        } else {
+            &mut self.ws_resp_reassembly
+        }
     }
 
     /// Dispatch authorization for multiple frames in parallel
@@ -282,6 +316,11 @@ impl GrpcAuthzFilter {
     /// - `Action::Continue` - Dispatch failed (fail-open) or denied (fail-closed)
     fn dispatch_single_frame_authz(&mut self, frame: &WebSocketFrame, is_request: bool) -> Action {
         self.websocket_message_count += 1;
+
+        // Security: cap the frame payload forwarded to the authz service (DoS protection).
+        if let Some(action) = self.enforce_authz_body_size(frame.payload.len()) {
+            return action;
+        }
 
         let direction = direction_str(is_request);
         let content_type = content_type_for_opcode(frame.opcode);
@@ -620,5 +659,97 @@ fn content_type_for_opcode(opcode: WebSocketOpCode) -> &'static str {
     match opcode {
         WebSocketOpCode::Text => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod reassembly_tests {
+    use super::*;
+    use crate::websocket::WebSocketOpCode::{Binary, Close, Continuation, Ping, Text};
+
+    fn frame(op: WebSocketOpCode, fin: bool, payload: &[u8]) -> WebSocketFrame {
+        WebSocketFrame {
+            fin,
+            opcode: op,
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn unfragmented_message_passes_through() {
+        let mut st = WsReassembly::default();
+        let out = reassemble_messages(&mut st, &[frame(Text, true, b"hi")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, b"hi");
+        assert_eq!(out[0].opcode, Text);
+    }
+
+    #[test]
+    fn control_frames_are_not_authorized() {
+        let mut st = WsReassembly::default();
+        let out = reassemble_messages(&mut st, &[frame(Ping, true, b"p"), frame(Close, true, b"")]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn two_fragment_message_reassembles() {
+        let mut st = WsReassembly::default();
+        let frames = [
+            frame(Text, false, b"Hello, "),
+            frame(Continuation, true, b"World"),
+        ];
+        let out = reassemble_messages(&mut st, &frames);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].opcode, Text);
+        assert_eq!(out[0].payload, b"Hello, World");
+        assert_eq!(st.opcode, 0, "state reset after completion");
+        assert!(st.buf.is_empty());
+    }
+
+    #[test]
+    fn three_fragment_message_reassembles() {
+        let mut st = WsReassembly::default();
+        let frames = [
+            frame(Binary, false, b"AA"),
+            frame(Continuation, false, b"BB"),
+            frame(Continuation, true, b"CC"),
+        ];
+        let out = reassemble_messages(&mut st, &frames);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, b"AABBCC");
+        assert_eq!(out[0].opcode, Binary);
+    }
+
+    #[test]
+    fn interleaved_control_frame_does_not_break_reassembly() {
+        let mut st = WsReassembly::default();
+        let frames = [
+            frame(Binary, false, b"AB"),
+            frame(Ping, true, b"ping"), // control between fragments (RFC 6455 §5.4)
+            frame(Continuation, true, b"CD"),
+        ];
+        let out = reassemble_messages(&mut st, &frames);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, b"ABCD");
+    }
+
+    #[test]
+    fn orphan_continuation_is_ignored() {
+        let mut st = WsReassembly::default();
+        let out = reassemble_messages(&mut st, &[frame(Continuation, true, b"orphan")]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn oversized_reassembly_is_capped_to_trigger_deny() {
+        let mut st = WsReassembly::default();
+        let big = vec![b'x'; MAX_AUTHZ_REQUEST_SIZE];
+        let frames = [frame(Binary, false, &big), frame(Continuation, true, &big)];
+        let out = reassemble_messages(&mut st, &frames);
+        assert_eq!(out.len(), 1);
+        // Length exceeds the authz size limit, so dispatch's size guard denies it,
+        // and memory stays bounded at the cap.
+        assert_eq!(out[0].payload.len(), WS_REASSEMBLY_CAP);
+        assert!(out[0].payload.len() > MAX_AUTHZ_REQUEST_SIZE);
     }
 }

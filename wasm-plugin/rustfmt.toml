@@ -1,0 +1,2 @@
+# Pin formatting to a known edition for deterministic output across toolchains.
+edition = "2021"
