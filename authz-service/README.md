@@ -44,6 +44,21 @@ Set via environment variables:
 | `WRITE_TIMEOUT` | `10` | Write timeout in seconds |
 | `SHUTDOWN_TIMEOUT` | `15` | Graceful shutdown timeout in seconds |
 | `ENABLE_METRICS` | `false` | Enable /metrics endpoint |
+| `WAF_PROXY_ENABLED` | `false` | Start the inline-WAF re-injection terminus on `:8443` |
+
+## Migrating to v2.0
+
+**Breaking change — the WAF-proxy server on `:8443` is now opt-in.** Previously it
+always started; it now runs only when `WAF_PROXY_ENABLED=true`.
+
+- If your Envoy routes `X-WAF-Inspection` traffic to `authz-service:8443` (the
+  inline-WAF model where the WAF re-injects approved traffic), set
+  **`WAF_PROXY_ENABLED=true`**.
+- Otherwise, prefer having **Envoy** answer `X-WAF-Inspection` traffic itself with
+  a `direct_response: 200` route (one less hop) and leave it disabled.
+
+> Note: this change was first published in `1.0.1`; `2.0.0` re-versions it so the
+> breaking default is reflected in semver.
 
 ## Quick Start
 
