@@ -489,6 +489,7 @@ impl GrpcAuthzFilter {
             "[grpc_authz_filter] Denying uninspectable message ({}) — fail-closed",
             reason
         );
+        crate::metrics::uninspectable_denied();
         self.send_http_response(
             403,
             vec![
@@ -530,6 +531,28 @@ impl GrpcAuthzFilter {
         Some(Action::Pause)
     }
 
+    /// A concise human label identifying the request being authorized, for
+    /// failure/audit logs. For gRPC it is the `Service/Method`; for non-gRPC
+    /// (REST/WebSocket) traffic — which has no gRPC service-method — it falls back
+    /// to the original `METHOD /path` so a denied request is always identifiable
+    /// (instead of logging "unknown").
+    pub(crate) fn authz_subject(&self) -> String {
+        if let Some(method) = self.cached_service_method.as_deref() {
+            return method.to_string();
+        }
+        let header = |name: &str| {
+            self.request_headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        format!(
+            "{} {}",
+            header(":method").unwrap_or("-"),
+            header(":path").unwrap_or("-")
+        )
+    }
+
     /// Handle dispatch HTTP call errors
     fn handle_dispatch_error(
         &mut self,
@@ -537,6 +560,8 @@ impl GrpcAuthzFilter {
         direction: &str,
         is_response_authz: bool,
     ) -> Action {
+        // Count the WAF/authz-unreachable event regardless of fail-open/closed.
+        crate::metrics::dispatch_failed();
         // Log the actual error for debugging
         if self.fail_open {
             info!(

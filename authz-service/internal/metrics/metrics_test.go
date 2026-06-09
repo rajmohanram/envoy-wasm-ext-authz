@@ -13,15 +13,15 @@ import (
 
 func TestRecordDecision(t *testing.T) {
 	m := New()
-	m.RecordDecision(true, "allow_all", time.Millisecond)
-	m.RecordDecision(true, "allow_all", time.Millisecond)
-	m.RecordDecision(false, "waf_deny", 2*time.Millisecond)
+	m.RecordDecision(true, "grpc", "allow_all", time.Millisecond)
+	m.RecordDecision(true, "grpc", "allow_all", time.Millisecond)
+	m.RecordDecision(false, "rest", "waf_deny", 2*time.Millisecond)
 
-	if got := testutil.ToFloat64(m.requests.WithLabelValues("allow", "allow_all")); got != 2 {
-		t.Errorf("allow/allow_all = %v, want 2", got)
+	if got := testutil.ToFloat64(m.requests.WithLabelValues("allow", "grpc", "allow_all")); got != 2 {
+		t.Errorf("allow/grpc/allow_all = %v, want 2", got)
 	}
-	if got := testutil.ToFloat64(m.requests.WithLabelValues("deny", "waf_deny")); got != 1 {
-		t.Errorf("deny/waf_deny = %v, want 1", got)
+	if got := testutil.ToFloat64(m.requests.WithLabelValues("deny", "rest", "waf_deny")); got != 1 {
+		t.Errorf("deny/rest/waf_deny = %v, want 1", got)
 	}
 }
 
@@ -59,7 +59,7 @@ func (f fakeWAF) BreakerStateValue() float64 { return f.state }
 func TestHandlerExposesMetrics(t *testing.T) {
 	m := New()
 	m.BindWAF(fakeWAF{inflight: 2, state: 2})
-	m.RecordDecision(true, "allow_all", time.Millisecond)
+	m.RecordDecision(true, "grpc", "allow_all", time.Millisecond)
 
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -86,12 +86,12 @@ func TestConcurrentRecord(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				m.RecordDecision(true, "allow_all", time.Microsecond)
+				m.RecordDecision(true, "grpc", "allow_all", time.Microsecond)
 			}
 		}()
 	}
 	wg.Wait()
-	if got := testutil.ToFloat64(m.requests.WithLabelValues("allow", "allow_all")); got != 400 {
+	if got := testutil.ToFloat64(m.requests.WithLabelValues("allow", "grpc", "allow_all")); got != 400 {
 		t.Errorf("concurrent allow count = %v, want 400", got)
 	}
 }

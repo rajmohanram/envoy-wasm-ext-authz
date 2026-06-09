@@ -4,24 +4,30 @@
   "bump-patch-for-minor-pre-major": false,
   "include-component-in-tag": true,
   "separate-pull-requests": true,
+  "changelog-sections": [
+    { "type": "feat", "section": "Features" },
+    { "type": "fix", "section": "Bug Fixes" },
+    { "type": "perf", "section": "Performance" },
+    { "type": "refactor", "section": "Refactoring" },
+    { "type": "deps", "section": "Dependencies" },
+    { "type": "docs", "section": "Documentation", "hidden": true },
+    { "type": "test", "section": "Tests", "hidden": true },
+    { "type": "build", "section": "Build", "hidden": true },
+    { "type": "ci", "section": "CI", "hidden": true },
+    { "type": "chore", "section": "Chores", "hidden": true }
+  ],
   "packages": {
     "authz-service": {
       "release-type": "go",
       "component": "authz-service",
       "package-name": "authz-service",
-      "changelog-path": "CHANGELOG.md",
-      "changelog-sections": [
-        { "type": "feat", "section": "Features" },
-        { "type": "fix", "section": "Bug Fixes" },
-        { "type": "perf", "section": "Performance" },
-        { "type": "refactor", "section": "Refactoring" },
-        { "type": "deps", "section": "Dependencies" },
-        { "type": "docs", "section": "Documentation", "hidden": true },
-        { "type": "test", "section": "Tests", "hidden": true },
-        { "type": "build", "section": "Build", "hidden": true },
-        { "type": "ci", "section": "CI", "hidden": true },
-        { "type": "chore", "section": "Chores", "hidden": true }
-      ]
+      "changelog-path": "CHANGELOG.md"
+    },
+    "wasm-plugin": {
+      "release-type": "rust",
+      "component": "wasm-plugin",
+      "package-name": "grpc_authz_filter",
+      "changelog-path": "CHANGELOG.md"
     }
   }
 }

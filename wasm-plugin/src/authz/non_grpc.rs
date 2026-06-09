@@ -278,6 +278,7 @@ impl GrpcAuthzFilter {
                 Action::Pause
             }
             Err(e) => {
+                crate::metrics::dispatch_failed();
                 if self.fail_open {
                     warn!(
                         "[grpc_authz_filter] Failed to dispatch non-gRPC request authz: {:?}. Allowing (fail-open)",
@@ -404,6 +405,7 @@ impl GrpcAuthzFilter {
                 Action::Pause
             }
             Err(e) => {
+                crate::metrics::dispatch_failed();
                 if self.fail_open {
                     warn!(
                         "[grpc_authz_filter] Failed to dispatch non-gRPC response authz: {:?}. Allowing (fail-open)",

@@ -80,13 +80,9 @@ pub const GOOGLE_API_HTTP_EXTENSION: u32 = 72295728;
 // Buffer Capacity Hints (Performance Optimization)
 // ============================================================================
 
-/// Initial capacity for JSON serialization buffer
-/// Used in types.rs to reduce reallocations during JSON conversion
-pub const JSON_BUFFER_INITIAL_CAPACITY: usize = 1_024;
-
-/// Initial capacity for authorization request buffer
-/// Used in types.rs to reduce reallocations when building authz requests
-pub const AUTHZ_REQUEST_BUFFER_INITIAL_CAPACITY: usize = 2_048;
+// (H4) The JSON / authz-request scratch buffers are allocated lazily on first
+// use instead of pre-sized per context, so their initial-capacity constants were
+// removed — idle pre-allocation × concurrent streams dominated the footprint.
 
 // ============================================================================
 // gRPC Protocol Constants

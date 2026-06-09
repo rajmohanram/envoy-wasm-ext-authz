@@ -236,6 +236,7 @@ impl GrpcAuthzFilter {
                 Action::Pause
             }
             Err(e) => {
+                crate::metrics::dispatch_failed();
                 error!(
                     "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}",
                     current_message_index, e
@@ -400,6 +401,7 @@ impl GrpcAuthzFilter {
                 Action::Pause
             }
             Err(e) => {
+                crate::metrics::dispatch_failed();
                 error!(
                     "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}",
                     current_message_index, e

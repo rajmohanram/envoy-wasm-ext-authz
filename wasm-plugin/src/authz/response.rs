@@ -95,10 +95,19 @@ impl GrpcAuthzFilter {
             match serde_json::from_slice::<serde_json::Value>(&body) {
                 Ok(response) => {
                     let allowed = response["allowed"].as_bool().unwrap_or(false);
-                    let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
+                    // Single-call path serves gRPC unary AND non-gRPC (REST);
+                    // grpc_method_type is set only for gRPC.
+                    let proto = if self.grpc_method_type.is_some() {
+                        crate::metrics::Proto::Grpc
+                    } else {
+                        crate::metrics::Proto::Rest
+                    };
 
                     if allowed {
-                        debug!("[grpc_authz_filter] AUTHZ ALLOW: {}", service_method);
+                        crate::metrics::allowed(proto);
+                        if log::log_enabled!(log::Level::Debug) {
+                            debug!("[grpc_authz_filter] AUTHZ ALLOW: {}", self.authz_subject());
+                        }
                         // Resume the correct context based on is_response parameter
                         if is_response {
                             self.resume_http_response();
@@ -106,10 +115,16 @@ impl GrpcAuthzFilter {
                             self.resume_http_request();
                         }
                     } else {
+                        crate::metrics::denied(proto);
                         let reason = response["reason"].as_str().unwrap_or("Forbidden");
+                        // Identify the denied request even for non-gRPC traffic (where
+                        // there is no service-method) — failure logs must be actionable.
+                        let direction = if is_response { "response" } else { "request" };
                         warn!(
-                            "[grpc_authz_filter] AUTHZ DENY: {} - {}",
-                            service_method, reason
+                            "[grpc_authz_filter] AUTHZ DENY [{}] {} - {}",
+                            direction,
+                            self.authz_subject(),
+                            reason
                         );
                         // Send deny response (no need to clear authz_pending, already removed from HashMap)
                         self.send_http_response(
