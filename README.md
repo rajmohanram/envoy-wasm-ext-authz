@@ -17,25 +17,27 @@ all services — you change services by changing configuration, not by rebuildin
 
 | Component                           | Language / target      | Role                                                                                                                                                 |
 | ----------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`wasm-plugin/`](./wasm-plugin)     | Rust → `wasm32-wasip1` | Envoy HTTP filter. **Enforcement** layer: parses gRPC frames, decodes them with `prost-reflect`, calls the authz-service, allows/blocks per message. |
-| [`authz-service/`](./authz-service) | Go (HTTP)              | **Control + decision** layer: serves Protobuf descriptors, renders allow/deny verdicts (pass-through or via WAF), exposes health/metrics.            |
+| [`wasm-plugin/`](./wasm-plugin)     | Rust → `wasm32-wasip1` | Envoy HTTP filter. **Enforcement** layer: intercepts gRPC / REST / WebSocket, reconstructs each message as clean HTTP/1.1 (gRPC → JSON via `prost-reflect`), calls the authz-service, allows/blocks per message. |
+| [`authz-service/`](./authz-service) | Go (HTTP)              | **Decision** layer: serves Protobuf descriptors, forwards each subrequest to a WAF and maps the verdict, exposes health/metrics.            |
 
 ## Architecture
 
+A WAF that understands HTTP/1.1 but not HTTP/2 / gRPC / protobuf can't see modern
+gRPC traffic. This filter bridges that gap — it presents every message to the WAF
+as a faithful HTTP/1.1 subrequest and enforces the verdict in-line, per message.
+
 ```text
-gRPC client ──TLS/h2──▶ Envoy + WASM filter ──▶ gRPC backend
-                          │  authorizes each message
-                          ▼
-                     authz-service
-                     ├─ serves the proto descriptor to the filter
-                     └─ fail-open (allow all)  OR  delegate to a real WAF
+gRPC / REST / WS client ──TLS──▶ Envoy + WASM filter ──▶ backend
+                                   │  reconstruct each message as HTTP/1.1
+                                   ▼
+                              authz-service ──▶ WAF (allow 2xx / deny 4xx-5xx)
+                              └─ also serves the proto descriptor to the filter
 ```
 
 The filter reaches the authz-service through an Envoy **cluster**
-(`ext_authz_cluster`), fetches the descriptor at startup, auto-detects request/
-response message types and the RPC kind (unary / server-/client-/bidirectional
-streaming) from the gRPC path, and authorizes message-by-message — including
-mid-stream.
+(`ext_authz_cluster`), fetches the descriptor at startup, and authorizes
+message-by-message — including mid-stream, both request and response. Diagrams and
+the full flow are in **[docs/architecture.md](./docs/architecture.md)**.
 
 ### Operating modes
 
@@ -50,7 +52,7 @@ mid-stream.
 envoy-wasm-ext-authz/
 ├── wasm-plugin/      Rust Envoy filter (enforcement)
 ├── authz-service/    Go decision + descriptor service
-├── deploy/           Sample Docker Compose stack (Envoy + authz-service)
+├── deploy/           Observability assets (Grafana, Prometheus) + harness pointer
 ├── docs/             Architecture & implementation docs
 └── .github/          CI, release, and Dependabot workflows
 ```
@@ -64,13 +66,15 @@ envoy-wasm-ext-authz/
 # 2. Build / test the authz-service
 (cd authz-service && make build)
 
-# 3. Run the sample stack (Envoy + authz-service)
-#    See deploy/README.md for descriptor generation, certs, and WAF setup.
-cd deploy && cp .env.example .env && docker compose up -d
+# 3. Run the full end-to-end stack (Envoy + filter + authz-service + backends + mock WAF)
+#    via the integration harness — see deploy/README.md for the link.
 ```
 
-The gRPC backend and the WAF are **external** services — bring your own and point
-the sample at them (see [`deploy/README.md`](./deploy/README.md)).
+The runnable stack lives in the **integration harness**
+([`grpc-server-streaming` repo, `deploy/`](https://github.com/rajmohanram/grpc-server-streaming/tree/main/deploy)) —
+a single `docker compose up` with backends + a mock WAF. This repo's
+[`deploy/`](./deploy) holds the **observability** assets (Grafana dashboards,
+Prometheus scrape/alerts).
 
 ## Documentation
 

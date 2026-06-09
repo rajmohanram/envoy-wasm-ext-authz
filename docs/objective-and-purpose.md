@@ -9,6 +9,11 @@ know the `.proto` schema of every service it fronts — which means either
 hardcoding message definitions into the proxy or recompiling it per service.
 Neither scales in a service mesh with many evolving gRPC services.
 
+Worse, the inspection engines you'd want to apply — **enterprise WAFs (Radware,
+F5, etc.)** — frequently understand **HTTP/1.1 only**. They can't parse HTTP/2
+framing, gRPC length-prefixed frames, or protobuf bodies at all, so modern
+gRPC (and WebSocket) traffic is simply invisible to them.
+
 ## The objective
 
 Provide **content-aware, service-agnostic authorization for gRPC at the Envoy
@@ -70,5 +75,6 @@ not by rebuilding the plugin.
   decision **broker** (fail-open or delegate-to-WAF), not a rule engine. Policy
   lives in the WAF or whatever backend you point it at.
 - It is not a general HTTP gateway; it is purpose-built around the gRPC framing
-  and Protobuf descriptor model (though it does handle non-gRPC and WebSocket
-  pass-through paths gracefully).
+  and Protobuf descriptor model — though it also authorizes **REST/JSON and
+  WebSocket** traffic per message (reconstructing each faithfully as HTTP/1.1),
+  not just gRPC.

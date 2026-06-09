@@ -29,14 +29,22 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 | `internal/utils/`               | Env parsing helpers, sensitive-header detection, masking.                                                                                       |
 | `internal/types/`               | Shared types (e.g. `AuthzResponse`).                                                                                                            |
 
-## Two HTTP servers
+## HTTP servers
 
-`main.go` starts two listeners (both share health + panic-recovery middleware):
+`main.go` always starts the main authorization server, and **optionally** the
+WAF-proxy server (both share health + panic-recovery middleware):
 
-| Server                   | Default port               | Routes                                                                                                             |
-| ------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| **Main / authorization** | `:443` (`PORT`)            | `ANY /*` → authz, `GET /health`, `GET /descriptors`, `GET /descriptors/:id`, `GET /metrics` (if enabled)           |
-| **WAF proxy**            | `:8443` (`WAF_PROXY_PORT`) | `GET /health`, `ANY /*` → WAF-proxy handler (receives WAF-inspected traffic carrying an `X-WAF-Inspection` header) |
+| Server | Default port | Enabled | Routes |
+| --- | --- | --- | --- |
+| **Main / authorization** | `:443` (`PORT`) | always | `ANY /*` → authz, `GET /health[/live\|/ready]`, `GET /descriptors[/:id]`, `GET /metrics` (if enabled) |
+| **WAF proxy** | `:8443` (`WAF_PROXY_PORT`) | `WAF_PROXY_ENABLED=true` (**default off**) | `GET /health`, `ANY /*` → returns `200` immediately for inline-WAF re-injected traffic carrying `X-WAF-Inspection: true` |
+
+> **v2.0 (breaking):** the WAF-proxy server is now opt-in. It is only needed for
+> the inline-WAF model where the WAF re-injects approved traffic to
+> `authz-service:8443`. Prefer having **Envoy** answer that traffic with a
+> `direct_response: 200` (one less hop) and leave it disabled — see
+> [architecture.md](./architecture.md#waf-integration-two-models). Deployments
+> that still route to `:8443` must set `WAF_PROXY_ENABLED=true`.
 
 TLS is enabled (with HTTP/2) when both `TLS_CERT_FILE` and `TLS_KEY_FILE` are
 set; otherwise it serves plain HTTP. Shutdown is graceful with a configurable
@@ -139,8 +147,8 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
 
   | Metric | Type | Labels | Meaning |
   | --- | --- | --- | --- |
-  | `authz_requests_total` | counter | `decision`, `reason` | Final verdicts returned to Envoy (allow/deny) by reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). |
-  | `authz_request_duration_seconds` | histogram | `decision` | Handler latency (Envoy-facing). p50/p95/p99 via PromQL. |
+  | `authz_requests_total` | counter | `decision`, `proto`, `reason` | Final verdicts returned to Envoy (allow/deny) by protocol (`grpc`/`rest`/`websocket`, from the filter's headers) and reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). |
+  | `authz_request_duration_seconds` | histogram | `decision`, `proto` | Handler latency (Envoy-facing), per protocol. p50/p95/p99 via PromQL. |
   | `authz_panics_total` | counter | — | Recovered handler panics. |
   | `waf_requests_total` | counter | `result` | WAF outcomes: `allow`, `deny`, `error`, `shed`, `circuit_open`. |
   | `waf_request_duration_seconds` | histogram | `result` | WAF call latency (authz→WAF), for calls that reached the WAF. |

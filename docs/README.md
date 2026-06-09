@@ -26,11 +26,13 @@ envoy-wasm-ext-authz/
 
 ## One-paragraph summary
 
-An Envoy HTTP filter (compiled to WebAssembly, in Rust) intercepts gRPC traffic,
-decodes each gRPC frame using Protocol Buffer descriptors loaded **dynamically at
-runtime** — so it works for _any_ gRPC service without recompilation — and asks a
-companion Go service whether each request/response message should be allowed. The
-Go service either fails open (pass-through) or delegates the decision to an
-external Web Application Firewall (WAF), and also serves the proto descriptors the
-plugin needs. The result is service-agnostic, descriptor-driven authorization and
-observability for gRPC at the edge.
+An Envoy HTTP filter (compiled to WebAssembly, in Rust) intercepts **gRPC, REST,
+and WebSocket** traffic and reconstructs each message as a clean **HTTP/1.1
+subrequest** — for gRPC, decoding each frame with Protocol Buffer descriptors
+loaded **dynamically at runtime** (so it works for _any_ gRPC service without
+recompilation) and rendering protobuf → JSON. It asks a companion Go service
+whether each request/response message should be allowed; that service either
+fails open or delegates the decision to an external Web Application Firewall
+(WAF), and also serves the descriptors the filter needs. The result lets a WAF
+that only understands HTTP/1.1 inspect and authorize modern gRPC/WS traffic,
+per message, in-line.
