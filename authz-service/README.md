@@ -37,28 +37,13 @@ Set via environment variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PORT` | `8090` | Server port |
+| `PORT` | `8443` | Main authorization server port |
 | `LOG_LEVEL` | `info` | Log level: debug, info, warn, error |
 | `MAX_REQUEST_SIZE` | `262144` | Max request size in bytes (256KB) |
 | `READ_TIMEOUT` | `10` | Read timeout in seconds |
 | `WRITE_TIMEOUT` | `10` | Write timeout in seconds |
 | `SHUTDOWN_TIMEOUT` | `15` | Graceful shutdown timeout in seconds |
-| `ENABLE_METRICS` | `false` | Enable /metrics endpoint |
-| `WAF_PROXY_ENABLED` | `false` | Start the inline-WAF re-injection terminus on `:8443` |
-
-## Migrating to v2.0
-
-**Breaking change — the WAF-proxy server on `:8443` is now opt-in.** Previously it
-always started; it now runs only when `WAF_PROXY_ENABLED=true`.
-
-- If your Envoy routes `X-WAF-Inspection` traffic to `authz-service:8443` (the
-  inline-WAF model where the WAF re-injects approved traffic), set
-  **`WAF_PROXY_ENABLED=true`**.
-- Otherwise, prefer having **Envoy** answer `X-WAF-Inspection` traffic itself with
-  a `direct_response: 200` route (one less hop) and leave it disabled.
-
-> Note: this change was first published in `1.0.1`; `2.0.0` re-versions it so the
-> breaking default is reflected in semver.
+| `ENABLE_METRICS` | `true` | Enable the `/metrics` endpoint on the dedicated metrics port (`METRICS_PORT`, default `9090`) |
 
 ## Quick Start
 

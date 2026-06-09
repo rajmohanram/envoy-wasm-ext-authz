@@ -1,27 +1,16 @@
 # Example Prometheus scrape job for authz-service.
 #
-# The service exposes Prometheus metrics at GET /metrics when ENABLE_METRICS=true.
-# Metrics are served on the main port (default 443), over TLS when TLS_CERT_FILE/
-# TLS_KEY_FILE are set. Merge this into your prometheus.yml `scrape_configs:`.
+# The service exposes Prometheus metrics at GET /metrics when ENABLE_METRICS=true
+# (enabled by default). Metrics are served on a dedicated plain-HTTP listener on
+# METRICS_PORT (default 9090) — separate from the main authz port and never over
+# TLS. Merge this into your prometheus.yml `scrape_configs:`.
 
 scrape_configs:
   - job_name: authz-service
     metrics_path: /metrics
-    scheme: https
-    tls_config:
-      # Dev only. In production, point ca_file at the trusted CA and set
-      # insecure_skip_verify: false (and server_name to the cert CN/SAN).
-      insecure_skip_verify: true
+    scheme: http
     static_configs:
       - targets:
-          - "authz-service:443"
+          - "authz-service:9090"
         labels:
           service: authz-service
-
-  # If you run authz-service without TLS (plain HTTP), use scheme: http instead:
-  #
-  # - job_name: authz-service
-  #   metrics_path: /metrics
-  #   scheme: http
-  #   static_configs:
-  #     - targets: ["authz-service:443"]

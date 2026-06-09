@@ -26,5 +26,6 @@ See [`observability/`](observability/) for the monitoring setup:
 | `observability/prometheus/alerts.yml` | Alerting rules |
 
 The filter exposes `wasm_authz_*` stats via Envoy's `/stats/prometheus`; the
-authz-service exposes `authz_*` / `waf_*` via its `/metrics`. See
+authz-service exposes `authz_*` / `waf_*` via `/metrics` on its dedicated
+plain-HTTP metrics port (`METRICS_PORT`, default `9090`). See
 [`observability/README.md`](observability/README.md) for scrape + import steps.

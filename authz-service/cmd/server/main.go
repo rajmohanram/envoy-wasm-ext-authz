@@ -149,16 +149,15 @@ func main() {
 	mux.Handle("/descriptors", descriptorHandler)
 	mux.Handle("/descriptors/", descriptorHandler)
 
-	if cfg.EnableMetrics {
-		mux.Handle("/metrics", m.Handler())
-	}
+	// Note: /metrics is intentionally NOT registered here. Prometheus metrics are
+	// served on a dedicated plain-HTTP listener (METRICS_PORT, default 9090) so they
+	// stay off the public TLS authz port and are reachable by internal scrapers.
 
 	// Authorization endpoint - accept ALL paths (reverse proxy mode)
 	// This catch-all must be registered last to not override specific handlers above
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// Skip utility endpoints that are already registered
 		if r.URL.Path == "/health" ||
-			r.URL.Path == "/metrics" ||
 			strings.HasPrefix(r.URL.Path, "/descriptors") {
 			http.NotFound(w, r)
 			return
@@ -184,26 +183,20 @@ func main() {
 	certFile := os.Getenv("TLS_CERT_FILE")
 	keyFile := os.Getenv("TLS_KEY_FILE")
 
-	// Setup primary HTTP server (port 443 - main authorization)
+	// Setup primary HTTP server (port 8443 - main authorization)
 	server := createHTTPServer(":"+cfg.Port, handler, cfg)
 
-	// Optional WAF-proxy server (WAFProxyPort, default 8443). Only needed for the
-	// inline-WAF model where the WAF re-injects approved traffic into Envoy and
-	// this endpoint terminates it with 200. Off by default — when Envoy answers
-	// X-WAF-Inspection traffic itself (direct_response), this server is unused.
-	var wafProxyServer *http.Server
-	if cfg.WAFProxyEnabled {
-		wafProxyMux := http.NewServeMux()
-		wafProxyMux.Handle("/health", healthHandler)
-		wafProxyMux.Handle("/", handlers.NewWafProxyHandler(log))
-
-		var wafProxyHandlerWrapped http.Handler = wafProxyMux
-		wafProxyHandlerWrapped = middleware.PanicRecovery(log, m)(wafProxyHandlerWrapped)
-
-		wafProxyServer = createHTTPServer(":"+cfg.WAFProxyPort, wafProxyHandlerWrapped, cfg)
+	// Optional dedicated Prometheus metrics server (MetricsPort, default 9090).
+	// Always plain HTTP — kept off the public TLS authz port so internal scrapers
+	// (e.g. Prometheus) can reach /metrics without TLS or authz semantics.
+	var metricsServer *http.Server
+	if cfg.EnableMetrics {
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", m.Handler())
+		metricsServer = createHTTPServer(":"+cfg.MetricsPort, metricsMux, cfg)
 	}
 
-	// Fatal listener errors are surfaced here so both servers can shut down
+	// Fatal listener errors are surfaced here so all servers can shut down
 	// gracefully and the logger can flush (log.Fatal would os.Exit and skip that).
 	serverErr := make(chan error, 2)
 
@@ -215,9 +208,6 @@ func main() {
 		log.Info("  - GET   /health          (health check)")
 		log.Info("  - GET   /descriptors     (list proto descriptors)")
 		log.Info("  - GET   /descriptors/:id (get specific descriptor)")
-		if cfg.EnableMetrics {
-			log.Info("  - GET   /metrics         (performance metrics)")
-		}
 
 		var err error
 		if certFile != "" && keyFile != "" {
@@ -233,32 +223,25 @@ func main() {
 		}
 	}()
 
-	// Start the optional WAF proxy server in a goroutine (only when enabled).
-	if wafProxyServer != nil {
+	// Start the dedicated Prometheus metrics server in a goroutine (only when
+	// enabled). Always plain HTTP, regardless of the main server's TLS config.
+	if metricsServer != nil {
 		go func() {
-			log.Info("WAF proxy server starting on port %s", cfg.WAFProxyPort)
+			log.Info("Metrics server starting on port %s (plain HTTP)", cfg.MetricsPort)
 			log.Info("Endpoints:")
-			log.Info("  - GET   /health          (health check)")
-			log.Info("  - ANY   /*               (WAF proxy - accepts traffic from WAF with X-WAF-Inspection header)")
+			log.Info("  - GET   /metrics         (Prometheus metrics)")
 
-			var err error
-			if certFile != "" && keyFile != "" {
-				err = wafProxyServer.ListenAndServeTLS(certFile, keyFile)
-			} else {
-				err = wafProxyServer.ListenAndServe()
-			}
-
-			if err != nil && err != http.ErrServerClosed {
-				serverErr <- fmt.Errorf("WAF proxy server: %w", err)
+			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				serverErr <- fmt.Errorf("metrics server: %w", err)
 			}
 		}()
 	} else {
-		log.Info("WAF proxy server disabled (WAF_PROXY_ENABLED=false) — Envoy answers X-WAF-Inspection traffic directly")
+		log.Info("Metrics server disabled (ENABLE_METRICS=false)")
 	}
 
 	log.Info("Server started successfully")
 
-	// Wait for an interrupt signal or a fatal server error, then shut down both.
+	// Wait for an interrupt signal or a fatal server error, then shut down.
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	select {
@@ -272,18 +255,18 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownTimeout)*time.Second)
 	defer cancel()
 
-	// Shutdown both servers
+	// Shutdown servers
 	if err := server.Shutdown(ctx); err != nil {
 		log.Error("Main server forced to shutdown: %v", err)
 	} else {
 		log.Info("Main server stopped gracefully")
 	}
 
-	if wafProxyServer != nil {
-		if err := wafProxyServer.Shutdown(ctx); err != nil {
-			log.Error("WAF proxy server forced to shutdown: %v", err)
+	if metricsServer != nil {
+		if err := metricsServer.Shutdown(ctx); err != nil {
+			log.Error("Metrics server forced to shutdown: %v", err)
 		} else {
-			log.Info("WAF proxy server stopped gracefully")
+			log.Info("Metrics server stopped gracefully")
 		}
 	}
 

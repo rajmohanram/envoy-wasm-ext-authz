@@ -1,6 +1,6 @@
 // Package handlers implements HTTP handlers for the authorization service.
 // It provides handlers for authorization requests, health checks, metrics,
-// descriptors, and WAF proxy endpoints.
+// and descriptors.
 package handlers
 
 import (
