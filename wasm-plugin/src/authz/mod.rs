@@ -37,5 +37,7 @@ mod request;
 mod response;
 mod websocket;
 
+pub(crate) use common::AuthzDispatchError;
+
 // Re-export is not needed since functions are directly on GrpcAuthzFilter
 // The module structure is for organization only

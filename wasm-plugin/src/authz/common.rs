@@ -12,6 +12,23 @@ use log::{debug, error, info, warn};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::*;
 
+/// Typed failure from [`GrpcAuthzFilter::dispatch_authz_core`].
+///
+/// The core builds and dispatches the authz subrequest identically for the
+/// synchronous and parallel paths; each path maps these variants to its own
+/// outcome (an Envoy `Action` with fail-open/closed handling for the single-call
+/// path, or a `proxy_wasm::types::Status` for the parallel batch path).
+pub(crate) enum AuthzDispatchError {
+    /// Authorization is disabled (`authz_enabled == false`).
+    Disabled,
+    /// The body is not valid JSON (would risk tripping the WAF body parser).
+    InvalidJson,
+    /// The body exceeds `MAX_AUTHZ_REQUEST_SIZE` (DoS guard).
+    TooLarge,
+    /// `dispatch_http_call` to the WAF cluster failed.
+    Dispatch(Status),
+}
+
 impl GrpcAuthzFilter {
     /// Build authorization headers from stored headers
     ///
@@ -231,23 +248,67 @@ impl GrpcAuthzFilter {
         is_response_authz: bool,
         validate_size: bool,
     ) -> Action {
+        // Synchronous (single-call) wrapper over the shared dispatch core. The core
+        // builds the exact same HTTP/1.1 authz subrequest as the parallel path; only
+        // the success/failure handling differs (Action here vs Result there).
+        match self.dispatch_authz_core(body_bytes, direction, validate_size) {
+            Ok(call_id) => {
+                // Track single-call authorization with unified context
+                use crate::types::AuthzContext;
+                let ctx = AuthzContext::SingleCall {
+                    dispatch_time_ms: self.get_current_time_millis(),
+                    is_response: is_response_authz,
+                };
+                self.pending_authz.insert(call_id, ctx);
+                Action::Pause
+            }
+            Err(AuthzDispatchError::Disabled) => Action::Continue,
+            Err(AuthzDispatchError::InvalidJson) => {
+                self.handle_invalid_json(direction, is_response_authz)
+            }
+            Err(AuthzDispatchError::TooLarge) => {
+                self.handle_request_too_large(direction, is_response_authz)
+            }
+            Err(AuthzDispatchError::Dispatch(e)) => {
+                self.handle_dispatch_error(e, direction, is_response_authz)
+            }
+        }
+    }
+
+    /// Shared core for dispatching an authorization HTTP call to the WAF cluster.
+    ///
+    /// Builds the HTTP/1.1 authz subrequest (request buffer, headers, cluster,
+    /// timeout) identically for both the synchronous single-call path
+    /// ([`dispatch_authz_call`]) and the parallel streaming path
+    /// (`dispatch_authz_call_parallel`), returning the dispatched `call_id` or a
+    /// typed failure. Keeping a single builder guarantees both paths send the WAF a
+    /// byte-identical subrequest. The caller decides how a failure maps to an
+    /// Envoy action (fail-open/closed Action vs Result for batch tracking).
+    pub(crate) fn dispatch_authz_core(
+        &mut self,
+        body_bytes: &[u8],
+        direction: &str,
+        validate_size: bool,
+    ) -> Result<u32, AuthzDispatchError> {
         if !self.authz_enabled {
-            return Action::Continue;
+            return Err(AuthzDispatchError::Disabled);
         }
 
         // Prepare request buffer
         self.authz_request_buffer.clear();
         self.authz_request_buffer.extend_from_slice(body_bytes);
 
-        // Validate JSON is valid (unless it's empty object)
+        // Validate JSON is valid (unless it's empty object). This guards against
+        // sending a malformed body to the WAF, which could trip its body parser and
+        // get genuine traffic dropped — keep it even though our serializer is trusted.
         if body_bytes != b"{}" {
             if serde_json::from_slice::<serde_json::Value>(&self.authz_request_buffer).is_err() {
-                return self.handle_invalid_json(direction, is_response_authz);
+                return Err(AuthzDispatchError::InvalidJson);
             }
 
             // Security: Validate request size to prevent DOS
             if validate_size && self.authz_request_buffer.len() > MAX_AUTHZ_REQUEST_SIZE {
-                return self.handle_request_too_large(direction, is_response_authz);
+                return Err(AuthzDispatchError::TooLarge);
             }
         }
 
@@ -306,25 +367,14 @@ impl GrpcAuthzFilter {
         );
 
         // Dispatch HTTP call
-        match self.dispatch_http_call(
+        self.dispatch_http_call(
             cluster_name,
             authz_headers,
             Some(&self.authz_request_buffer),
             vec![],
             std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
-        ) {
-            Ok(call_id) => {
-                // Track single-call authorization with unified context
-                use crate::types::AuthzContext;
-                let ctx = AuthzContext::SingleCall {
-                    dispatch_time_ms: self.get_current_time_millis(),
-                    is_response: is_response_authz,
-                };
-                self.pending_authz.insert(call_id, ctx);
-                Action::Pause
-            }
-            Err(e) => self.handle_dispatch_error(e, direction, is_response_authz),
-        }
+        )
+        .map_err(AuthzDispatchError::Dispatch)
     }
 
     /// Generic error handler for authorization failures
