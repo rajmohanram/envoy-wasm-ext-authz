@@ -259,7 +259,7 @@ impl HttpContext for GrpcAuthzFilter {
         if let Some((_, value)) = self
             .request_headers
             .iter()
-            .find(|(name, _)| name.to_lowercase() == "x-waf-inspection")
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-waf-inspection"))
         {
             if value == "true" {
                 self.skip_authz_for_current_request = true;
@@ -293,7 +293,7 @@ impl HttpContext for GrpcAuthzFilter {
 
             // WebSocket detection: Check for Upgrade header
             let is_websocket = self.request_headers.iter().any(|(name, value)| {
-                name.to_lowercase() == "upgrade" && value.to_lowercase() == "websocket"
+                name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
             });
 
             // WebSocket upgrade requests must be authorized immediately
@@ -792,14 +792,13 @@ impl HttpContext for GrpcAuthzFilter {
             .values()
             .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }));
         if any_paused && has_pending_responses {
-            let pending_count = self
-                .pending_authz
-                .values()
-                .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
-                .count();
+            // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
                 "[grpc_authz_filter] Pausing response stream, waiting for {} parallel authz responses",
-                pending_count
+                self.pending_authz
+                    .values()
+                    .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
+                    .count()
             );
             return Action::Pause;
         }
@@ -1020,14 +1019,13 @@ impl GrpcAuthzFilter {
             .values()
             .any(|c| matches!(c, AuthzContext::GrpcRequest { .. }));
         if any_paused && has_pending_requests {
-            let pending_count = self
-                .pending_authz
-                .values()
-                .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
-                .count();
+            // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
                 "[grpc_authz_filter] Pausing request stream, waiting for {} parallel authz responses",
-                pending_count
+                self.pending_authz
+                    .values()
+                    .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
+                    .count()
             );
             Action::Pause
         } else {

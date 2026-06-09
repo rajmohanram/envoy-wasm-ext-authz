@@ -81,7 +81,7 @@ impl GrpcAuthzFilter {
         let content_type = self
             .request_headers
             .iter()
-            .find(|(name, _)| name.to_lowercase() == "content-type")
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.clone())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
@@ -89,13 +89,13 @@ impl GrpcAuthzFilter {
         let original_accept = self
             .request_headers
             .iter()
-            .find(|(name, _)| name.to_lowercase() == "accept")
+            .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
             .map(|(_, value)| value.clone())
             .unwrap_or_else(|| "*/*".to_string());
 
         // Detect WebSocket upgrade for special handling
         let is_websocket = self.request_headers.iter().any(|(name, value)| {
-            name.to_lowercase() == "upgrade" && value.to_lowercase() == "websocket"
+            name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
         });
 
         debug!(
@@ -138,7 +138,7 @@ impl GrpcAuthzFilter {
             if let Some((_, value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == "upgrade")
+                .find(|(name, _)| name.eq_ignore_ascii_case("upgrade"))
             {
                 self.authz_header_storage
                     .push(("x-original-header-upgrade".to_string(), value.clone()));
@@ -148,7 +148,7 @@ impl GrpcAuthzFilter {
             if let Some((_, value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == "origin")
+                .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
             {
                 self.authz_header_storage
                     .push(("x-original-header-origin".to_string(), value.clone()));
@@ -158,7 +158,7 @@ impl GrpcAuthzFilter {
             if let Some((_, value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == "sec-websocket-protocol")
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
             {
                 self.authz_header_storage.push((
                     "x-original-header-sec-websocket-protocol".to_string(),
@@ -170,7 +170,7 @@ impl GrpcAuthzFilter {
             if let Some((_, value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == "sec-websocket-extensions")
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-extensions"))
             {
                 self.authz_header_storage.push((
                     "x-original-header-sec-websocket-extensions".to_string(),
@@ -182,7 +182,7 @@ impl GrpcAuthzFilter {
             if let Some((_, value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == "sec-websocket-key")
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
             {
                 self.authz_header_storage.push((
                     "x-original-header-sec-websocket-key".to_string(),
@@ -194,7 +194,7 @@ impl GrpcAuthzFilter {
             if let Some((_, value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == "sec-websocket-version")
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-version"))
             {
                 self.authz_header_storage.push((
                     "x-original-header-sec-websocket-version".to_string(),
@@ -207,19 +207,23 @@ impl GrpcAuthzFilter {
         // WAF needs to see actual Cookie, User-Agent, Authorization, etc. headers
         // Store in header storage to extend lifetime
         for (name, value) in &self.request_headers {
-            let name_lower = name.to_lowercase();
             // Skip pseudo-headers, content-type (already set), accept (we set our own),
-            // and WebSocket-specific headers (already captured as X-Original-Header-* metadata)
+            // and WebSocket-specific headers (already captured as X-Original-Header-* metadata).
+            // Names are matched case-insensitively without allocating a lowercased copy.
+            let is_sec_websocket = name
+                .get(..14)
+                .is_some_and(|p| p.eq_ignore_ascii_case("sec-websocket-"));
             if !name.starts_with(':')
-                && name_lower != "content-type"
-                && name_lower != "accept"
-                && name_lower != "upgrade"
-                && name_lower != "connection"
-                && !name_lower.starts_with("sec-websocket-")
+                && !name.eq_ignore_ascii_case("content-type")
+                && !name.eq_ignore_ascii_case("accept")
+                && !name.eq_ignore_ascii_case("upgrade")
+                && !name.eq_ignore_ascii_case("connection")
+                && !is_sec_websocket
             {
                 // Forward headers with their ORIGINAL names (no X-Original-Header- prefix)
-                // This allows WAF to inspect cookies, user-agent, authorization, etc.
-                self.authz_header_storage.push((name_lower, value.clone()));
+                // so the WAF can inspect cookies, user-agent, authorization, etc.
+                self.authz_header_storage
+                    .push((name.clone(), value.clone()));
             }
         }
 
@@ -323,7 +327,7 @@ impl GrpcAuthzFilter {
         let content_type = self
             .response_headers
             .iter()
-            .find(|(name, _)| name.to_lowercase() == "content-type")
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.clone())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
