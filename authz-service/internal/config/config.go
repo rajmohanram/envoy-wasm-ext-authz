@@ -3,7 +3,8 @@
 //
 // Environment Variables:
 //   - PORT: Main authorization server port - default: "443"
-//   - WAF_PROXY_PORT: WAF proxy server port - default: "8443"
+//   - WAF_PROXY_ENABLED: start the inline-WAF re-injection terminus on WAF_PROXY_PORT - default: false
+//   - WAF_PROXY_PORT: WAF proxy server port (only used when WAF_PROXY_ENABLED) - default: "8443"
 //   - LOG_LEVEL: Logging level (debug, info, warn, error) - default: "info"
 //   - READ_TIMEOUT: HTTP read timeout in seconds - default: 10
 //   - WRITE_TIMEOUT: HTTP write timeout in seconds - default: 10
@@ -45,6 +46,7 @@ type Config struct {
 	// WAF Integration Settings
 	WAFEnabled       bool   // Enable Web Application Firewall integration
 	WAFURL           string // WAF service base URL
+	WAFProxyEnabled  bool   // Start the WAF-proxy server on WAFProxyPort (default: false)
 	WAFProxyPort     string // Port for WAF-inspected traffic (default: "8443")
 	WAFTimeout       int    // WAF request timeout in seconds
 	WAFTLSSkipVerify bool   // Skip TLS certificate verification (insecure, dev only)
@@ -75,8 +77,12 @@ func Load() *Config {
 		MaxHeaderBytes:      utils.GetInt("MAX_HEADER_BYTES", 1<<20),              // 1 MiB
 		MaxRequestBodyBytes: int64(utils.GetInt("MAX_REQUEST_BODY_BYTES", 4<<20)), // 4 MiB
 		// WAF Integration
-		WAFEnabled:       utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
-		WAFURL:           utils.GetString("WAF_URL", "https://waf-service:8443"),
+		WAFEnabled: utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
+		WAFURL:     utils.GetString("WAF_URL", "https://waf-service:8443"),
+		// Off by default: only needed for the inline-WAF model where the WAF
+		// re-injects approved traffic and this terminus returns 200. When Envoy
+		// answers X-WAF-Inspection traffic itself (direct_response), leave disabled.
+		WAFProxyEnabled:  utils.GetBool("WAF_PROXY_ENABLED", false),
 		WAFProxyPort:     utils.GetString("WAF_PROXY_PORT", "8443"), // WAF proxy port
 		WAFTimeout:       utils.GetInt("WAF_TIMEOUT", 5),
 		WAFTLSSkipVerify: utils.GetBool("WAF_TLS_SKIP_VERIFY", false), // Default: false (secure by default)

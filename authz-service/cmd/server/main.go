@@ -128,7 +128,6 @@ func main() {
 	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog)
 	healthHandler := handlers.NewHealthHandler(log, Version)
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
-	wafProxyHandler := handlers.NewWafProxyHandler(log)
 
 	// Readiness reflects whether correct decisions can be made: in fail-closed
 	// mode, report not-ready while the WAF circuit breaker is open so traffic is
@@ -188,15 +187,21 @@ func main() {
 	// Setup primary HTTP server (port 443 - main authorization)
 	server := createHTTPServer(":"+cfg.Port, handler, cfg)
 
-	// Setup WAF proxy server (port 8443 - WAF-inspected traffic)
-	wafProxyMux := http.NewServeMux()
-	wafProxyMux.Handle("/health", healthHandler)
-	wafProxyMux.Handle("/", wafProxyHandler)
+	// Optional WAF-proxy server (WAFProxyPort, default 8443). Only needed for the
+	// inline-WAF model where the WAF re-injects approved traffic into Envoy and
+	// this endpoint terminates it with 200. Off by default — when Envoy answers
+	// X-WAF-Inspection traffic itself (direct_response), this server is unused.
+	var wafProxyServer *http.Server
+	if cfg.WAFProxyEnabled {
+		wafProxyMux := http.NewServeMux()
+		wafProxyMux.Handle("/health", healthHandler)
+		wafProxyMux.Handle("/", handlers.NewWafProxyHandler(log))
 
-	var wafProxyHandlerWrapped http.Handler = wafProxyMux
-	wafProxyHandlerWrapped = middleware.PanicRecovery(log, m)(wafProxyHandlerWrapped)
+		var wafProxyHandlerWrapped http.Handler = wafProxyMux
+		wafProxyHandlerWrapped = middleware.PanicRecovery(log, m)(wafProxyHandlerWrapped)
 
-	wafProxyServer := createHTTPServer(":"+cfg.WAFProxyPort, wafProxyHandlerWrapped, cfg)
+		wafProxyServer = createHTTPServer(":"+cfg.WAFProxyPort, wafProxyHandlerWrapped, cfg)
+	}
 
 	// Fatal listener errors are surfaced here so both servers can shut down
 	// gracefully and the logger can flush (log.Fatal would os.Exit and skip that).
@@ -228,24 +233,28 @@ func main() {
 		}
 	}()
 
-	// Start WAF proxy server in a goroutine
-	go func() {
-		log.Info("WAF proxy server starting on port %s", cfg.WAFProxyPort)
-		log.Info("Endpoints:")
-		log.Info("  - GET   /health          (health check)")
-		log.Info("  - ANY   /*               (WAF proxy - accepts traffic from WAF with X-WAF-Inspection header)")
+	// Start the optional WAF proxy server in a goroutine (only when enabled).
+	if wafProxyServer != nil {
+		go func() {
+			log.Info("WAF proxy server starting on port %s", cfg.WAFProxyPort)
+			log.Info("Endpoints:")
+			log.Info("  - GET   /health          (health check)")
+			log.Info("  - ANY   /*               (WAF proxy - accepts traffic from WAF with X-WAF-Inspection header)")
 
-		var err error
-		if certFile != "" && keyFile != "" {
-			err = wafProxyServer.ListenAndServeTLS(certFile, keyFile)
-		} else {
-			err = wafProxyServer.ListenAndServe()
-		}
+			var err error
+			if certFile != "" && keyFile != "" {
+				err = wafProxyServer.ListenAndServeTLS(certFile, keyFile)
+			} else {
+				err = wafProxyServer.ListenAndServe()
+			}
 
-		if err != nil && err != http.ErrServerClosed {
-			serverErr <- fmt.Errorf("WAF proxy server: %w", err)
-		}
-	}()
+			if err != nil && err != http.ErrServerClosed {
+				serverErr <- fmt.Errorf("WAF proxy server: %w", err)
+			}
+		}()
+	} else {
+		log.Info("WAF proxy server disabled (WAF_PROXY_ENABLED=false) — Envoy answers X-WAF-Inspection traffic directly")
+	}
 
 	log.Info("Server started successfully")
 
@@ -270,10 +279,12 @@ func main() {
 		log.Info("Main server stopped gracefully")
 	}
 
-	if err := wafProxyServer.Shutdown(ctx); err != nil {
-		log.Error("WAF proxy server forced to shutdown: %v", err)
-	} else {
-		log.Info("WAF proxy server stopped gracefully")
+	if wafProxyServer != nil {
+		if err := wafProxyServer.Shutdown(ctx); err != nil {
+			log.Error("WAF proxy server forced to shutdown: %v", err)
+		} else {
+			log.Info("WAF proxy server stopped gracefully")
+		}
 	}
 
 	log.Info("Shutdown complete")
