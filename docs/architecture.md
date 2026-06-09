@@ -25,7 +25,7 @@ flowchart LR
   subgraph envoy["Envoy proxy"]
     filter["WASM filter<br/>grpc_authz_filter.wasm"]
   end
-  authz["authz-service<br/>:443"]
+  authz["authz-service<br/>:8443"]
   waf["WAF"]
   backend["gRPC / web backend"]
 
@@ -118,16 +118,15 @@ The authz-service decides on the WAF's **status** (`2xx/3xx → allow`,
 
 ```mermaid
 flowchart LR
-  F["WASM filter"] -->|subrequest| A["authz-service :443"]
+  F["WASM filter"] -->|subrequest| A["authz-service :8443"]
   A -->|forward| W["inline WAF"]
   W -->|deny: 403| A
   W -. "allow: proxy_pass<br/>(X-WAF-Inspection: true)" .-> E["Envoy route"]
   E -. "direct_response 200<br/>(filter disabled)" .-> W
 ```
 
-The authz-service can also terminate the re-injection itself on an optional
-`:8443` server (`WAF_PROXY_ENABLED`, **default off**) — but having Envoy answer
-it (above) is one less hop. See [authz-service.md](./authz-service.md).
+Envoy answering the re-injected route with `direct_response: 200` keeps the hop
+count minimal. See [authz-service.md](./authz-service.md).
 
 ## Operating modes
 

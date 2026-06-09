@@ -91,7 +91,7 @@ docker-build:
 
 docker-run:
 	@echo "→ Running in Docker..."
-	docker run -p 443:443 -p 8443:8443 \
+	docker run -p 8443:8443 -p 9090:9090 \
 		-e LOG_LEVEL=debug \
 		-e ENABLE_METRICS=true \
 		authz-service

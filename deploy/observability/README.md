@@ -1,7 +1,8 @@
 # Observability
 
 Ready-to-use Prometheus + Grafana assets for the `authz-service` metrics
-(exposed at `GET /metrics` when `ENABLE_METRICS=true`).
+(exposed at `GET /metrics` on the dedicated plain-HTTP metrics port — `METRICS_PORT`,
+default `9090` — when `ENABLE_METRICS=true`, which is the default).
 
 ```text
 observability/
@@ -19,8 +20,9 @@ Merge `prometheus/scrape-config.example.yml` into your `prometheus.yml`
 (`scrape_configs:`). It defines a job named **`authz-service`** — the alert rules
 reference that job name, so keep it (or update both).
 
-The service serves metrics on its main port (default `443`), over TLS when
-`TLS_CERT_FILE`/`TLS_KEY_FILE` are set. Adjust `scheme`/`tls_config` accordingly.
+The service serves metrics on a dedicated plain-HTTP port (`METRICS_PORT`, default
+`9090`), separate from the main authz port and never over TLS — scrape it with
+`scheme: http`.
 
 ## 2. Load the alert rules
 

@@ -10,13 +10,13 @@ values fall back to the defaults below).
 
 | Variable              | Default                    | Description                                                                                   |
 | --------------------- | -------------------------- | --------------------------------------------------------------------------------------------- |
-| `PORT`                | `443`                      | Main authorization server port.                                                               |
-| `WAF_PROXY_PORT`      | `8443`                     | Port for the WAF-proxy server (receives WAF-inspected traffic).                               |
+| `PORT`                | `8443`                     | Main authorization server port.                                                               |
 | `LOG_LEVEL`           | `info`                     | `debug` \| `info` \| `warn` \| `error`. Lower-cased on load.                                  |
 | `READ_TIMEOUT`        | `10`                       | HTTP read timeout (seconds).                                                                  |
 | `WRITE_TIMEOUT`       | `10`                       | HTTP write timeout (seconds).                                                                 |
 | `SHUTDOWN_TIMEOUT`    | `15`                       | Graceful shutdown timeout (seconds).                                                          |
-| `ENABLE_METRICS`      | `false`                    | Expose `GET /metrics` in **Prometheus exposition format** (see authz-service docs).          |
+| `ENABLE_METRICS`      | `true`                     | Expose `GET /metrics` in **Prometheus exposition format** on a dedicated plain-HTTP listener (see authz-service docs). |
+| `METRICS_PORT`        | `9090`                     | Dedicated plain-HTTP port for `GET /metrics` (only used when `ENABLE_METRICS=true`). Always plain HTTP, off the main authz/TLS port. |
 | `FAIL_OPEN`           | `true`                     | `true` = allow all; `false` = delegate decision to the WAF.                                   |
 | `ACCESS_LOG`          | `deny`                     | Which decisions to log: `deny` (denials only), `all` (every decision), `off` (none).         |
 | `WAF_ENABLED`         | `false`                    | Enable WAF integration. With `FAIL_OPEN=false` **and** this `false`, all requests are denied. |

@@ -2,14 +2,13 @@
 // Configuration is loaded from environment variables with sensible production defaults.
 //
 // Environment Variables:
-//   - PORT: Main authorization server port - default: "443"
-//   - WAF_PROXY_ENABLED: start the inline-WAF re-injection terminus on WAF_PROXY_PORT - default: false
-//   - WAF_PROXY_PORT: WAF proxy server port (only used when WAF_PROXY_ENABLED) - default: "8443"
+//   - PORT: Main authorization server port - default: "8443"
 //   - LOG_LEVEL: Logging level (debug, info, warn, error) - default: "info"
 //   - READ_TIMEOUT: HTTP read timeout in seconds - default: 10
 //   - WRITE_TIMEOUT: HTTP write timeout in seconds - default: 10
 //   - SHUTDOWN_TIMEOUT: Graceful shutdown timeout in seconds - default: 15
-//   - ENABLE_METRICS: Enable /metrics endpoint - default: false
+//   - ENABLE_METRICS: Enable the /metrics endpoint on its own plain-HTTP listener - default: true
+//   - METRICS_PORT: Dedicated plain-HTTP Prometheus metrics port (only used when ENABLE_METRICS) - default: "9090"
 //   - FAIL_OPEN: Allow all requests when true, forward to WAF when false - default: true
 //   - WAF_ENABLED: Enable WAF integration - default: false
 //   - WAF_URL: WAF service URL - default: "https://waf-service:8443"
@@ -32,12 +31,13 @@ import (
 // Config holds all service configuration settings.
 // All fields are loaded from environment variables with sensible defaults.
 type Config struct {
-	Port            string // Main authorization server port (default: "443")
+	Port            string // Main authorization server port (default: "8443")
 	LogLevel        string // Logging level: debug, info, warn, error
 	ReadTimeout     int    // HTTP server read timeout in seconds
 	WriteTimeout    int    // HTTP server write timeout in seconds
 	ShutdownTimeout int    // Graceful shutdown timeout in seconds
-	EnableMetrics   bool   // Enable /metrics endpoint for performance monitoring
+	EnableMetrics   bool   // Enable the /metrics endpoint for performance monitoring
+	MetricsPort     string // Dedicated plain-HTTP Prometheus metrics port (default: "9090")
 	FailOpen        bool   // Authorization mode: true=allow all, false=check with WAF
 	AccessLog       string // Which decisions to log: "deny" (default), "all", "off"
 	// Inbound request limits (DoS hardening)
@@ -46,8 +46,6 @@ type Config struct {
 	// WAF Integration Settings
 	WAFEnabled       bool   // Enable Web Application Firewall integration
 	WAFURL           string // WAF service base URL
-	WAFProxyEnabled  bool   // Start the WAF-proxy server on WAFProxyPort (default: false)
-	WAFProxyPort     string // Port for WAF-inspected traffic (default: "8443")
 	WAFTimeout       int    // WAF request timeout in seconds
 	WAFTLSSkipVerify bool   // Skip TLS certificate verification (insecure, dev only)
 	// WAF Resilience Settings
@@ -64,26 +62,22 @@ type Config struct {
 // sensible defaults to ensure the service can always start.
 func Load() *Config {
 	return &Config{
-		Port:            utils.GetString("PORT", "443"), // Main authorization port
+		Port:            utils.GetString("PORT", "8443"), // Main authorization port
 		LogLevel:        strings.ToLower(utils.GetString("LOG_LEVEL", "info")),
 		ReadTimeout:     utils.GetInt("READ_TIMEOUT", 10),     // 10 seconds
 		WriteTimeout:    utils.GetInt("WRITE_TIMEOUT", 10),    // 10 seconds
 		ShutdownTimeout: utils.GetInt("SHUTDOWN_TIMEOUT", 15), // 15 seconds
-		EnableMetrics:   utils.GetBool("ENABLE_METRICS", false),
-		FailOpen:        utils.GetBool("FAIL_OPEN", true),      // Default: true (allow-all mode)
-		AccessLog:       utils.GetString("ACCESS_LOG", "deny"), // Default: log denials only
+		EnableMetrics:   utils.GetBool("ENABLE_METRICS", true),
+		MetricsPort:     utils.GetString("METRICS_PORT", "9090"), // Dedicated plain-HTTP metrics port
+		FailOpen:        utils.GetBool("FAIL_OPEN", true),        // Default: true (allow-all mode)
+		AccessLog:       utils.GetString("ACCESS_LOG", "deny"),   // Default: log denials only
 		// Inbound request limits (DoS hardening). Body default (4MiB) is far above
 		// the WASM plugin's 256KiB authz-request cap, so real traffic is unaffected.
 		MaxHeaderBytes:      utils.GetInt("MAX_HEADER_BYTES", 1<<20),              // 1 MiB
 		MaxRequestBodyBytes: int64(utils.GetInt("MAX_REQUEST_BODY_BYTES", 4<<20)), // 4 MiB
 		// WAF Integration
-		WAFEnabled: utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
-		WAFURL:     utils.GetString("WAF_URL", "https://waf-service:8443"),
-		// Off by default: only needed for the inline-WAF model where the WAF
-		// re-injects approved traffic and this terminus returns 200. When Envoy
-		// answers X-WAF-Inspection traffic itself (direct_response), leave disabled.
-		WAFProxyEnabled:  utils.GetBool("WAF_PROXY_ENABLED", false),
-		WAFProxyPort:     utils.GetString("WAF_PROXY_PORT", "8443"), // WAF proxy port
+		WAFEnabled:       utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
+		WAFURL:           utils.GetString("WAF_URL", "https://waf-service:8443"),
 		WAFTimeout:       utils.GetInt("WAF_TIMEOUT", 5),
 		WAFTLSSkipVerify: utils.GetBool("WAF_TLS_SKIP_VERIFY", false), // Default: false (secure by default)
 		// WAF Resilience

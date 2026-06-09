@@ -20,7 +20,7 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cmd/server/main.go`            | Entry point. Loads config, logger, metrics, WAF client, descriptor store; wires routes; starts **two** HTTP servers; handles graceful shutdown. |
 | `internal/config/config.go`     | `Config` struct + `Load()` from environment variables (never fails; falls back to defaults).                                                    |
-| `internal/handlers/handlers.go` | `AuthzHandler`, `HealthHandler`, `MetricsHandler`, `DescriptorHandler`, `WafProxyHandler` wiring.                                               |
+| `internal/handlers/handlers.go` | `AuthzHandler`, `HealthHandler`, `MetricsHandler`, `DescriptorHandler` wiring.                                               |
 | `internal/waf/client.go`        | HTTP client to the WAF; streaming reverse-proxy of requests; `IsAllowed(status)` decision mapping.                                              |
 | `internal/descriptors/store.go` | Thread-safe in-memory descriptor store (`sync.RWMutex`), loaded from a file at startup.                                                         |
 | `internal/metrics/metrics.go`   | Prometheus instrumentation (counters, latency histograms, WAF gauges) on a private registry; serves the `/metrics` exposition.                   |
@@ -32,19 +32,12 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 ## HTTP servers
 
 `main.go` always starts the main authorization server, and **optionally** the
-WAF-proxy server (both share health + panic-recovery middleware):
+metrics server (the main server runs health + panic-recovery middleware):
 
 | Server | Default port | Enabled | Routes |
 | --- | --- | --- | --- |
-| **Main / authorization** | `:443` (`PORT`) | always | `ANY /*` → authz, `GET /health[/live\|/ready]`, `GET /descriptors[/:id]`, `GET /metrics` (if enabled) |
-| **WAF proxy** | `:8443` (`WAF_PROXY_PORT`) | `WAF_PROXY_ENABLED=true` (**default off**) | `GET /health`, `ANY /*` → returns `200` immediately for inline-WAF re-injected traffic carrying `X-WAF-Inspection: true` |
-
-> **v2.0 (breaking):** the WAF-proxy server is now opt-in. It is only needed for
-> the inline-WAF model where the WAF re-injects approved traffic to
-> `authz-service:8443`. Prefer having **Envoy** answer that traffic with a
-> `direct_response: 200` (one less hop) and leave it disabled — see
-> [architecture.md](./architecture.md#waf-integration-two-models). Deployments
-> that still route to `:8443` must set `WAF_PROXY_ENABLED=true`.
+| **Main / authorization** | `:8443` (`PORT`) | always | `ANY /*` → authz, `GET /health[/live\|/ready]`, `GET /descriptors[/:id]` |
+| **Metrics** | `:9090` (`METRICS_PORT`) | `ENABLE_METRICS=true` (**default on**) | `GET /metrics` → Prometheus exposition. **Always plain HTTP**, regardless of the main server's TLS — keeps metrics off the public authz/TLS port for internal scrapers. |
 
 TLS is enabled (with HTTP/2) when both `TLS_CERT_FILE` and `TLS_KEY_FILE` are
 set; otherwise it serves plain HTTP. Shutdown is graceful with a configurable
@@ -60,7 +53,8 @@ requests via `/descriptors/<name>`.
 ## The `/authorize` decision (`AuthzHandler`)
 
 The catch-all `/` route forwards everything except the reserved utility paths
-(`/health`, `/metrics`, `/descriptors*`) to `AuthzHandler`. The decision logic
+(`/health`, `/descriptors*`) to `AuthzHandler` (`/metrics` lives on its own
+listener, not the main port). The decision logic
 (`authorize`) is intentionally simple:
 
 ```
@@ -141,9 +135,10 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
   `{"status":"not_ready",...}`). In fail-closed mode it reports not-ready while
   the WAF circuit breaker is open, so orchestrators route traffic away from a
   node that can currently only deny. Use this for the k8s readiness probe.
-- `GET /metrics` (only when `ENABLE_METRICS=true`) → **Prometheus exposition**
-  (`prometheus/client_golang`). Low-cardinality, operator-focused series plus the
-  standard Go runtime and process collectors:
+- `GET /metrics` (on the dedicated plain-HTTP metrics port, default `:9090`, when
+  `ENABLE_METRICS=true`) → **Prometheus exposition** (`prometheus/client_golang`).
+  Low-cardinality, operator-focused series plus the standard Go runtime and
+  process collectors:
 
   | Metric | Type | Labels | Meaning |
   | --- | --- | --- | --- |

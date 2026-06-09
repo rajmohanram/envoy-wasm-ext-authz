@@ -19,7 +19,7 @@ or jump to the topic you need.
 ```text
 envoy-wasm-ext-authz/
 ├── wasm-plugin/      Rust → wasm32-wasip1 Envoy filter (enforcement layer)
-├── authz-service/    Go HTTP service (decision + descriptor serving + WAF proxy)
+├── authz-service/    Go HTTP service (decision + descriptor serving)
 ├── .github/          CI, release, and Dependabot workflows
 └── docs/             You are here
 ```

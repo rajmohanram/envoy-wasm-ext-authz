@@ -59,14 +59,14 @@ make dev-strict      # LOG_LEVEL=info  ENABLE_METRICS=true
   (`CGO_ENABLED=0`, `-ldflags '-w -s'`).
 - **Runtime stage:** `alpine:latest` + `ca-certificates`; runs as a non-root
   user (`appuser`, uid/gid 1000); creates `/app/descriptors`.
-- **Ports:** `EXPOSE 443 8443`.
-- **Defaults:** `LOG_LEVEL=info`, `ENABLE_METRICS=false`, `PORT=443`,
-  `WAF_PROXY_PORT=8443`.
+- **Ports:** `EXPOSE 8443 9090` (8443 = authz, 9090 = Prometheus metrics, plain HTTP).
+- **Defaults:** `LOG_LEVEL=info`, `ENABLE_METRICS=true`, `METRICS_PORT=9090`,
+  `PORT=8443`.
 
 ```bash
 cd authz-service
 make docker-build    # docker build -t authz-service .
-make docker-run      # -p 443:443 -p 8443:8443, LOG_LEVEL=debug, ENABLE_METRICS=true
+make docker-run      # -p 8443:8443 -p 9090:9090, LOG_LEVEL=debug, ENABLE_METRICS=true
 ```
 
 ## CI — `.github/workflows/ci.yml`
