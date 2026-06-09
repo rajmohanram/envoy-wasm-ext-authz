@@ -259,7 +259,7 @@ impl HttpContext for GrpcAuthzFilter {
         if let Some((_, value)) = self
             .request_headers
             .iter()
-            .find(|(name, _)| name.to_lowercase() == "x-waf-inspection")
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-waf-inspection"))
         {
             if value == "true" {
                 self.skip_authz_for_current_request = true;
@@ -293,7 +293,7 @@ impl HttpContext for GrpcAuthzFilter {
 
             // WebSocket detection: Check for Upgrade header
             let is_websocket = self.request_headers.iter().any(|(name, value)| {
-                name.to_lowercase() == "upgrade" && value.to_lowercase() == "websocket"
+                name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
             });
 
             // WebSocket upgrade requests must be authorized immediately

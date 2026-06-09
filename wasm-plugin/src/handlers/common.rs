@@ -491,7 +491,7 @@ impl GrpcAuthzFilter {
             if let Some((_, authority_value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == ":authority")
+                .find(|(name, _)| name.eq_ignore_ascii_case(":authority"))
             {
                 headers.push((":authority".to_string(), authority_value.clone()));
             }

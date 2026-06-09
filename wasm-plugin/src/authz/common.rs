@@ -77,14 +77,17 @@ impl GrpcAuthzFilter {
         let mut found_status: Option<&str> = None;
 
         for (name, value) in stored_headers {
-            let name_lower = name.to_lowercase();
-            match name_lower.as_str() {
-                ":method" => found_method = Some(value),
-                ":path" => found_path = Some(value),
-                ":authority" => found_authority = Some(value),
-                ":scheme" => found_scheme = Some(value),
-                ":status" => found_status = Some(value),
-                _ => {}
+            // Match pseudo-headers without allocating a lowercased copy per header.
+            if name.eq_ignore_ascii_case(":method") {
+                found_method = Some(value);
+            } else if name.eq_ignore_ascii_case(":path") {
+                found_path = Some(value);
+            } else if name.eq_ignore_ascii_case(":authority") {
+                found_authority = Some(value);
+            } else if name.eq_ignore_ascii_case(":scheme") {
+                found_scheme = Some(value);
+            } else if name.eq_ignore_ascii_case(":status") {
+                found_status = Some(value);
             }
         }
 
@@ -162,16 +165,14 @@ impl GrpcAuthzFilter {
         }
 
         // Add other regular headers, filtering out problematic ones
+        // (no per-header lowercase allocation — header names are ASCII).
         for (name, value) in stored_headers {
-            let name_lower = name.to_lowercase();
-
-            // Skip headers that shouldn't be forwarded
-            if name_lower.starts_with(':')
-                || name_lower == "content-type"
-                || name_lower == "transfer-encoding"
-                || name_lower == "connection"
-                || name_lower == "keep-alive"
-                || name_lower == "upgrade"
+            if name.starts_with(':')
+                || name.eq_ignore_ascii_case("content-type")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+                || name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("keep-alive")
+                || name.eq_ignore_ascii_case("upgrade")
             {
                 continue;
             }
@@ -281,7 +282,7 @@ impl GrpcAuthzFilter {
             if let Some((_, authority_value)) = self
                 .request_headers
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == ":authority")
+                .find(|(name, _)| name.eq_ignore_ascii_case(":authority"))
             {
                 headers.push((":authority".to_string(), authority_value.clone()));
             }
