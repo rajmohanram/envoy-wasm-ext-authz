@@ -41,39 +41,15 @@ use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, ReflectMes
 // - /ServiceName/MethodName -> "ServiceName/MethodName"
 // Security: Validates input length and format
 pub fn extract_service_method(path: &str) -> String {
-    // Security: Validate path length to prevent overflow
-    if path.is_empty() || path.len() > MAX_PATH_LENGTH {
-        return "unknown".to_string();
-    }
-
-    let path = path.trim_start_matches('/');
-    let parts: Vec<&str> = path.split('/').collect();
-
-    if parts.len() == 2 {
-        let method_name = parts[1];
-        let service_part = parts[0];
-
-        // Extract service name (handle both with and without package)
-        let service_name = if service_part.contains('.') {
-            // Format: package.ServiceName - extract ServiceName
-            let service_method_parts: Vec<&str> = service_part.rsplitn(2, '.').collect();
-            if service_method_parts.len() == 2 {
-                service_method_parts[0]
-            } else {
-                service_part
-            }
-        } else {
-            // Format: ServiceName (no package)
-            service_part
-        };
-
-        // Security: Validate component lengths
-        if method_name.len() <= MAX_NAME_LENGTH && service_name.len() <= MAX_NAME_LENGTH {
-            return format!("{}/{}", service_name, method_name);
+    // Reuse the single canonical gRPC path parser (C8 de-duplication). It applies
+    // the same length/format validation and drops the package, leaving the
+    // service name — exactly what this "service/method" form wants.
+    match parse_grpc_path(path) {
+        Some((_package, service_name, method_name)) => {
+            format!("{}/{}", service_name, method_name)
         }
+        None => "unknown".to_string(),
     }
-
-    "unknown".to_string()
 }
 
 // Detect gRPC method type from path

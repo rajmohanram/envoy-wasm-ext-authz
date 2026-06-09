@@ -595,16 +595,8 @@ impl HttpContext for GrpcAuthzFilter {
 
             // Dispatch to appropriate handler based on method type
             return match &self.grpc_method_type {
-                Some(GrpcMethodType::Unary) => self.decode_and_authorize_request(&message_bytes),
-                Some(GrpcMethodType::ClientStreaming) => {
-                    self.decode_and_authorize_request(&message_bytes)
-                }
-                Some(GrpcMethodType::ServerStreaming) => {
-                    self.decode_and_authorize_request(&message_bytes)
-                }
-                Some(GrpcMethodType::BidirectionalStreaming) => {
-                    self.decode_and_authorize_request(&message_bytes)
-                }
+                // All known method types take the same buffered single-message path.
+                Some(_) => self.decode_and_authorize_request(&message_bytes),
                 None => {
                     // Unknown method type - use default authorization
                     if let (Some(pool), Some(msg_type)) =
@@ -765,16 +757,8 @@ impl HttpContext for GrpcAuthzFilter {
         for (message_bytes, buffer_offset) in messages_to_authorize {
             // Dispatch to appropriate handler based on method type
             let action = match &self.grpc_method_type {
-                Some(GrpcMethodType::ServerStreaming) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::BidirectionalStreaming) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::Unary) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::ClientStreaming) => {
+                // All known method types authorize responses the same way.
+                Some(_) => {
                     self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
                 }
                 None => Action::Continue,
