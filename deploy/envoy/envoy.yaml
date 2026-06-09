@@ -61,6 +61,28 @@ static_resources:
             - name: grpc-backend
               domains: ["localhost", "localhost:8443"]
               routes:
+              # Inline-WAF model only: if your WAF operates inline (it proxies
+              # approved traffic onward rather than returning a bare verdict), it
+              # re-injects approved traffic into Envoy carrying X-WAF-Inspection:
+              # true. Answer it here with an immediate 200 — that 200 is relayed
+              # back up the WAF -> authz-service chain as the allow verdict. The
+              # filter is disabled on this route so the re-injected copy is never
+              # re-authorized (no loop). Omit this route if your WAF returns the
+              # verdict directly (out-of-band ext_authz).
+              - match:
+                  prefix: "/"
+                  headers:
+                  - name: "X-WAF-Inspection"
+                    string_match:
+                      exact: "true"
+                typed_per_filter_config:
+                  envoy.filters.http.wasm:
+                    "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                    disabled: true
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: '{"status":"ok"}'
               # All gRPC traffic flows to the backend over HTTP/2.
               # The WASM filter authorizes each message before it is forwarded.
               - match:

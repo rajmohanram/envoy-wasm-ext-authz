@@ -19,6 +19,21 @@ gRPC client ──TLS/h2──▶ Envoy :8443 ──▶ gRPC backend (external)
 > [WAF requirements](#waf-requirements) for what the WAF side must be configured
 > to do.
 
+## Runnable end-to-end integration stack
+
+This folder is a **production reference** (clean config; the backend and WAF are
+your own real services). For a **fully runnable, end-to-end test stack** — Envoy +
+the WASM filter + `authz-service` + real gRPC/REST/WebSocket backends + a mock WAF,
+exercising the inline-WAF model with per-message allow/deny — see the integration
+harness:
+
+**→ [`grpc-server-streaming` repo, `deploy/`](https://github.com/rajmohanram/grpc-server-streaming/tree/main/deploy)**
+
+It pulls the backends and `authz-service` from GHCR and comes up with a single
+`docker compose up`. That harness is the single source of truth for the runnable
+configuration; this sample stays minimal and provider-agnostic on purpose (no test
+backends or mock WAF), so the two don't drift.
+
 ## Contents
 
 | Path | Purpose |
