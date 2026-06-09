@@ -198,22 +198,31 @@ impl GrpcAuthzFilter {
                 .push((name.clone(), value.clone()));
         }
 
-        // Extend lifetimes from &str to &'static str for FFI boundary
-        // Safe because dispatch_http_call serializes immediately (standard FFI pattern)
+        // Extend lifetimes to &'static str for the FFI boundary (single site).
+        self.authz_header_refs()
+    }
+
+    /// Convert the owned headers currently in `authz_header_storage` into the
+    /// `(&'static str, &'static str)` pairs that `dispatch_http_call` requires.
+    ///
+    /// Centralizes the one `unsafe` lifetime-extension used by every authz header
+    /// builder (gRPC / REST / WebSocket), so the safety reasoning lives in exactly
+    /// one place (was duplicated across builders — review item A8).
+    ///
+    /// # Safety
+    /// proxy-wasm's `dispatch_http_call` serializes the header map into the ABI
+    /// buffer immediately and never dereferences these pointers afterward, and
+    /// `authz_header_storage` outlives the call (it is cleared only on the next
+    /// dispatch). Extending the borrow to `'static` purely for the FFI boundary is
+    /// therefore sound — the standard proxy-wasm FFI pattern.
+    pub(crate) fn authz_header_refs(&self) -> Vec<(&'static str, &'static str)> {
         self.authz_header_storage
             .iter()
-            .map(|(name, value)| {
-                // SAFETY: This transmute is safe because:
-                // 1. The strings are stored in self.authz_header_storage which has the same lifetime as GrpcAuthzFilter
-                // 2. The headers are cleared after the HTTP call completes in on_http_call_response
-                // 3. This extends lifetime to 'static only for the FFI boundary (dispatch_http_call)
-                // 4. The actual memory remains valid throughout the authorization call
-                unsafe {
-                    (
-                        std::mem::transmute::<&str, &'static str>(name.as_str()),
-                        std::mem::transmute::<&str, &'static str>(value.as_str()),
-                    )
-                }
+            .map(|(name, value)| unsafe {
+                (
+                    std::mem::transmute::<&str, &'static str>(name.as_str()),
+                    std::mem::transmute::<&str, &'static str>(value.as_str()),
+                )
             })
             .collect()
     }
