@@ -1,9 +1,20 @@
 //! Envoy custom stats emitted by the filter via the proxy-wasm metric API.
 //!
-//! These surface in Envoy's stats sink (e.g. `GET /stats/prometheus` as
-//! `envoy_*_grpc_authz_*`) and are the production visibility layer now that the
-//! filter's own logging is minimized to warnings/errors. proxy-wasm metrics are
-//! flat (no labels), so each dimension is its own named series.
+//! These surface in Envoy's stats sink (e.g. `GET /stats/prometheus`) and are the
+//! production visibility layer now that the filter's own logging is minimized to
+//! warnings/errors. They use a `wasm_authz_` prefix, distinct from the
+//! authz-service's `authz_*` series.
+//!
+//! proxy-wasm metrics are flat (no labels), so the protocol dimension on the
+//! allow/deny counters is encoded as separate named series (grpc/rest/websocket);
+//! the "any protocol" total is their PromQL sum.
+//!
+//! Series:
+//!   wasm_authz_allowed_{grpc,rest,websocket}_total   messages allowed + forwarded
+//!   wasm_authz_denied_{grpc,rest,websocket}_total    messages denied by the WAF
+//!   wasm_authz_dispatch_failed_total                 WAF/authz unreachable
+//!   wasm_authz_uninspectable_denied_total            denied (could not inspect) by policy
+//!   wasm_authz_latency_ms (histogram)                per-message authz round-trip
 //!
 //! Metric IDs are defined once per VM (lazily, idempotent — Envoy dedups by name)
 //! and cached. The WASM VM is single-threaded per Envoy worker, so a `thread_local`
@@ -13,10 +24,18 @@ use proxy_wasm::hostcalls;
 use proxy_wasm::types::MetricType;
 use std::cell::Cell;
 
+/// Origin protocol of the inspected message, used to pick the per-protocol series.
+#[derive(Clone, Copy)]
+pub enum Proto {
+    Grpc = 0,
+    Rest = 1,
+    Websocket = 2,
+}
+
 #[derive(Clone, Copy)]
 struct Ids {
-    allowed: u32,
-    denied: u32,
+    allowed: [u32; 3],
+    denied: [u32; 3],
     dispatch_failed: u32,
     uninspectable_denied: u32,
     latency_ms: u32,
@@ -37,12 +56,21 @@ fn ids() -> Ids {
         let counter = |name| hostcalls::define_metric(MetricType::Counter, name).unwrap_or(UNSET);
         let histogram =
             |name| hostcalls::define_metric(MetricType::Histogram, name).unwrap_or(UNSET);
+        // Order matches `Proto as usize`: [grpc, rest, websocket].
         let ids = Ids {
-            allowed: counter("grpc_authz.allowed_total"),
-            denied: counter("grpc_authz.denied_total"),
-            dispatch_failed: counter("grpc_authz.dispatch_failed_total"),
-            uninspectable_denied: counter("grpc_authz.uninspectable_denied_total"),
-            latency_ms: histogram("grpc_authz.latency_ms"),
+            allowed: [
+                counter("wasm_authz_allowed_grpc_total"),
+                counter("wasm_authz_allowed_rest_total"),
+                counter("wasm_authz_allowed_websocket_total"),
+            ],
+            denied: [
+                counter("wasm_authz_denied_grpc_total"),
+                counter("wasm_authz_denied_rest_total"),
+                counter("wasm_authz_denied_websocket_total"),
+            ],
+            dispatch_failed: counter("wasm_authz_dispatch_failed_total"),
+            uninspectable_denied: counter("wasm_authz_uninspectable_denied_total"),
+            latency_ms: histogram("wasm_authz_latency_ms"),
         };
         cell.set(Some(ids));
         ids
@@ -58,14 +86,14 @@ fn inc(id: u32) {
 
 /// A message was authorized (allowed) and forwarded to the backend.
 #[inline]
-pub fn allowed() {
-    inc(ids().allowed);
+pub fn allowed(proto: Proto) {
+    inc(ids().allowed[proto as usize]);
 }
 
 /// A message was denied by the WAF — the stream is terminated / message blocked.
 #[inline]
-pub fn denied() {
-    inc(ids().denied);
+pub fn denied(proto: Proto) {
+    inc(ids().denied[proto as usize]);
 }
 
 /// An authz dispatch to the WAF cluster failed (WAF/authz unreachable).

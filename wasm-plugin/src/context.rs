@@ -1018,14 +1018,14 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.authz_allowed_count += 1;
-                crate::metrics::allowed();
+                crate::metrics::allowed(crate::metrics::Proto::Grpc);
             } else {
                 error!(
                     "[grpc_authz_filter] Authz response too large for msg #{}. Denying (fail-closed)",
                     message_index
                 );
                 self.authz_denied_count += 1;
-                crate::metrics::denied();
+                crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                 // Send denial response
                 if is_response_authz {
@@ -1070,7 +1070,7 @@ impl GrpcAuthzFilter {
                             message_index, service_method, call_id
                         );
                         self.authz_allowed_count += 1;
-                        crate::metrics::allowed();
+                        crate::metrics::allowed(crate::metrics::Proto::Grpc);
                     } else {
                         let reason = response["reason"].as_str().unwrap_or("Forbidden");
                         warn!(
@@ -1078,7 +1078,7 @@ impl GrpcAuthzFilter {
                             message_index, service_method, reason, call_id
                         );
                         self.authz_denied_count += 1;
-                        crate::metrics::denied();
+                        crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                         // Send denial response immediately
                         if is_response_authz {
@@ -1107,14 +1107,14 @@ impl GrpcAuthzFilter {
                             message_index, e
                         );
                         self.authz_allowed_count += 1;
-                        crate::metrics::allowed();
+                        crate::metrics::allowed(crate::metrics::Proto::Grpc);
                     } else {
                         error!(
                             "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Denying (fail-closed)",
                             message_index, e
                         );
                         self.authz_denied_count += 1;
-                        crate::metrics::denied();
+                        crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                         if is_response_authz {
                             self.send_http_response(
@@ -1147,14 +1147,14 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.authz_allowed_count += 1;
-                crate::metrics::allowed();
+                crate::metrics::allowed(crate::metrics::Proto::Grpc);
             } else {
                 error!(
                     "[grpc_authz_filter] No response from authz service for msg #{}. Denying (fail-closed)",
                     message_index
                 );
                 self.authz_denied_count += 1;
-                crate::metrics::denied();
+                crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                 if is_response_authz {
                     self.send_http_response(
