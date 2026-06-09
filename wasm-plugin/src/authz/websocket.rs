@@ -131,7 +131,7 @@ impl GrpcAuthzFilter {
 
         // Client → Server frames MUST be masked (RFC 6455)
         let config = ParserConfig::client_to_server();
-        self.authorize_websocket_frames(&self.request_body.clone(), true, &config)
+        self.authorize_websocket_frames(true, &config)
     }
 
     /// Authorize WebSocket response frames (server → client)
@@ -159,7 +159,7 @@ impl GrpcAuthzFilter {
 
         // Server → Client frames MUST NOT be masked (RFC 6455)
         let config = ParserConfig::server_to_client();
-        self.authorize_websocket_frames(&self.response_buffer.clone(), false, &config)
+        self.authorize_websocket_frames(false, &config)
     }
 
     /// Core WebSocket frame authorization logic (shared by request/response)
@@ -175,7 +175,6 @@ impl GrpcAuthzFilter {
     ///
     /// # Arguments
     ///
-    /// * `buffer` - Raw bytes containing WebSocket frames
     /// * `is_request` - True for client→server, false for server→client
     /// * `config` - Parser configuration (masking, validation)
     ///
@@ -183,25 +182,27 @@ impl GrpcAuthzFilter {
     ///
     /// - `Action::Pause` - Authorization dispatched, wait for callbacks
     /// - `Action::Continue` - No authorization needed or parse error (fail-open)
-    fn authorize_websocket_frames(
-        &mut self,
-        buffer: &[u8],
-        is_request: bool,
-        config: &ParserConfig,
-    ) -> Action {
+    fn authorize_websocket_frames(&mut self, is_request: bool, config: &ParserConfig) -> Action {
         // RFC 6455 §7.1.2: Stop processing data frames after Close received
         if self.is_websocket_closing {
             debug!("[grpc_authz_filter] [WebSocket] Connection closing, skipping frame processing");
             // Clean up buffer even when closing to prevent memory accumulation
-            let buffer_len = buffer.len();
+            let buffer_len = self.ws_buffer(is_request).len();
             if buffer_len > 0 {
                 self.drain_processed_bytes(buffer_len, is_request);
             }
             return Action::Continue;
         }
 
-        // Parse all complete frames from buffer with RFC 6455 validation
-        let (frames, bytes_consumed) = match parse_websocket_frames_with_config(buffer, config) {
+        // Parse all complete frames from the direction's buffer with RFC 6455
+        // validation. The borrow is scoped to just the parse call: the parser
+        // returns fully-owned frames (payloads are copied/unmasked into Vecs),
+        // so no whole-buffer clone is needed to satisfy the borrow checker.
+        let parse_result = {
+            let buffer = self.ws_buffer(is_request);
+            parse_websocket_frames_with_config(buffer, config)
+        };
+        let (frames, bytes_consumed) = match parse_result {
             Ok(result) => result,
             Err(e) => {
                 error!("[grpc_authz_filter] [WebSocket] Frame parse error: {:?}", e);
@@ -269,6 +270,15 @@ impl GrpcAuthzFilter {
                 self.is_websocket_closing = true;
                 break; // Once closing, no need to check remaining frames
             }
+        }
+    }
+
+    /// Per-direction raw frame buffer accessor (client→server vs server→client).
+    fn ws_buffer(&self, is_request: bool) -> &[u8] {
+        if is_request {
+            &self.request_body
+        } else {
+            &self.response_buffer
         }
     }
 
