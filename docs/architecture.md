@@ -1,141 +1,162 @@
 # Architecture
 
+## What this system does
+
+A WAF that can inspect HTTP/1.1 but **not** HTTP/2, gRPC framing, or protobuf
+bodies can't see modern gRPC traffic. This project bridges that gap: an Envoy
+WASM filter intercepts every gRPC / REST / WebSocket message, **reconstructs it
+as a clean HTTP/1.1 subrequest** (protobuf → JSON for gRPC), and asks a WAF —
+via the `authz-service` — to allow or deny it. The verdict is enforced **in-line,
+per message** (the stream pauses until the verdict; a deny terminates it).
+
+See [objective-and-purpose.md](./objective-and-purpose.md) for the "why".
+
 ## Components
 
-| Component          | Language / target      | Role                                                                                                                                                        |
-| ------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **wasm-plugin**    | Rust → `wasm32-wasip1` | Envoy HTTP filter. The **enforcement** layer: intercepts gRPC frames, decodes them, calls the authz-service, allows/blocks.                                 |
-| **authz-service**  | Go (HTTP)              | The **control + decision** layer: serves Protobuf descriptors to the plugin, renders allow/deny verdicts (pass-through or via WAF), exposes health/metrics. |
-| **WAF** (external) | any                    | Optional policy/inspection backend the authz-service delegates to in fail-closed mode.                                                                      |
+| Component | Language / target | Role |
+| --- | --- | --- |
+| **wasm-plugin** | Rust → `wasm32-wasip1` | Envoy HTTP filter — the **enforcement** layer. Decodes each message, reconstructs it as HTTP/1.1, dispatches the authz call, allows/denies. |
+| **authz-service** | Go (HTTP) | The **decision** layer. Serves protobuf descriptors to the filter, forwards each subrequest to the WAF, maps the WAF status to a verdict, exposes health/metrics. |
+| **WAF** (external) | any | The actual inspection/policy engine (Radware, F5, etc.). Sees clean HTTP/1.1. |
 
-## Component diagram
+```mermaid
+flowchart LR
+  client["gRPC / REST / WS client"]
+  subgraph envoy["Envoy proxy"]
+    filter["WASM filter<br/>grpc_authz_filter.wasm"]
+  end
+  authz["authz-service<br/>:443"]
+  waf["WAF"]
+  backend["gRPC / web backend"]
 
-```text
-                          ┌─────────────────────────────────────────────--─┐
-   gRPC client ──HTTP/2──▶│                  Envoy Proxy                   │
-                          │  ┌───────────────────────────────────────-───┐ │
-                          │  │   WASM filter  (grpc_authz_filter.wasm)   │ │
-                          │  │   • parse gRPC frames                     │ │
-                          │  │   • prost-reflect decode (DescriptorPool) │ │
-                          │  │   • auto-detect msg types from path       │ │
-                          │  │   • POST /authorize per message           │ │
-                          │  └─────────────────────────────────────────-─┘ │
-                          └───────┬───────────────────────────┬─────────-──┘
-              (1) GET descriptor  │                           │  forward to
-                  at startup      │                           │  gRPC backend
-                                  ▼                           ▼
-                  ┌───────────────────────────┐        ┌──────────────┐
-                  │       authz-service       │        │ gRPC backend │
-                  │  :443  main server        │        └──────────────┘
-                  │    ANY  /*   → /authorize │
-                  │    GET  /descriptors[/:id]│
-                  │    GET  /health /metrics  │
-                  │  :8443 WAF proxy server   │
-                  └─────────────┬─────────────┘
-                                │ (fail_open=false &&
-                                │  WAF enabled)
-                                ▼
-                        ┌──────────────┐
-                        │  WAF service │
-                        └──────────────┘
+  client -- "TLS (h2 / h1.1)" --> filter
+  filter -- "① per-message subrequest<br/>(reconstructed HTTP/1.1)" --> authz
+  authz -- "② forward" --> waf
+  waf -- "③ allow / deny" --> authz
+  authz -- "④ verdict" --> filter
+  filter -- "⑤ if allowed, forward original message" --> backend
 ```
 
-Note: the plugin reaches the authz-service through an **Envoy cluster**
-(`ext_authz_cluster`, default `authz_cluster`) using an explicit `:authority`
-header (`authz_service_authority`, default `authz-service`). Routing/TLS is the
-cluster's responsibility — the plugin never hardcodes a URL.
+The filter reaches the authz-service through an Envoy **cluster**
+(`ext_authz_cluster`, default `authz_cluster`) with an explicit `:authority`
+header (`authz_service_authority`, default `authz-service`). Routing/TLS are the
+cluster's job — the filter never hardcodes a URL.
 
-## Two operating modes
+## Traffic the filter handles
 
-The mode is chosen by configuration and is validated at startup on both sides.
+Every message of every type is reconstructed faithfully and authorized in-line —
+nothing is passed through uninspected.
 
-### Fail-open (pass-through) — default
+| Type | Detected by | Reconstructed as | Per-message authz |
+| --- | --- | --- | --- |
+| **gRPC** (unary, server/client/bidirectional streaming) | content-type `application/grpc` + protobuf descriptor | each protobuf frame → **JSON** body; gRPC path (or its `google.api.http` annotation) as `:path`; `content-type: application/json` | every request **and** response message |
+| **REST / JSON / HTML** | non-gRPC HTTP | original **raw body** forwarded as-is; original `:method`/`:path`/headers preserved | every request and response |
+| **WebSocket** | `Upgrade: websocket` (101) | each RFC 6455 data frame's payload (reassembled if fragmented); `x-websocket-opcode` metadata | every frame, both directions |
 
-- Plugin: `fail_open=true` **requires** `authz_enabled=false`. The filter does
-  **not** load a descriptor and does **not** authorize — gRPC passes straight
-  through. (Misconfiguring `authz_enabled=true` here makes `on_configure` return
-  `false`, stopping the filter.)
-- Service: `FAIL_OPEN=true` → every `/authorize` call returns `allowed:true`
-  immediately.
-
-### Fail-closed (strict) — opt-in
-
-- Plugin: `fail_open=false` **requires** `authz_enabled=true` **and** a
-  `descriptor_path`. The filter fetches the descriptor and authorizes every
-  message; if the descriptor can't be loaded, requests are denied.
-- Service: `FAIL_OPEN=false` → delegates each decision to the WAF
-  (`WAF_ENABLED=true`). If the WAF is disabled, requests are denied by default;
-  if the WAF is unreachable, the service falls back to its own fail-open flag.
+The filter stamps protocol metadata on the subrequest so the WAF (and the
+authz-service metrics) can attribute it: `x-grpc-type`, `x-grpc-direction`,
+`x-grpc-path` for gRPC; `x-authz-traffic-type: non_grpc | websocket` otherwise;
+`x-waf-inspection: true` on all of them.
 
 ## Startup: descriptor distribution
 
-```text
-authz-service                                   WASM filter (root context)
-─────────────                                   ──────────────────────────
-load DESCRIPTOR_FILE from disk into                on_configure: read plugin JSON
-in-memory Store, keyed by filename                 (fail-closed → schedule a tick)
-        │                                                  │
-        │                                          on_tick (after initial delay):
-        │   GET /descriptors/<name>?format=base64  dispatch_http_call via cluster
-        │◀──────────────────────────────────────────────  │
-        │   200 { name, data:<base64>, size_bytes }        │
-        ├──────────────────────────────────────────────▶   on_http_call_response:
-                                                            base64-decode → DescriptorPool::decode
-                                                            store as Arc<DescriptorPool>
+The filter needs the protobuf `FileDescriptorSet` to decode gRPC messages. It
+fetches it from the authz-service at startup (so any gRPC service works without
+recompiling the filter).
+
+```mermaid
+sequenceDiagram
+  participant F as WASM filter (root context)
+  participant A as authz-service
+  Note over F: on_configure (fail-closed) arms a tick timer
+  F->>A: on_tick — GET /descriptors/<name>?format=base64<br/>(via ext_authz_cluster, explicit :authority)
+  A-->>F: 200 { name, data: <base64>, size_bytes }
+  Note over F: base64 → DescriptorPool::decode<br/>store as Arc<DescriptorPool>, shared by all workers
 ```
 
-- Fetch is retried with exponential backoff (initial delay 3s, up to 8 retries,
-  backoff `2^n` seconds) — see `wasm-plugin/src/config.rs` and `constants.rs`.
-- The pool is stored as `Arc<DescriptorPool>` in the root context and **cloned by
-  reference** into every per-request HTTP context (cheap; no pool copy per
-  request).
+Fetch is retried with exponential backoff (initial 3 s, up to 8 retries,
+`2^n` s). The pool is an `Arc<DescriptorPool>` cloned by reference into every
+per-request context (cheap; no copy per request).
 
-## Request authorization (per message)
+## Per-message authorization
 
-```text
-gRPC request ─▶ Envoy ─▶ WASM filter
-   on_http_request_headers : detect gRPC, cache method/path, auto-detect types
-   on_http_request_body    : accumulate frames → for each complete frame:
-        decode Protobuf (DynamicMessage) ──▶ message → JSON
-        POST  /authorize   (body = message JSON, request headers forwarded)
-        Action::Pause  ◀── filter pauses the request
-                              authz-service: fail-open? → allow
-                                             else → reverse-proxy to WAF,
-                                                    decision from WAF status code
-        { "allowed": bool, "reason": str } ──▶ handle_authz_response:
-              allow → resume (Action::Continue)
-              deny  → terminate with an error response
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant E as Envoy + WASM filter
+  participant A as authz-service
+  participant W as WAF
+  C->>E: message N
+  Note over E: decode → reconstruct HTTP/1.1 subrequest<br/>(gRPC: protobuf → JSON)
+  E->>A: subrequest (x-waf-inspection: true)
+  Note over E: Action::Pause — message held
+  A->>W: forward subrequest
+  W-->>A: 200 (allow) / 403 (deny)
+  A-->>E: { "allowed": bool, "reason": str }
+  alt allowed
+    E->>E: resume → forward original message to backend
+  else denied
+    E-->>C: terminate (gRPC: grpc-status 7 / REST: 403)
+  end
 ```
 
-gRPC framing the filter understands: `[1-byte compression flag][4-byte
-big-endian length][payload]` (`GRPC_FRAME_HEADER_SIZE = 5`). Frames are buffered
-incrementally so streaming RPCs are authorized message-by-message rather than
-buffering the whole stream.
+Concurrent in-flight messages are dispatched in **parallel** (HTTP/2 multiplexed
+to the authz cluster, capped by `max_parallel_authz`, default 50), so latency ≈
+the slowest authz round-trip in the batch, not the sum.
 
-## Response authorization (per message)
+## WAF integration: two models
 
-For server-streaming / unary responses the filter intercepts
-`on_http_response_body`, parses each response frame, and authorizes it the same
-way before letting it flow to the client — so individual response messages can be
-blocked mid-stream.
+The authz-service decides on the WAF's **status** (`2xx/3xx → allow`,
+`4xx/5xx → deny`). How approved traffic flows back depends on the WAF type:
 
-## Other traffic paths
+- **Out-of-band (ext_authz):** the WAF returns `200`/`403` directly. Simplest.
+- **Inline:** the WAF *proxies* approved traffic onward (it sits in the data
+  path). It re-injects the approved subrequest into Envoy carrying
+  `X-WAF-Inspection: true`; Envoy answers that route with a `direct_response: 200`
+  (with the filter **disabled** on that route, so it never loops). That 200 is
+  relayed back up to the authz-service as the allow verdict.
 
-The plugin has dedicated handling so it doesn't break non-target traffic:
+```mermaid
+flowchart LR
+  F["WASM filter"] -->|subrequest| A["authz-service :443"]
+  A -->|forward| W["inline WAF"]
+  W -->|deny: 403| A
+  W -. "allow: proxy_pass<br/>(X-WAF-Inspection: true)" .-> E["Envoy route"]
+  E -. "direct_response 200<br/>(filter disabled)" .-> W
+```
 
-- **non-gRPC** requests (`src/authz/non_grpc.rs`) — handled/pass-through without
-  Protobuf decoding.
-- **WebSocket** upgrades (`src/authz/websocket.rs`, `src/websocket/`) — the
-  filter tracks the protocol switch and frame/message counts transparently.
+The authz-service can also terminate the re-injection itself on an optional
+`:8443` server (`WAF_PROXY_ENABLED`, **default off**) — but having Envoy answer
+it (above) is one less hop. See [authz-service.md](./authz-service.md).
+
+## Operating modes
+
+Chosen by config, validated at startup on both sides.
+
+| Mode | Filter | authz-service |
+| --- | --- | --- |
+| **Fail-open** (pass-through) | `fail_open=true` ⇒ `authz_enabled=false`; no descriptor, no authz | `FAIL_OPEN=true` → every call returns `allowed:true` |
+| **Fail-closed** (strict) | `fail_open=false` ⇒ `authz_enabled=true` + a `descriptor_path` | `FAIL_OPEN=false` → delegate to the WAF; deny if the WAF is unreachable |
+
+`deny_on_uninspectable` (filter, default **true**) denies a message that can't be
+decoded/inspected (decode failure, missing descriptor, oversized) rather than
+letting it through uninspected.
+
+## Observability
+
+Both layers expose Prometheus metrics that **nest** — so a per-message slowdown
+can be localized (filter ⊃ authz handler ⊃ WAF call):
+
+- **Filter** (Envoy `/stats/prometheus`): `wasm_authz_allowed_{grpc,rest,websocket}_total`, `..._denied_..._total`, `wasm_authz_dispatch_failed_total`, `wasm_authz_uninspectable_denied_total`, `wasm_authz_latency_ms` (histogram).
+- **authz-service** (`/metrics`): `authz_requests_total{decision,proto,reason}`, `authz_request_duration_seconds{decision,proto}`, `waf_requests_total{result}`, `waf_request_duration_seconds{result}`, `waf_inflight_requests`, `waf_circuit_breaker_state`.
+
+Grafana dashboards: `deploy/observability/grafana/`.
 
 ## Performance & safety characteristics
 
-- **Concurrency:** authz calls are non-blocking and can run in parallel over
-  HTTP/2 multiplexing (`MAX_PARALLEL_AUTHZ = 50`).
-- **Buffer reuse:** per-context `json_buffer` and `authz_request_buffer` are
-  pre-sized to cut allocations on the hot path.
-- **Timeouts:** authz HTTP calls time out at 5s (`AUTHZ_TIMEOUT_SECS`).
-- **DOS limits:** body ≤ 16 MB, authz request ≤ 256 KB, authz response ≤ 64 KB,
-  recursion depth ≤ 32, ≤ 1000 repeated items, path ≤ 512 / name ≤ 256 bytes.
-- **Service side:** atomic-counter metrics (no lock contention), graceful
-  shutdown, panic-recovery middleware only (other concerns left to Envoy).
+- **Parallel, non-blocking authz** over HTTP/2 multiplexing (`max_parallel_authz`).
+- **Buffer reuse** + per-protocol hot-path allocation cuts (see [wasm-plugin.md](./wasm-plugin.md)).
+- **Timeouts:** authz call 5 s (`AUTHZ_TIMEOUT_SECS`).
+- **DoS limits:** body ≤ 16 MB, authz request ≤ 256 KB, JSON recursion ≤ 32, ≤ 1000 repeated items, path ≤ 512 / name ≤ 256 bytes; WebSocket reassembly capped.
+- **Overflow-safe framing:** gRPC/WebSocket length fields use checked arithmetic (wasm32 is 32-bit), so crafted lengths can't overflow/panic.
+- **authz-service:** concurrency limiter + circuit breaker around the WAF; readiness reflects WAF-breaker state; atomic-counter metrics; graceful shutdown.

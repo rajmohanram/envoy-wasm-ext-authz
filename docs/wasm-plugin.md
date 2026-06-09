@@ -2,9 +2,11 @@
 
 The plugin is an Envoy HTTP filter written in Rust against the
 [`proxy-wasm`](https://github.com/proxy-wasm/proxy-wasm-rust-sdk) SDK and
-compiled to `wasm32-wasip1`. Its job is to intercept gRPC traffic, decode each
-message reflectively against a runtime-loaded Protobuf descriptor pool, and
-enforce allow/deny decisions returned by the authz-service.
+compiled to `wasm32-wasip1`. It intercepts **gRPC, REST/JSON, and WebSocket**
+traffic, reconstructs each message as a clean HTTP/1.1 subrequest (for gRPC:
+decode reflectively against a runtime-loaded Protobuf descriptor pool, then
+protobuf → JSON), and enforces the allow/deny verdict the authz-service returns —
+per message, in-line. See [architecture.md](./architecture.md) for the flow.
 
 ## Crate & build profile
 
@@ -15,9 +17,9 @@ enforce allow/deny decisions returned by the authz-service.
 crate-type = ["cdylib"]          # produces a .wasm module
 
 [dependencies]
-proxy-wasm    = "0.2"            # Envoy WASM ABI
+proxy-wasm    = "0.2.5"          # Envoy WASM ABI
 log           = "0.4"
-prost-reflect = "0.14"           # dynamic Protobuf decode ⭐
+prost-reflect = "0.16"           # dynamic Protobuf decode ⭐
 serde / serde_json = "1.0"       # config + message-to-JSON
 base64        = "0.22"           # descriptor decoding
 
@@ -39,11 +41,12 @@ strip = true     # ~0.5 MB stripped binary
 | `src/authz/mod.rs`                          | Authorization submodule index.                                                                                                                                                     |
 | `src/authz/common.rs`                       | Shared authz helpers: builds authz headers, the `dispatch_authz_call` internal, response handling, validation, PII masking.                                                        |
 | `src/authz/request.rs`                      | `call_authz()` (with message body) and `call_authz_no_message()` (headers only).                                                                                                   |
-| `src/authz/response.rs`                     | `authorize_response_message()` and stream-aware response handling.                                                                                                                 |
-| `src/authz/non_grpc.rs`                     | Handling for non-gRPC requests (pass-through).                                                                                                                                     |
-| `src/authz/websocket.rs` + `src/websocket/` | WebSocket upgrade detection and frame parsing.                                                                                                                                     |
-| `src/handlers/`                             | HTTP header/utility helpers.                                                                                                                                                       |
-| `src/utils.rs`                              | Frame parsing, gRPC method/type detection from the path, `DynamicMessage` ↔ JSON, base64, Google API HTTP-annotation extraction.                                                   |
+| `src/authz/response.rs`                     | Single-call response/verdict handling (`handle_authz_response`); identifies the request in deny logs (`authz_subject`).                                                            |
+| `src/authz/non_grpc.rs`                     | **REST/JSON authorization** — forwards the raw request/response body to the WAF with `x-original-*` + client headers preserved (request **and** response).                          |
+| `src/authz/websocket.rs` + `src/websocket/` | **WebSocket frame authorization** — RFC 6455 parsing, fragment reassembly, per-frame authz (both directions).                                                                       |
+| `src/handlers/`                             | Parallel (streaming) decode + dispatch handlers, shared header helpers.                                                                                                            |
+| `src/metrics.rs`                            | Envoy custom stats via the proxy-wasm metric API (`wasm_authz_*`).                                                                                                                  |
+| `src/utils.rs`                              | Frame parsing (`parse_grpc_frames`), gRPC method/type detection from the path, `DynamicMessage` → JSON, base64, Google API HTTP-annotation extraction.                              |
 | `src/constants.rs`                          | All magic numbers (sizes, timeouts, retry counts, frame header size).                                                                                                              |
 
 ## Plugin configuration (`PluginConfig`)
@@ -59,6 +62,8 @@ struct PluginConfig {
     response_message_type: Option<String>,    // optional override; else auto-detect
     authz_enabled: Option<bool>,
     fail_open: Option<bool>,                   // default true
+    deny_on_uninspectable: Option<bool>,       // default true: deny if a message can't be inspected
+    max_parallel_authz: Option<usize>,         // in-flight authz cap per stream (default 50)
     log_level: Option<String>,
 }
 ```
@@ -107,7 +112,34 @@ Created per HTTP request via `create_http_context`. Holds, among other state:
   `cached_service_method`, `cached_http_method`, `cached_http_path`.
 - Header forwarding + storage, and WebSocket tracking fields.
 
-## Message decoding & type detection
+## Traffic types handled
+
+`context.rs` routes each request to one of three authorization paths based on
+what it detects in `on_http_request_headers`. **All three authorize every
+message in-line** — nothing is passed through uninspected.
+
+```mermaid
+flowchart TD
+  req["incoming request"] --> ws{"Upgrade: websocket?"}
+  ws -- yes --> wsp["WebSocket path<br/>authz/websocket.rs"]
+  ws -- no --> grpc{"content-type<br/>application/grpc?"}
+  grpc -- yes --> grpcp["gRPC path<br/>context.rs + handlers/"]
+  grpc -- no --> restp["REST path<br/>authz/non_grpc.rs"]
+```
+
+| Path | What is authorized | Subrequest body | Subrequest headers |
+| --- | --- | --- | --- |
+| **gRPC** | each protobuf frame (unary + all streaming kinds), request **and** response | protobuf → **JSON** | `:path` = annotation path or gRPC path; `content-type: application/json`; `x-grpc-type/-direction/-path`; client headers forwarded |
+| **REST** | the raw request/response body | original bytes, unchanged | original `:method/:path/content-type`; `x-original-*` metadata; `x-authz-traffic-type: non_grpc`; client headers forwarded |
+| **WebSocket** | each RFC 6455 data frame (reassembled if fragmented), both directions | the frame payload | `content-type` by opcode; `x-websocket-opcode`; `x-authz-traffic-type: websocket` |
+
+The reconstructed subrequest is **byte-faithful** to the original traffic so the
+WAF doesn't false-flag genuine clients — locked by snapshot tests
+(`authz_subrequest_tests`, `non_grpc_subrequest_tests`, `ws_subrequest_tests`).
+Streaming uses an incremental parse + drain (`parse_grpc_frames`) so messages are
+authorized one at a time rather than buffering the whole stream.
+
+## Message decoding & type detection (gRPC)
 
 1. From the gRPC path `/package.Service/Method`, the filter locates the method in
    the `DescriptorPool` and reads its input/output message types and RPC kind
@@ -139,9 +171,32 @@ Size guards before dispatch: authz request ≤ 256 KB (`MAX_AUTHZ_REQUEST_SIZE`)
 authz response ≤ 64 KB (`MAX_AUTHZ_RESPONSE_SIZE`), 5s timeout
 (`AUTHZ_TIMEOUT_SECS`), up to 50 parallel authz calls (`MAX_PARALLEL_AUTHZ`).
 
+## Metrics (`src/metrics.rs`)
+
+Now that filter logging is minimized for production, the filter emits Envoy
+custom stats via the proxy-wasm metric API (defined once per VM, cached in a
+`thread_local`). They surface as `wasm_authz_*` on Envoy's `/stats/prometheus`
+(proxy-wasm metrics are flat, so the protocol dimension is separate named
+series):
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `wasm_authz_allowed_{grpc,rest,websocket}_total` | counter | messages allowed + forwarded |
+| `wasm_authz_denied_{grpc,rest,websocket}_total` | counter | messages denied by the WAF |
+| `wasm_authz_dispatch_failed_total` | counter | WAF/authz unreachable |
+| `wasm_authz_uninspectable_denied_total` | counter | denied because the message couldn't be inspected |
+| `wasm_authz_latency_ms` | histogram | per-message authz round-trip (dispatch → verdict) |
+
+The per-protocol total is the PromQL sum. The latency histogram is the **outer**
+band that contains the authz-service handler and WAF-call latencies.
+
 ## Failure behavior
 
 - **Descriptor load fails** in fail-open mode → warn and continue in
   pass-through; in fail-closed mode → all requests are denied until a successful
   load (logged as CRITICAL).
-- **authz call fails / times out** → governed by the context's `fail_open` flag.
+- **authz call fails / times out** → counted as `wasm_authz_dispatch_failed_total`
+  and governed by the context's `fail_open` flag.
+- **Message can't be inspected** (decode failure, missing descriptor, oversized) →
+  `deny_on_uninspectable` decides (default deny); counted as
+  `wasm_authz_uninspectable_denied_total`.
