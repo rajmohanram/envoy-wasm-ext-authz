@@ -237,3 +237,49 @@ pub struct WsReassembly {
     /// Raw opcode of the first fragment (0 = no message currently in progress).
     pub opcode: u8,
 }
+
+#[cfg(test)]
+impl GrpcAuthzFilter {
+    /// Minimal filter instance for unit tests — all fields default/empty with
+    /// authz enabled and fail-closed. Tests set only the fields they exercise
+    /// (e.g. `request_headers`, `ext_authz_cluster`) and assert the WAF subrequest
+    /// the builders produce. No host functions are involved.
+    pub(crate) fn test_default() -> Self {
+        GrpcAuthzFilter {
+            request_body: Vec::new(),
+            request_body_offset: 0,
+            response_buffer: Vec::new(),
+            message_count: 0,
+            descriptor_pool: None,
+            request_message_type: None,
+            response_message_type: None,
+            grpc_method_type: None,
+            grpc_service_path: None,
+            auto_detected_types: false,
+            authz_enabled: true,
+            pending_authz: HashMap::new(),
+            authz_allowed_count: 0,
+            authz_denied_count: 0,
+            fail_open: false,
+            deny_on_uninspectable: true,
+            descriptor_load_failed: false,
+            ext_authz_cluster: String::new(),
+            skip_authz_for_current_request: false,
+            cached_request_descriptor: None,
+            cached_response_descriptor: None,
+            cached_service_method: None,
+            cached_http_method: None,
+            cached_http_path: None,
+            json_buffer: String::new(),
+            authz_request_buffer: Vec::new(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            authz_header_storage: Vec::new(),
+            websocket_frame_count: 0,
+            is_websocket_connection: false,
+            is_websocket_closing: false,
+            ws_req_reassembly: WsReassembly::default(),
+            ws_resp_reassembly: WsReassembly::default(),
+        }
+    }
+}

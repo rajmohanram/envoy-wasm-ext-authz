@@ -756,3 +756,48 @@ mod reassembly_tests {
         assert!(out[0].payload.len() > MAX_AUTHZ_REQUEST_SIZE);
     }
 }
+
+#[cfg(test)]
+mod ws_subrequest_tests {
+    //! WAF-faithfulness snapshot test for the WebSocket authz subrequest.
+    //!
+    //! Locks the HTTP/1.1 header set sent to the WAF for each WS frame. NOTE: the
+    //! WS path deliberately forwards NO original client headers — only the frame
+    //! payload + metadata. This is a known WAF blind spot for post-upgrade frames
+    //! (see the WAF inspection contract); this test exists so that property is
+    //! explicit and cannot change silently.
+
+    use crate::types::GrpcAuthzFilter;
+
+    #[test]
+    fn websocket_frame_subrequest_is_metadata_only() {
+        let mut f = GrpcAuthzFilter::test_default();
+        // Only :authority is read from the original client headers.
+        f.request_headers = vec![
+            (":authority".to_string(), "ws.example.com".to_string()),
+            ("user-agent".to_string(), "Mozilla/5.0".to_string()),
+            ("cookie".to_string(), "session=abc".to_string()),
+        ];
+
+        f.build_websocket_authz_headers("/ws/chat", "text/plain; charset=utf-8", "request", "text");
+
+        let produced: Vec<(String, String)> = f.authz_header_storage.clone();
+        let expected: Vec<(String, String)> = vec![
+            (":method", "POST"),
+            (":path", "/ws/chat"),
+            (":authority", "ws.example.com"), // client's original authority
+            ("content-type", "text/plain; charset=utf-8"), // from opcode
+            ("accept", "*/*"),
+            ("x-authz-direction", "request"),
+            ("x-authz-traffic-type", "websocket"),
+            ("x-websocket-opcode", "text"),
+            ("x-waf-inspection", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        // No user-agent / cookie forwarded — metadata-only by design.
+        assert_eq!(produced, expected);
+    }
+}

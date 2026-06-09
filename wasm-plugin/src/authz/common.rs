@@ -551,3 +551,123 @@ impl GrpcAuthzFilter {
         )
     }
 }
+
+#[cfg(test)]
+mod authz_subrequest_tests {
+    //! WAF-faithfulness snapshot tests for the gRPC authz subrequest.
+    //!
+    //! These lock the exact HTTP/1.1 header set the plugin presents to the WAF so
+    //! a refactor cannot silently change what the WAF inspects (which could cause
+    //! genuine traffic to be mis-scored / false-dropped). See the WAF inspection
+    //! contract: standard inputs preserved, content-type rewritten to the body we
+    //! actually send (JSON), hop-by-hop headers stripped.
+
+    use crate::types::GrpcAuthzFilter;
+
+    fn owned(headers: Vec<(&str, &str)>) -> Vec<(String, String)> {
+        headers
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn grpc_request_subrequest_is_faithful_http1() {
+        let mut f = GrpcAuthzFilter::test_default();
+        f.ext_authz_cluster = "waf_cluster".to_string();
+
+        // Representative captured headers for a gRPC-over-HTTP/2 request.
+        let stored = owned(vec![
+            (":method", "POST"),
+            (":path", "/echo.EchoService/Echo"),
+            (":authority", "api.example.com"),
+            (":scheme", "https"),
+            ("content-type", "application/grpc"), // must be rewritten to json
+            ("user-agent", "grpc-go/1.62"),       // WAF rules on this
+            ("x-forwarded-for", "203.0.113.7"),   // WAF IP reputation/geo
+            ("cookie", "session=abc123"),         // WAF rules on this
+            ("te", "trailers"),
+            ("connection", "keep-alive"), // hop-by-hop, must be stripped
+        ]);
+
+        let produced: Vec<(String, String)> = f
+            .build_authz_headers(
+                &stored,
+                None,
+                None,
+                "request",
+                Some("unary"),
+                Some("/echo.EchoService/Echo"),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+
+        let expected = owned(vec![
+            // Pseudo-headers first (Envoy serializes these to the HTTP/1.1 request
+            // line + Host for the HTTP/1.1 WAF cluster).
+            (":method", "POST"),
+            (":path", "/echo.EchoService/Echo"),
+            (":authority", "api.example.com"),
+            (":scheme", "https"),
+            // Body is sent as JSON, so the WAF must parse it as JSON.
+            ("content-type", "application/json"),
+            // Inspection metadata.
+            ("x-grpc-direction", "request"),
+            ("x-grpc-type", "unary"),
+            ("x-grpc-path", "/echo.EchoService/Echo"),
+            ("x-waf-inspection", "true"),
+            // Forwarded client headers the WAF rules on — original content-type and
+            // the hop-by-hop "connection" are intentionally NOT here.
+            ("user-agent", "grpc-go/1.62"),
+            ("x-forwarded-for", "203.0.113.7"),
+            ("cookie", "session=abc123"),
+            ("te", "trailers"),
+        ]);
+
+        assert_eq!(produced, expected);
+    }
+
+    #[test]
+    fn grpc_response_subrequest_maps_status_and_strips_hop_by_hop() {
+        let mut f = GrpcAuthzFilter::test_default();
+        f.ext_authz_cluster = "waf_cluster".to_string();
+
+        // Response headers + injected request :authority (as dispatch_authz_core does).
+        let stored = owned(vec![
+            (":status", "200"),
+            ("content-type", "application/grpc"),
+            ("transfer-encoding", "chunked"), // hop-by-hop, stripped
+            ("server", "envoy"),
+            (":authority", "api.example.com"), // injected for response direction
+        ]);
+
+        let produced: Vec<(String, String)> = f
+            .build_authz_headers(
+                &stored,
+                None,
+                None,
+                "response",
+                Some("server_streaming"),
+                Some("/echo.EchoService/Echo"),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+
+        let expected = owned(vec![
+            (":method", "POST"),                 // no :method in a response → default POST
+            (":path", "/echo.EchoService/Echo"), // no :path → gRPC path fallback
+            (":authority", "api.example.com"),
+            ("content-type", "application/json"),
+            ("x-grpc-direction", "response"),
+            ("x-grpc-type", "server_streaming"),
+            ("x-grpc-path", "/echo.EchoService/Echo"),
+            ("x-waf-inspection", "true"),
+            ("grpc-status", "200"), // :status mapped to grpc-status
+            ("server", "envoy"),    // forwarded; transfer-encoding stripped
+        ]);
+
+        assert_eq!(produced, expected);
+    }
+}
