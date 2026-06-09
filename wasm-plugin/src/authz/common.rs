@@ -489,6 +489,7 @@ impl GrpcAuthzFilter {
             "[grpc_authz_filter] Denying uninspectable message ({}) — fail-closed",
             reason
         );
+        crate::metrics::uninspectable_denied();
         self.send_http_response(
             403,
             vec![
@@ -559,6 +560,8 @@ impl GrpcAuthzFilter {
         direction: &str,
         is_response_authz: bool,
     ) -> Action {
+        // Count the WAF/authz-unreachable event regardless of fail-open/closed.
+        crate::metrics::dispatch_failed();
         // Log the actual error for debugging
         if self.fail_open {
             info!(

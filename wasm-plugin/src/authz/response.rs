@@ -97,6 +97,7 @@ impl GrpcAuthzFilter {
                     let allowed = response["allowed"].as_bool().unwrap_or(false);
 
                     if allowed {
+                        crate::metrics::allowed();
                         if log::log_enabled!(log::Level::Debug) {
                             debug!("[grpc_authz_filter] AUTHZ ALLOW: {}", self.authz_subject());
                         }
@@ -107,6 +108,7 @@ impl GrpcAuthzFilter {
                             self.resume_http_request();
                         }
                     } else {
+                        crate::metrics::denied();
                         let reason = response["reason"].as_str().unwrap_or("Forbidden");
                         // Identify the denied request even for non-gRPC traffic (where
                         // there is no service-method) — failure logs must be actionable.

@@ -6,6 +6,7 @@ mod config;
 mod constants;
 mod context;
 mod handlers;
+mod metrics;
 mod types;
 mod utils;
 mod websocket;

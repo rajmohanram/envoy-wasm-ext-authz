@@ -604,12 +604,14 @@ impl GrpcAuthzFilter {
 
         if is_allowed {
             self.authz_allowed_count += 1;
+            crate::metrics::allowed();
             debug!(
                 "[grpc_authz_filter] [WebSocket] {} frame #{} authorized (call_id: {})",
                 direction, frame_index, token_id
             );
         } else {
             self.authz_denied_count += 1;
+            crate::metrics::denied();
             error!(
                 "[grpc_authz_filter] [WebSocket] {} frame #{} DENIED (call_id: {})",
                 direction, frame_index, token_id

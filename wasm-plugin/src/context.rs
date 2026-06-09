@@ -102,6 +102,9 @@ impl Context for GrpcAuthzFilter {
 
         if let Some(ctx) = self.pending_authz.remove(&token_id) {
             let latency_ms = self.get_current_time_millis() - ctx.dispatch_time_ms();
+            // Every authz callback (gRPC/REST/WS, request/response) flows through
+            // here, so this records the per-message authz round-trip latency once.
+            crate::metrics::latency_ms(latency_ms);
 
             match ctx {
                 AuthzContext::WebSocketResponse { frame_index, .. } => {
@@ -1015,12 +1018,14 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.authz_allowed_count += 1;
+                crate::metrics::allowed();
             } else {
                 error!(
                     "[grpc_authz_filter] Authz response too large for msg #{}. Denying (fail-closed)",
                     message_index
                 );
                 self.authz_denied_count += 1;
+                crate::metrics::denied();
 
                 // Send denial response
                 if is_response_authz {
@@ -1065,6 +1070,7 @@ impl GrpcAuthzFilter {
                             message_index, service_method, call_id
                         );
                         self.authz_allowed_count += 1;
+                        crate::metrics::allowed();
                     } else {
                         let reason = response["reason"].as_str().unwrap_or("Forbidden");
                         warn!(
@@ -1072,6 +1078,7 @@ impl GrpcAuthzFilter {
                             message_index, service_method, reason, call_id
                         );
                         self.authz_denied_count += 1;
+                        crate::metrics::denied();
 
                         // Send denial response immediately
                         if is_response_authz {
@@ -1100,12 +1107,14 @@ impl GrpcAuthzFilter {
                             message_index, e
                         );
                         self.authz_allowed_count += 1;
+                        crate::metrics::allowed();
                     } else {
                         error!(
                             "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Denying (fail-closed)",
                             message_index, e
                         );
                         self.authz_denied_count += 1;
+                        crate::metrics::denied();
 
                         if is_response_authz {
                             self.send_http_response(
@@ -1138,12 +1147,14 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.authz_allowed_count += 1;
+                crate::metrics::allowed();
             } else {
                 error!(
                     "[grpc_authz_filter] No response from authz service for msg #{}. Denying (fail-closed)",
                     message_index
                 );
                 self.authz_denied_count += 1;
+                crate::metrics::denied();
 
                 if is_response_authz {
                     self.send_http_response(
