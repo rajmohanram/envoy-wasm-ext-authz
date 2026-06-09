@@ -333,12 +333,42 @@ jobs:
       - name: Build WASM binary
         run: cargo build --target wasm32-wasip1 --release
 
+      - name: Optimize with wasm-opt (binaryen)
+        run: |
+          sudo apt-get update && sudo apt-get install -y binaryen
+          wasm-opt -Oz \
+            target/wasm32-wasip1/release/grpc_authz_filter.wasm \
+            -o target/wasm32-wasip1/release/grpc_authz_filter.wasm
+          ls -lh target/wasm32-wasip1/release/grpc_authz_filter.wasm
+
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v7
         with:
           name: wasm-plugin
           path: wasm-plugin/target/wasm32-wasip1/release/*.wasm
           retention-days: 7
+
+  # ============================================
+  # Rust supply-chain audit (RustSec advisories)
+  # ============================================
+  wasm-audit:
+    name: "Rust: Security Audit"
+    runs-on: ubuntu-latest
+    needs: [changes, check-wasm]
+    if: |
+      needs.check-wasm.outputs.has-cargo-toml == 'true' && (
+        needs.changes.outputs.wasm-plugin == 'true' ||
+        needs.changes.outputs.workflows == 'true' ||
+        github.event_name == 'workflow_dispatch'
+      )
+    defaults:
+      run:
+        working-directory: ./wasm-plugin
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@cargo-audit
+      - name: cargo audit
+        run: cargo audit
 
   # ============================================
   # Summary Job
@@ -359,6 +389,7 @@ jobs:
       - wasm-clippy
       - wasm-test
       - wasm-build
+      - wasm-audit
     if: always()
     steps:
       - name: Check all jobs
@@ -381,7 +412,8 @@ jobs:
           if [[ "${{ needs.wasm-format.result }}" == "failure" ]] || \
              [[ "${{ needs.wasm-clippy.result }}" == "failure" ]] || \
              [[ "${{ needs.wasm-test.result }}" == "failure" ]] || \
-             [[ "${{ needs.wasm-build.result }}" == "failure" ]]; then
+             [[ "${{ needs.wasm-build.result }}" == "failure" ]] || \
+             [[ "${{ needs.wasm-audit.result }}" == "failure" ]]; then
             echo "❌ One or more WASM jobs failed"
             exit 1
           fi

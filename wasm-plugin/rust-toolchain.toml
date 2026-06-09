@@ -1,0 +1,6 @@
+# Pin the toolchain components and build target so local builds match CI and
+# the wasm target / clippy / rustfmt are always available.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-wasip1"]
