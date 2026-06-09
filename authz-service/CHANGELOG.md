@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v2.0.0...authz-service-v3.0.0) (2026-06-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **authz-service:** authz-service no longer listens on :443 by default — the main port default is now :8443 (PORT). The /metrics endpoint moves off the main port to a dedicated plain-HTTP port (METRICS_PORT, default 9090) and is enabled by default (ENABLE_METRICS=true). The WAF-proxy server is removed: WAF_PROXY_ENABLED and WAF_PROXY_PORT no longer have any effect. Update Envoy ext_authz clusters, Kubernetes Services/probes, and Prometheus scrape configs accordingly.
+
+### Features
+
+* **authz-service:** dedicated metrics port, remove WAF-proxy server, default to :8443 ([#39](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/39)) ([c44b250](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/c44b2508119af020a813fbf2673945f9182c4e0f))
+
 ## [2.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v1.0.1...authz-service-v2.0.0) (2026-06-09)
 
 
