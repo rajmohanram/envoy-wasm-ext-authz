@@ -23,3 +23,27 @@
 ### Refactoring
 
 * **wasm-plugin:** Phase 3 — de-duplicate authz path + lock WAF subrequest faithfulness ([#30](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/30)) ([0f8b053](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/0f8b053c64dbfd760f555c82d00d4749973a89dc))
+
+## [0.2.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.1.0...wasm-plugin-v0.2.0) (2026-06-09)
+
+
+### Features
+
+* add CI/CD workflows and restructure authz-service ([#1](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/1)) ([ef042c4](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/ef042c4e104e067f83c4b5166f807ae689d61e3c))
+* **wasm-plugin:** add Rust WASM plugin source code ([3a13076](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/3a13076ac46ee9f579841519790ca114f930bf9d))
+
+
+### Bug Fixes
+
+* **wasm-plugin:** phase 1 safety, configurable deny, build hardening ([#27](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/27)) ([5880373](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/5880373a37b9cf8f2e6753385a0136d91eca7024))
+
+
+### Performance
+
+* **wasm-plugin:** high-scale levers — tunable authz cap (H8) + lazy buffers (H4) ([#31](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/31)) ([921786d](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/921786d5ea97aac3fd92a163483c75c1c906ef1a))
+* **wasm-plugin:** Phase 2 performance — hot-path allocation cuts ([#29](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/29)) ([7b9aaf4](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/7b9aaf442c61a03b6d247f746ebae63ab0d3dab5))
+
+
+### Refactoring
+
+* **wasm-plugin:** Phase 3 — de-duplicate authz path + lock WAF subrequest faithfulness ([#30](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/30)) ([0f8b053](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/0f8b053c64dbfd760f555c82d00d4749973a89dc))
