@@ -131,6 +131,44 @@ impl GrpcAuthzFilter {
         self.authz_header_refs()
     }
 
+    /// Build the REST (non-gRPC) **response** authz subrequest headers into
+    /// `authz_header_storage`, in dispatch order, and return the FFI-ready refs.
+    ///
+    /// Unlike the request path, the response path forwards NO upstream response
+    /// headers verbatim — only the request context + response status as metadata
+    /// (the raw response body is what the WAF inspects). Extracted verbatim from
+    /// `authorize_non_grpc_response` (no behavior change).
+    fn build_non_grpc_response_authz_headers(
+        &mut self,
+        status: &str,
+        original_method: &str,
+        original_path: &str,
+        original_authority: &str,
+        content_type: &str,
+    ) -> Vec<(&'static str, &'static str)> {
+        self.authz_header_storage.clear();
+
+        let fixed: [(&str, &str); 11] = [
+            (":method", "POST"),
+            (":path", original_path), // ORIGINAL path for WAF inspection
+            (":authority", original_authority), // client's original authority (not cluster)
+            ("content-type", content_type),
+            ("accept", "*/*"),
+            ("x-response-status", status),
+            ("x-original-method", original_method),
+            ("x-original-path", original_path),
+            ("x-authz-direction", "response"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"), // marks authz traffic to prevent loops
+        ];
+        for (name, value) in fixed {
+            self.authz_header_storage
+                .push((name.to_string(), value.to_string()));
+        }
+
+        self.authz_header_refs()
+    }
+
     /// Authorize non-gRPC request by forwarding RAW body to authz service
     ///
     /// This function sends the ORIGINAL request body without encoding,
@@ -332,25 +370,16 @@ impl GrpcAuthzFilter {
             original_method, original_path, status, content_type, self.response_buffer.len()
         );
 
-        // Clear header storage
-        self.authz_header_storage.clear();
-
-        // Build authz response headers
-        let authz_headers = vec![
-            (":method", "POST"),
-            (":path", original_path.as_str()), // Use ORIGINAL path for WAF inspection
-            (":authority", original_authority.as_str()), // Use client's original :authority (not cluster name)
-            ("content-type", content_type.as_str()),
-            ("accept", "*/*"), // Set fixed Accept header for authz service
-            // Metadata headers
-            ("x-response-status", status.as_str()),
-            ("x-original-method", original_method.as_str()),
-            ("x-original-path", original_path.as_str()),
-            ("x-authz-direction", "response"),
-            ("x-authz-traffic-type", "non_grpc"),
-            // CRITICAL: Mark as authz traffic to prevent infinite loop
-            ("x-waf-inspection", "true"),
-        ];
+        // Build the REST response authz subrequest headers (into authz_header_storage)
+        // and get the FFI-ready refs. Extracted so the WAF-facing header set is
+        // unit-testable and built in one place.
+        let authz_headers = self.build_non_grpc_response_authz_headers(
+            &status,
+            &original_method,
+            &original_path,
+            &original_authority,
+            &content_type,
+        );
 
         // Dispatch with RAW response body (no encoding!)
         match self.dispatch_http_call(
@@ -461,6 +490,42 @@ mod non_grpc_subrequest_tests {
             ("user-agent", "curl/8.0"),
             ("x-forwarded-for", "198.51.100.5"),
             ("cookie", "session=xyz"),
+        ]);
+
+        assert_eq!(f.authz_header_storage, expected);
+    }
+
+    #[test]
+    fn rest_response_subrequest_is_metadata_only() {
+        let mut f = GrpcAuthzFilter::test_default();
+        // Request context (for x-original-*) comes from request_headers.
+        f.request_headers = owned(vec![
+            (":method", "POST"),
+            (":path", "/api/login"),
+            (":authority", "api.example.com"),
+        ]);
+
+        f.build_non_grpc_response_authz_headers(
+            "200",
+            "POST",
+            "/api/login",
+            "api.example.com",
+            "application/json",
+        );
+
+        let expected = owned(vec![
+            (":method", "POST"),
+            (":path", "/api/login"),
+            (":authority", "api.example.com"),
+            ("content-type", "application/json"), // response content-type, preserved
+            ("accept", "*/*"),
+            ("x-response-status", "200"),
+            ("x-original-method", "POST"),
+            ("x-original-path", "/api/login"),
+            ("x-authz-direction", "response"),
+            ("x-authz-traffic-type", "non_grpc"),
+            ("x-waf-inspection", "true"),
+            // No upstream response headers forwarded — metadata-only by design.
         ]);
 
         assert_eq!(f.authz_header_storage, expected);
