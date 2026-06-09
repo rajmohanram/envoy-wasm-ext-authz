@@ -1,8 +1,10 @@
 # wasm-plugin — Code Review & Refactor Plan
 
-> Status: **review for approval** — no code changed yet. This is the analysis to
-> sign off before we refactor the Rust WASM filter (`wasm-plugin/`), mirroring how
-> we phased the authz-service work.
+> Status (2026-06): **Phase 1 (safety/correctness), the configurable
+> deny-on-uninspectable knob, and Phase 5 (build/supply-chain) are DONE** —
+> merged in #27. **Phases 2–4 (performance, de-duplication, organization &
+> libraries) remain** and are tracked by this document. Item IDs (A1, B1, C2, …)
+> below are referenced by the implementation commits/PRs.
 
 Reviewed: all 20 source files (~5,545 LOC) across `src/context.rs`,
 `src/authz/`, `src/handlers/`, `src/utils.rs`, `src/config.rs`,
@@ -431,11 +433,13 @@ don't serialize.
 Sequenced low-risk → higher-touch, each independently shippable & testable. This
 mirrors the authz-service phasing.
 
-- **Phase 1 — Safety & correctness (🔴 must-fix).** A1, A2 (checked arithmetic +
-  parser-level length validation), A3, A4 (close the authz bypasses), A5
-  (size-limit every dispatch path). Add the parser/frame **fuzz + unit tests**
-  (G1, G2) and fix CI to lint `wasm32` (F2). _Behavior-preserving for valid
-  traffic; closes real bugs._
+- **Phase 1 — Safety & correctness (🔴 must-fix). ✅ DONE (#27).** A1, A2 (checked
+  arithmetic + parser-level length validation), A3 (reassemble fragmented
+  WebSocket), A4 (deny un-inspectable, now configurable via
+  `deny_on_uninspectable`, default deny), A5 (size-limit every dispatch path),
+  frame/parser unit tests, and CI linting `wasm32` (F2). Deferred to later
+  phases: A6 (protobuf→JSON limits → Phase 4/E3), A7 (strip client trust
+  headers), A8 (encapsulate `unsafe`).
 - **Phase 2 — Hot-path & at-scale performance (🟠).** B1 (kill the header
   clones, `to_lowercase`, and triple JSON copy; serialize into the buffer),
   B2/B3, plus the scale items: **H3** (unify the streaming buffer model; fix the
@@ -458,8 +462,11 @@ mirrors the authz-service phasing.
   group struct fields (D3), consolidate websocket files (D4), adopt
   `prost_reflect::Serialize` + typed `AuthzDecision` (E2/E3), trim dep features
   (E1), add `Display` (E4).
-- **Phase 5 — Build & supply chain (🟡).** `panic="abort"` (F1), `wasm-opt` (F4),
-  `cargo-audit`/`deny` (F3), pin toolchain/lint config (F5).
+- **Phase 5 — Build & supply chain (🟡). ✅ DONE (#27).** `wasm-opt -Oz -all`
+  (F4, pinned binaryen), `cargo-audit` CI job (F3), pinned toolchain + rustfmt
+  (F5). Note: `panic="abort"` (F1) was **not** adopted — it breaks proxy-wasm
+  host-import linking. Also bumped proxy-wasm 0.2.4→0.2.5 (links on modern
+  rust-lld) and `base64` to alloc-only.
 
 A6 (protobuf→JSON limits) and A7/A8 (header stripping, unsafe encapsulation) fold
 naturally into Phases 1/3.
