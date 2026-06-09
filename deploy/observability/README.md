@@ -6,7 +6,8 @@ Ready-to-use Prometheus + Grafana assets for the `authz-service` metrics
 ```text
 observability/
 ├── grafana/
-│   └── authz-service-dashboard.json   Importable Grafana dashboard
+│   ├── authz-service-dashboard.json   authz-service dashboard (decisions, WAF, latency by proto)
+│   └── wasm-filter-dashboard.json     Envoy WASM filter dashboard (allow/deny by proto, latency)
 └── prometheus/
     ├── alerts.yml                     Alerting rules
     └── scrape-config.example.yml      Example scrape job
@@ -44,16 +45,24 @@ rule_files:
 Thresholds are starting points — tune them to your SLOs. Validate with
 `promtool check rules prometheus/alerts.yml`.
 
-## 3. Import the dashboard
+## 3. Import the dashboards
 
-Grafana → **Dashboards → New → Import** → upload
-`grafana/authz-service-dashboard.json`, then pick your Prometheus data source
-(the dashboard exposes a `Data source` variable, so it is not pinned to a
-specific instance).
+Grafana → **Dashboards → New → Import** → upload each JSON, then pick your
+Prometheus data source (both expose a `Data source` variable, so they are not
+pinned to a specific instance):
 
-Panels: allow/deny rates, decisions by reason, WAF outcomes, authz and WAF
-latency percentiles (p50/p95/p99), resilience events + panics, goroutines, and
-process memory.
+- **`grafana/authz-service-dashboard.json`** — reads the **authz-service**
+  `/metrics`: allow/deny rates, decisions by reason **and protocol**, WAF
+  outcomes, authz + WAF latency percentiles (p50/p95/p99), resilience events +
+  panics, goroutines, process memory.
+- **`grafana/wasm-filter-dashboard.json`** — reads **Envoy's**
+  `/stats/prometheus` (a separate scrape target — scrape the Envoy admin
+  endpoint): per-protocol allow/deny (`wasm_authz_*`), per-message authz
+  round-trip latency, dispatch failures, and uninspectable denials.
+
+The two latency views nest: the filter's `wasm_authz_latency_ms` is the outer
+band that contains the authz-service handler latency, which contains the WAF
+call latency — so you can localize where a per-message slowdown originates.
 
 ## Metric reference
 
