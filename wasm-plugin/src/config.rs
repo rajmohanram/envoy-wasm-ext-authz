@@ -22,8 +22,7 @@
 //! - Uses Arc<DescriptorPool> for efficient sharing across requests
 
 use crate::constants::{
-    AUTHZ_REQUEST_BUFFER_INITIAL_CAPACITY, DEFAULT_MAX_RETRIES,
-    DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, JSON_BUFFER_INITIAL_CAPACITY,
+    DEFAULT_MAX_RETRIES, DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, MAX_PARALLEL_AUTHZ,
 };
 use crate::types::GrpcAuthzFilter;
 use crate::utils::base64_decode;
@@ -46,6 +45,7 @@ pub struct PluginConfig {
     pub authz_enabled: Option<bool>,
     pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
     pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
+    pub max_parallel_authz: Option<usize>, // Max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
     pub log_level: Option<String>,
 }
 
@@ -59,7 +59,8 @@ pub struct GrpcAuthzRoot {
     pub authz_enabled: bool,
     pub fail_open: bool,                 // Default true for safety
     pub deny_on_uninspectable: bool,     // Default true: deny messages that can't be inspected
-    pub ext_authz_cluster: String,       // Envoy cluster name for authz service
+    pub max_parallel_authz: usize, // Max in-flight authz calls per stream (0 = use MAX_PARALLEL_AUTHZ default)
+    pub ext_authz_cluster: String, // Envoy cluster name for authz service
     pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
     // For async descriptor loading
     pub descriptor_path: Option<String>, // Path component only (e.g., "/descriptors/file.pb")
@@ -211,6 +212,11 @@ impl RootContext for GrpcAuthzRoot {
                     let authz_enabled = config.authz_enabled.unwrap_or(false);
                     // Default to deny when a message cannot be inspected.
                     self.deny_on_uninspectable = config.deny_on_uninspectable.unwrap_or(true);
+                    // In-flight authz cap per stream; a configured 0 falls back to the default.
+                    self.max_parallel_authz = config
+                        .max_parallel_authz
+                        .filter(|&n| n > 0)
+                        .unwrap_or(MAX_PARALLEL_AUTHZ);
                     let descriptor_path = config.descriptor_path;
                     let ext_authz_cluster = config
                         .ext_authz_cluster
@@ -351,6 +357,13 @@ impl RootContext for GrpcAuthzRoot {
             authz_denied_count: 0,
             fail_open: self.fail_open,
             deny_on_uninspectable: self.deny_on_uninspectable,
+            // Guard against an unconfigured root (Default = 0): always hand the
+            // filter a sane in-flight cap.
+            max_parallel_authz: if self.max_parallel_authz == 0 {
+                MAX_PARALLEL_AUTHZ
+            } else {
+                self.max_parallel_authz
+            },
             descriptor_load_failed: self.descriptor_load_failed,
             // Envoy cluster configuration
             ext_authz_cluster: self.ext_authz_cluster.clone(),
@@ -362,9 +375,12 @@ impl RootContext for GrpcAuthzRoot {
             cached_service_method: None,
             cached_http_method: None,
             cached_http_path: None,
-            // Buffer reuse with pre-allocated capacity to reduce reallocations
-            json_buffer: String::with_capacity(JSON_BUFFER_INITIAL_CAPACITY),
-            authz_request_buffer: Vec::with_capacity(AUTHZ_REQUEST_BUFFER_INITIAL_CAPACITY),
+            // H4: allocate the reusable scratch buffers lazily (on first message)
+            // rather than pre-allocating per context — under high concurrency the
+            // idle pre-allocation (× thousands of in-flight streams) dominates. They
+            // grow once on the first message and are then reused for the stream.
+            json_buffer: String::new(),
+            authz_request_buffer: Vec::new(),
             // Header forwarding
             request_headers: Vec::new(),
             response_headers: Vec::new(),

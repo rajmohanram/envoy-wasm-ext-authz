@@ -174,6 +174,11 @@ pub struct GrpcAuthzFilter {
     /// Used for batch authorization tracking (parallel gRPC, WebSocket)
     pub authz_denied_count: usize,
 
+    /// Max in-flight authz calls per stream (messages collected+dispatched per
+    /// body callback). Configurable via `max_parallel_authz` (default
+    /// `MAX_PARALLEL_AUTHZ`); the batch cap that bounds per-stream concurrency.
+    pub max_parallel_authz: usize,
+
     // Failure mode handling
     pub fail_open: bool,
     /// When true (default), deny messages that cannot be inspected (decode
@@ -260,6 +265,7 @@ impl GrpcAuthzFilter {
             pending_authz: HashMap::new(),
             authz_allowed_count: 0,
             authz_denied_count: 0,
+            max_parallel_authz: crate::constants::MAX_PARALLEL_AUTHZ,
             fail_open: false,
             deny_on_uninspectable: true,
             descriptor_load_failed: false,

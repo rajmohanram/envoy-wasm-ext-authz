@@ -52,9 +52,7 @@
 //! 2. `on_http_response_body()` - Parse frames, authorize each message
 //! 3. `on_http_response_trailers()` - Log gRPC status
 
-use crate::constants::{
-    GRPC_FRAME_HEADER_SIZE, GRPC_MIN_FRAME_SIZE, MAX_BODY_SIZE, MAX_PARALLEL_AUTHZ,
-};
+use crate::constants::{GRPC_FRAME_HEADER_SIZE, GRPC_MIN_FRAME_SIZE, MAX_BODY_SIZE};
 use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::utils::{
     auto_detect_message_types, detect_grpc_method_type, extract_http_annotation_from_path,
@@ -722,15 +720,16 @@ impl HttpContext for GrpcAuthzFilter {
         }
 
         // gRPC Frame Format: [1 byte compression flag][4 bytes BE length][N bytes payload]
-        // Phase 1: Parse all complete frames (capped at MAX_PARALLEL_AUTHZ per
-        // callback) into messages to authorize, plus the consumed byte count.
+        // Phase 1: Parse all complete frames (capped at the configured in-flight
+        // limit per callback) into messages to authorize, plus the consumed bytes.
+        let max_parallel = self.max_parallel_authz;
         let (messages_to_authorize, offset) =
-            crate::utils::parse_grpc_frames(&self.response_buffer, MAX_PARALLEL_AUTHZ);
+            crate::utils::parse_grpc_frames(&self.response_buffer, max_parallel);
         self.message_count += messages_to_authorize.len();
-        if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
+        if messages_to_authorize.len() >= max_parallel {
             debug!(
                 "[grpc_authz_filter] Reached max parallel authz limit ({}), will process in batches",
-                MAX_PARALLEL_AUTHZ
+                max_parallel
             );
         }
 
@@ -903,15 +902,16 @@ impl GrpcAuthzFilter {
             _ => "Streaming",
         };
 
-        // Phase 1: Parse all complete gRPC frames (capped at MAX_PARALLEL_AUTHZ per
-        // callback) into messages to authorize, plus the consumed byte count.
+        // Phase 1: Parse all complete gRPC frames (capped at the configured
+        // in-flight limit per callback) into messages, plus the consumed bytes.
+        let max_parallel = self.max_parallel_authz;
         let (messages_to_authorize, offset) =
-            crate::utils::parse_grpc_frames(&self.request_body, MAX_PARALLEL_AUTHZ);
+            crate::utils::parse_grpc_frames(&self.request_body, max_parallel);
         self.message_count += messages_to_authorize.len();
-        if messages_to_authorize.len() >= MAX_PARALLEL_AUTHZ {
+        if messages_to_authorize.len() >= max_parallel {
             debug!(
                 "[grpc_authz_filter] Reached max parallel authz limit ({}) for requests, will process in batches",
-                MAX_PARALLEL_AUTHZ
+                max_parallel
             );
         }
 
