@@ -17,6 +17,13 @@ name: Release Please
 #
 # Builds run in THIS workflow (gated on release_created) because tags created by
 # GITHUB_TOKEN do not trigger a separate tag-triggered workflow.
+#
+# IMPORTANT — merge strategy for multi-component PRs: a PR that touches BOTH
+# components must be MERGE-COMMITTED (or split per component), never squashed.
+# Squashing flattens the individual Conventional Commits into one, so a
+# feat!/BREAKING in one component is lost and release-please mis-versions it
+# (e.g. a breaking authz-service change shipped as a patch). Single-component
+# PRs may be squashed if the squash title is a valid Conventional Commit.
 
 on:
   push:
