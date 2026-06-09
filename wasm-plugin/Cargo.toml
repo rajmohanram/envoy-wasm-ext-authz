@@ -7,7 +7,9 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-proxy-wasm = "0.2"
+# 0.2.5+ declares the proxy-wasm host imports correctly so the wasm cdylib links
+# on modern rust-lld (0.2.4 produced "undefined symbol: proxy_*" link errors).
+proxy-wasm = "0.2.5"
 log = "0.4"
 prost-reflect = "0.14"
 serde = { version = "1.0", features = ["derive"] }

@@ -1,6 +1,7 @@
-# Pin the toolchain components and build target so local builds match CI and
-# the wasm target / clippy / rustfmt are always available.
+# Pin the exact toolchain so local builds match CI (no floating "stable", which
+# caused a local 1.95 / CI 1.96 mismatch that hid a wasm link failure).
+# Bump this and RUST_VERSION in .github/workflows together.
 [toolchain]
-channel = "stable"
+channel = "1.96.0"
 components = ["clippy", "rustfmt"]
 targets = ["wasm32-wasip1"]

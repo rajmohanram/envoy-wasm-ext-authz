@@ -9,7 +9,9 @@ on:
 
 env:
   GO_VERSION: "1.26"
-  RUST_VERSION: "stable"
+  # Pinned to match wasm-plugin/rust-toolchain.toml for reproducible builds.
+  # Bump both together.
+  RUST_VERSION: "1.96.0"
 
 jobs:
   # Detect which components changed
