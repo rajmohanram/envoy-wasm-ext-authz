@@ -792,14 +792,13 @@ impl HttpContext for GrpcAuthzFilter {
             .values()
             .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }));
         if any_paused && has_pending_responses {
-            let pending_count = self
-                .pending_authz
-                .values()
-                .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
-                .count();
+            // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
                 "[grpc_authz_filter] Pausing response stream, waiting for {} parallel authz responses",
-                pending_count
+                self.pending_authz
+                    .values()
+                    .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
+                    .count()
             );
             return Action::Pause;
         }
@@ -1020,14 +1019,13 @@ impl GrpcAuthzFilter {
             .values()
             .any(|c| matches!(c, AuthzContext::GrpcRequest { .. }));
         if any_paused && has_pending_requests {
-            let pending_count = self
-                .pending_authz
-                .values()
-                .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
-                .count();
+            // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
                 "[grpc_authz_filter] Pausing request stream, waiting for {} parallel authz responses",
-                pending_count
+                self.pending_authz
+                    .values()
+                    .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
+                    .count()
             );
             Action::Pause
         } else {

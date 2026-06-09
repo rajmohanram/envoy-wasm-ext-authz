@@ -220,18 +220,16 @@ impl GrpcAuthzFilter {
 
                 self.pending_authz.insert(call_id, ctx);
 
-                // Count pending gRPC requests
-                let pending_count = self
-                    .pending_authz
-                    .values()
-                    .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
-                    .count();
-
+                // `pending` is an O(n) scan; inlining it as a `debug!` arg keeps it lazy —
+                // the log macro skips arg evaluation entirely when debug is disabled.
                 debug!(
                     "[grpc_authz_filter] Parallel authz dispatched for request msg #{} (call_id: {}, pending: {})",
                     current_message_index,
                     call_id,
-                    pending_count
+                    self.pending_authz
+                        .values()
+                        .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
+                        .count()
                 );
 
                 Action::Pause
@@ -385,18 +383,16 @@ impl GrpcAuthzFilter {
 
                 self.pending_authz.insert(call_id, ctx);
 
-                // Count pending gRPC responses
-                let pending_count = self
-                    .pending_authz
-                    .values()
-                    .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
-                    .count();
-
+                // `pending` is an O(n) scan; inlining it as a `debug!` arg keeps it lazy —
+                // the log macro skips arg evaluation entirely when debug is disabled.
                 debug!(
                     "[grpc_authz_filter] Parallel authz dispatched for msg #{} (call_id: {}, pending: {})",
                     current_message_index,
                     call_id,
-                    pending_count
+                    self.pending_authz
+                        .values()
+                        .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
+                        .count()
                 );
 
                 Action::Pause
