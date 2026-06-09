@@ -5,8 +5,8 @@
 //
 // Exposed series (plus the standard Go runtime and process collectors):
 //
-//	authz_requests_total{decision,reason}      - final verdicts returned to Envoy
-//	authz_request_duration_seconds{decision}   - handler latency (Envoy-facing), histogram
+//	authz_requests_total{decision,proto,reason}   - final verdicts returned to Envoy
+//	authz_request_duration_seconds{decision,proto} - handler latency (Envoy-facing), histogram
 //	authz_panics_total                         - recovered handler panics
 //	waf_requests_total{result}                 - WAF outcomes (allow/deny/error/shed/circuit_open)
 //	waf_request_duration_seconds{result}       - WAF call latency (authz->WAF), histogram
@@ -58,13 +58,13 @@ func New() *Metrics {
 		reg: prometheus.NewRegistry(),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "authz_requests_total",
-			Help: "Authorization decisions returned to Envoy, by decision and reason.",
-		}, []string{"decision", "reason"}),
+			Help: "Authorization decisions returned to Envoy, by decision, protocol, and reason.",
+		}, []string{"decision", "proto", "reason"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "authz_request_duration_seconds",
-			Help:    "Authorization request handling latency (Envoy-facing), by decision.",
+			Help:    "Authorization request handling latency (Envoy-facing), by decision and protocol.",
 			Buckets: latencyBuckets,
-		}, []string{"decision"}),
+		}, []string{"decision", "proto"}),
 		panics: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "authz_panics_total",
 			Help: "Total recovered panics in HTTP handlers.",
@@ -89,14 +89,15 @@ func New() *Metrics {
 }
 
 // RecordDecision records the final verdict returned to Envoy and its latency.
+// proto is the traffic protocol ("grpc", "rest", "websocket", "unknown") and
 // reason is a low-cardinality category (e.g. "allow_all", "waf_deny").
-func (m *Metrics) RecordDecision(allowed bool, reason string, d time.Duration) {
+func (m *Metrics) RecordDecision(allowed bool, proto, reason string, d time.Duration) {
 	decision := "deny"
 	if allowed {
 		decision = "allow"
 	}
-	m.requests.WithLabelValues(decision, reason).Inc()
-	m.duration.WithLabelValues(decision).Observe(d.Seconds())
+	m.requests.WithLabelValues(decision, proto, reason).Inc()
+	m.duration.WithLabelValues(decision, proto).Observe(d.Seconds())
 }
 
 // IncWAFResult counts a WAF outcome (one of the WAF* constants).

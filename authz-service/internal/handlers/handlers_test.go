@@ -105,17 +105,19 @@ func TestAuthzHandlerMetrics(t *testing.T) {
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
-	// Make multiple requests
+	// Make multiple requests; the x-grpc-type header makes protoLabel → "grpc".
 	for i := 0; i < 5; i++ {
 		req := httptest.NewRequest("POST", "/v1/test", nil)
+		req.Header.Set("X-Grpc-Type", "unary")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 	}
 
-	// Scrape the Prometheus exposition and assert the allow counter.
+	// Scrape the Prometheus exposition and assert the allow counter (labels are
+	// emitted in alphabetical order: decision, proto, reason).
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
-	want := `authz_requests_total{decision="allow",reason="allow_all"} 5`
+	want := `authz_requests_total{decision="allow",proto="grpc",reason="allow_all"} 5`
 	if !strings.Contains(rec.Body.String(), want) {
 		t.Errorf("expected metric %q in exposition, got:\n%s", want, rec.Body.String())
 	}

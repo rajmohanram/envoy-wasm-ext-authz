@@ -87,7 +87,7 @@ func (h *AuthzHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	allowed, reason := h.authorize(r)
 	h.sendAuthzResponse(w, allowed, reason)
 	dur := time.Since(start)
-	h.metrics.RecordDecision(allowed, metricReason(allowed, reason), dur)
+	h.metrics.RecordDecision(allowed, protoLabel(r), metricReason(allowed, reason), dur)
 
 	// Access logging (denials by default; see logDecision).
 	h.logDecision(r, allowed, reason, dur)
@@ -117,6 +117,27 @@ func metricReason(allowed bool, reason string) string {
 		}
 		return "deny"
 	}
+}
+
+// protoLabel derives the traffic protocol for metrics from the headers the WASM
+// filter stamps on the reconstructed HTTP/1.1 subrequest. The filter signals the
+// origin protocol so this service (and the WAF) can attribute the inspection:
+//   - gRPC      → "x-grpc-type" (unary / *-streaming) is present
+//   - WebSocket → "x-authz-traffic-type: websocket"
+//   - REST/JSON → "x-authz-traffic-type: non_grpc"
+//
+// Header lookups are case-insensitive (net/http canonicalizes names).
+func protoLabel(r *http.Request) string {
+	if r.Header.Get("X-Grpc-Type") != "" {
+		return "grpc"
+	}
+	switch r.Header.Get("X-Authz-Traffic-Type") {
+	case "websocket":
+		return "websocket"
+	case "non_grpc":
+		return "rest"
+	}
+	return "unknown"
 }
 
 // logDecision emits a single access-log line per request. To keep high-RPS,
