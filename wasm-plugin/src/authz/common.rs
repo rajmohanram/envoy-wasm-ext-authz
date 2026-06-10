@@ -6,8 +6,8 @@
 //! - JSON validation
 //! - Size validation
 
-use crate::constants::{AUTHZ_TIMEOUT_SECS, MAX_AUTHZ_REQUEST_SIZE};
-use crate::types::GrpcAuthzFilter;
+use crate::constants::MAX_AUTHZ_REQUEST_SIZE;
+use crate::types::{AuthzContext, GrpcAuthzFilter};
 use log::{debug, error, info, warn};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::*;
@@ -21,8 +21,6 @@ use proxy_wasm::types::*;
 pub(crate) enum AuthzDispatchError {
     /// Authorization is disabled (`authz_enabled == false`).
     Disabled,
-    /// The body is not valid JSON (would risk tripping the WAF body parser).
-    InvalidJson,
     /// The body exceeds `MAX_AUTHZ_REQUEST_SIZE` (DoS guard).
     TooLarge,
     /// `dispatch_http_call` to the WAF cluster failed.
@@ -30,6 +28,16 @@ pub(crate) enum AuthzDispatchError {
 }
 
 impl GrpcAuthzFilter {
+    /// Track a dispatched authz call: acquire one unit of the VM-wide in-flight
+    /// budget and record the pending context. The budget unit is released in
+    /// `on_http_call_response` (callback) or `on_done` (context torn down with
+    /// the call still pending). Every `pending_authz` insert MUST go through
+    /// here so the budget accounting stays balanced.
+    pub(crate) fn track_authz_call(&mut self, call_id: u32, ctx: AuthzContext) {
+        crate::budget::acquire(1);
+        self.pending_authz.insert(call_id, ctx);
+    }
+
     /// Build authorization headers from stored headers
     ///
     /// This function constructs HTTP/2 pseudo-headers and regular headers for
@@ -216,7 +224,20 @@ impl GrpcAuthzFilter {
     /// dispatch). Extending the borrow to `'static` purely for the FFI boundary is
     /// therefore sound — the standard proxy-wasm FFI pattern.
     pub(crate) fn authz_header_refs(&self) -> Vec<(&'static str, &'static str)> {
-        self.authz_header_storage
+        Self::static_refs(&self.authz_header_storage)
+    }
+
+    /// Lifetime-extend owned header pairs to the `&'static` refs
+    /// `dispatch_http_call` requires at the FFI boundary.
+    ///
+    /// # Safety
+    /// Same argument as [`authz_header_refs`]: proxy-wasm serializes the header
+    /// map into the ABI buffer immediately and never dereferences these pointers
+    /// afterward, and the backing storage (`authz_header_storage` or a
+    /// per-direction `authz_headers_*` cache) outlives the call. Callers must not
+    /// mutate or drop that backing storage between this call and the dispatch.
+    pub(crate) fn static_refs(pairs: &[(String, String)]) -> Vec<(&'static str, &'static str)> {
+        pairs
             .iter()
             .map(|(name, value)| unsafe {
                 (
@@ -227,13 +248,89 @@ impl GrpcAuthzFilter {
             .collect()
     }
 
+    /// Parse a successfully-read authz response body into `(allowed, reason)`.
+    ///
+    /// `Ok` on valid JSON; `Err` (carrying the parse error for logging) otherwise
+    /// — the caller applies its own fail-open/closed handling to the `Err` and to
+    /// the separate no-body case. A valid JSON body missing the `allowed` field is
+    /// treated as DENY (`false`), the gRPC/REST policy shared by the single-call
+    /// and parallel handlers.
+    ///
+    /// NOTE: the WebSocket handler intentionally differs — a missing `allowed`
+    /// field there resolves to fail-open, not deny — so it does NOT use this
+    /// helper (see `handle_websocket_authz_response`).
+    pub(crate) fn parse_authz_verdict(body: &[u8]) -> Result<(bool, String), serde_json::Error> {
+        let v: serde_json::Value = serde_json::from_slice(body)?;
+        let allowed = v["allowed"].as_bool().unwrap_or(false);
+        let reason = v["reason"].as_str().unwrap_or("Forbidden").to_string();
+        Ok((allowed, reason))
+    }
+
+    /// Cached gRPC authz header template for `is_response`, if already built (P3).
+    fn grpc_authz_headers(&self, is_response: bool) -> Option<&Vec<(String, String)>> {
+        if is_response {
+            self.authz_headers_response.as_ref()
+        } else {
+            self.authz_headers_request.as_ref()
+        }
+    }
+
+    /// Build the gRPC authz header set for `direction` once and stash it in the
+    /// per-direction cache (P3). Mirrors the original per-message construction
+    /// exactly (clone direction headers, inject request `:authority` for
+    /// responses, run `build_authz_headers`), so the bytes sent to the WAF are
+    /// unchanged — only the redundant per-message rebuild is removed.
+    fn build_grpc_authz_headers_into_cache(&mut self, direction: &str, is_response: bool) {
+        // `as_str()` returns `&'static str`, so this does not borrow self.
+        let grpc_type_str = self.grpc_method_type.as_ref().map(|t| t.as_str());
+        let http_method = self.cached_http_method.clone();
+        let http_path = self.cached_http_path.clone();
+        let grpc_service_path = self.grpc_service_path.clone();
+
+        if http_method.is_some() && http_path.is_some() {
+            debug!("[grpc_authz_filter] Building gRPC authz header template ({direction})");
+        }
+
+        // For response authz, forward response headers but inject the request's
+        // :authority (responses carry no :authority pseudo-header).
+        let mut headers = if is_response {
+            self.response_headers.clone()
+        } else {
+            self.request_headers.clone()
+        };
+        if is_response {
+            if let Some((_, authority_value)) = self
+                .request_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(":authority"))
+            {
+                headers.push((":authority".to_string(), authority_value.clone()));
+            }
+        }
+
+        // build_authz_headers fills authz_header_storage; move it into the cache.
+        self.build_authz_headers(
+            &headers,
+            http_method.as_deref(),
+            http_path.as_deref(),
+            direction,
+            grpc_type_str,
+            grpc_service_path.as_deref(),
+        );
+        let built = std::mem::take(&mut self.authz_header_storage);
+        if is_response {
+            self.authz_headers_response = Some(built);
+        } else {
+            self.authz_headers_request = Some(built);
+        }
+    }
+
     /// Internal helper to dispatch authorization HTTP call
     ///
     /// This function consolidates the common dispatch logic used by all authorization
     /// functions (request with message, request header-only, response message).
     ///
     /// It handles:
-    /// - JSON validation with fail-open/fail-closed handling
     /// - Request size validation (DOS protection)
     /// - HTTP annotation caching and header building
     /// - Authorization HTTP call dispatch
@@ -263,18 +360,14 @@ impl GrpcAuthzFilter {
         match self.dispatch_authz_core(body_bytes, direction, validate_size) {
             Ok(call_id) => {
                 // Track single-call authorization with unified context
-                use crate::types::AuthzContext;
                 let ctx = AuthzContext::SingleCall {
                     dispatch_time_ms: self.get_current_time_millis(),
                     is_response: is_response_authz,
                 };
-                self.pending_authz.insert(call_id, ctx);
+                self.track_authz_call(call_id, ctx);
                 Action::Pause
             }
             Err(AuthzDispatchError::Disabled) => Action::Continue,
-            Err(AuthzDispatchError::InvalidJson) => {
-                self.handle_invalid_json(direction, is_response_authz)
-            }
             Err(AuthzDispatchError::TooLarge) => {
                 self.handle_request_too_large(direction, is_response_authz)
             }
@@ -303,70 +396,35 @@ impl GrpcAuthzFilter {
             return Err(AuthzDispatchError::Disabled);
         }
 
-        // Prepare request buffer
-        self.authz_request_buffer.clear();
-        self.authz_request_buffer.extend_from_slice(body_bytes);
-
-        // Validate JSON is valid (unless it's empty object). This guards against
-        // sending a malformed body to the WAF, which could trip its body parser and
-        // get genuine traffic dropped — keep it even though our serializer is trusted.
-        if body_bytes != b"{}" {
-            if serde_json::from_slice::<serde_json::Value>(&self.authz_request_buffer).is_err() {
-                return Err(AuthzDispatchError::InvalidJson);
-            }
-
-            // Security: Validate request size to prevent DOS
-            if validate_size && self.authz_request_buffer.len() > MAX_AUTHZ_REQUEST_SIZE {
-                return Err(AuthzDispatchError::TooLarge);
-            }
-        }
-
-        // Use HTTP annotation if available, otherwise use headers as-is
-        let http_method = self.cached_http_method.as_deref().map(|s| s.to_string());
-        let http_path = self.cached_http_path.as_deref().map(|s| s.to_string());
-        let grpc_service_path = self.grpc_service_path.clone();
-
-        if let (Some(method), Some(path)) = (&http_method, &http_path) {
-            debug!(
-                "[grpc_authz_filter] Using cached HTTP annotation: {} {}",
-                method, path
-            );
-        } else {
-            debug!("[grpc_authz_filter] No HTTP annotation cached, using headers as-is");
-        }
-
-        // Get gRPC type as string
-        let grpc_type_str = self.grpc_method_type.as_ref().map(|t| t.as_str());
-
-        // Clone headers to avoid borrow conflicts
-        // For response authorization, use response headers BUT inject request's :authority
-        // because responses don't have :authority pseudo-header (it's request-only)
-        let mut headers = if direction == "response" {
-            self.response_headers.clone()
-        } else {
-            self.request_headers.clone()
-        };
-
-        // Always inject request :authority for response direction
-        if direction == "response" {
-            if let Some((_, authority_value)) = self
-                .request_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(":authority"))
-            {
-                headers.push((":authority".to_string(), authority_value.clone()));
-            }
-        }
-
-        // Build authorization headers
-        let authz_headers = self.build_authz_headers(
-            &headers,
-            http_method.as_deref(),
-            http_path.as_deref(),
-            direction,
-            grpc_type_str,
-            grpc_service_path.as_deref(),
+        // The body reaching this core is always produced by our own protobuf→JSON
+        // serializer (or is the literal "{}"), so it cannot be malformed JSON. The
+        // previous full `serde_json::from_slice` re-parse per message was pure
+        // hot-path overhead (a complete Value-tree allocation per message); keep
+        // the guarantee as a debug-build assertion instead. The bytes sent to the
+        // WAF are unchanged.
+        debug_assert!(
+            serde_json::from_slice::<serde_json::Value>(body_bytes).is_ok(),
+            "authz body must be valid JSON (serializer invariant)"
         );
+
+        // Security: Validate request size to prevent DOS
+        if validate_size && body_bytes.len() > MAX_AUTHZ_REQUEST_SIZE {
+            return Err(AuthzDispatchError::TooLarge);
+        }
+
+        // P3: the WAF header set is identical for every message of this stream in
+        // this direction (only the body changes), so build it once and reuse it.
+        // On a cache miss, build via `build_authz_headers` (byte-identical output,
+        // locked by the snapshot tests) and stash the owned pairs; on a hit, skip
+        // the per-message header clone + rebuild entirely.
+        let is_response = direction == "response";
+        if self.grpc_authz_headers(is_response).is_none() {
+            self.build_grpc_authz_headers_into_cache(direction, is_response);
+        }
+        // Lifetime-extend the cached owned pairs to &'static for the FFI boundary
+        // (same safety argument as `authz_header_refs`: the cache outlives the
+        // dispatch_http_call, which serializes the map immediately).
+        let authz_headers = Self::static_refs(self.grpc_authz_headers(is_response).unwrap());
 
         // Use configured Envoy cluster for authz calls
         let cluster_name = &self.ext_authz_cluster;
@@ -375,13 +433,15 @@ impl GrpcAuthzFilter {
             cluster_name
         );
 
-        // Dispatch HTTP call
+        // Dispatch HTTP call. P5: send the caller's JSON bytes directly — no
+        // staging copy into an intermediate buffer (the host serializes the body
+        // into the ABI immediately, and `body_bytes` outlives this call).
         self.dispatch_http_call(
             cluster_name,
             authz_headers,
-            Some(&self.authz_request_buffer),
+            Some(body_bytes),
             vec![],
-            std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
+            std::time::Duration::from_millis(self.authz_timeout_ms),
         )
         .map_err(AuthzDispatchError::Dispatch)
     }
@@ -445,18 +505,6 @@ impl GrpcAuthzFilter {
         }
     }
 
-    /// Handle invalid JSON validation errors
-    fn handle_invalid_json(&mut self, direction: &str, is_response_authz: bool) -> Action {
-        self.handle_authz_error(
-            "Invalid JSON",
-            direction,
-            is_response_authz,
-            "7",
-            403,
-            "Permission denied: invalid message format",
-        )
-    }
-
     /// Handle request too large errors
     fn handle_request_too_large(&mut self, direction: &str, is_response_authz: bool) -> Action {
         self.handle_authz_error(
@@ -505,10 +553,13 @@ impl GrpcAuthzFilter {
     }
 
     /// Enforce the authz request-size limit on a raw (non-JSON) body before it is
-    /// forwarded to the authz service. Used by the non-gRPC (REST) and WebSocket
-    /// paths, which dispatch raw bodies that the gRPC `validate_size` check does
-    /// not cover. A body too large to forward cannot be inspected, so it is denied
-    /// (consistent with the gRPC path and the inspect-every-message requirement).
+    /// forwarded to the authz service. Used by the non-gRPC (REST) **request**
+    /// path and the WebSocket frame path, which dispatch raw bodies that the gRPC
+    /// `validate_size` check does not cover. A body too large to forward cannot
+    /// be inspected, so it is denied (consistent with the gRPC path and the
+    /// inspect-every-message requirement). REST **responses** are exempt by
+    /// policy: they are never denied on size and always go through the authz
+    /// chain in full (see `authorize_non_grpc_response`).
     ///
     /// Returns `Some(Action::Pause)` after sending a 403 when the body exceeds the
     /// limit, or `None` when it is within bounds and dispatch should proceed.

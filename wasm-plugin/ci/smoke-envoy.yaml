@@ -1,0 +1,49 @@
+# Minimal Envoy bootstrap for the wasm load smoke-test (CI only).
+#
+# Loads grpc_authz_filter.wasm into Envoy's V8 runtime in PASS-THROUGH mode
+# (fail_open=true ⇒ authz_enabled=false, so no descriptor fetch / authz cluster
+# is needed) and serves a direct 200. The sole purpose is to instantiate the
+# wasm VM the same way production does: if the module is malformed for V8 (e.g.
+# the wasm-opt `-all`/GC encoding that segfaulted Envoy in v0.3.0), the process
+# crashes at module load and the smoke test fails BEFORE the artifact is shipped.
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }
+static_resources:
+  listeners:
+    - name: main
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 10000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: smoke
+                route_config:
+                  name: local
+                  virtual_hosts:
+                    - name: local
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          direct_response:
+                            status: 200
+                            body: { inline_string: "ok\n" }
+                http_filters:
+                  - name: envoy.filters.http.wasm
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+                      config:
+                        name: grpc_authz_filter
+                        vm_config:
+                          runtime: envoy.wasm.runtime.v8
+                          code:
+                            local: { filename: /etc/envoy/grpc_authz_filter.wasm }
+                        configuration:
+                          "@type": type.googleapis.com/google.protobuf.StringValue
+                          value: |
+                            { "fail_open": true, "authz_enabled": false }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

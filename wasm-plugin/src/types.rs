@@ -10,6 +10,28 @@ pub enum GrpcMethodType {
     BidirectionalStreaming,
 }
 
+/// Precomputed per-method routing data (P1 optimization).
+///
+/// Built once when the descriptor pool loads (`utils::build_route_table`) and
+/// shared read-only across all HTTP contexts via `Arc`. Replaces the two
+/// per-request linear descriptor scans (`auto_detect_message_types` +
+/// `extract_http_annotation_from_path`, each O(services × methods)) with a
+/// single hash lookup keyed by the canonical gRPC path `/{service}/{method}`.
+#[derive(Debug, Clone)]
+pub struct RouteEntry {
+    /// Fully-qualified request message type (`method.input()`).
+    pub request_type: String,
+    /// Fully-qualified response message type (`method.output()`).
+    pub response_type: String,
+    /// Unary / server / client / bidirectional.
+    pub method_type: GrpcMethodType,
+    /// `google.api.http` annotation as `(http_method, http_path)`, if present.
+    pub http_annotation: Option<(String, String)>,
+}
+
+/// Shared, immutable route table: canonical gRPC path → [`RouteEntry`].
+pub type RouteTable = Arc<HashMap<String, RouteEntry>>;
+
 impl GrpcMethodType {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -110,7 +132,53 @@ pub enum AuthzContext {
     },
 }
 
+/// Classifies a batch (parallel/WebSocket) authorization by transport and
+/// direction, so the callback router can handle all four batch variants
+/// (gRPC/WS × request/response) with one code path instead of four near-identical
+/// arms. `SingleCall` is not a batch and has no `BatchKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchKind {
+    /// true for WebSocket frame authz, false for gRPC streaming-message authz.
+    pub websocket: bool,
+    /// true for the response direction, false for the request direction.
+    pub is_response: bool,
+}
+
 impl AuthzContext {
+    /// Batch classification for the four parallel variants; `None` for `SingleCall`.
+    pub fn batch_kind(&self) -> Option<BatchKind> {
+        match self {
+            AuthzContext::GrpcRequest { .. } => Some(BatchKind {
+                websocket: false,
+                is_response: false,
+            }),
+            AuthzContext::GrpcResponse { .. } => Some(BatchKind {
+                websocket: false,
+                is_response: true,
+            }),
+            AuthzContext::WebSocketRequest { .. } => Some(BatchKind {
+                websocket: true,
+                is_response: false,
+            }),
+            AuthzContext::WebSocketResponse { .. } => Some(BatchKind {
+                websocket: true,
+                is_response: true,
+            }),
+            AuthzContext::SingleCall { .. } => None,
+        }
+    }
+
+    /// Sequence index for logging: message index (gRPC) or frame index (WebSocket).
+    pub fn batch_index(&self) -> usize {
+        match self {
+            AuthzContext::GrpcRequest { message_index, .. }
+            | AuthzContext::GrpcResponse { message_index, .. } => *message_index,
+            AuthzContext::WebSocketRequest { frame_index, .. }
+            | AuthzContext::WebSocketResponse { frame_index, .. } => *frame_index,
+            AuthzContext::SingleCall { .. } => 0,
+        }
+    }
+
     /// Get dispatch timestamp for latency tracking
     ///
     /// This helper method extracts the dispatch timestamp from any AuthzContext variant,
@@ -152,11 +220,13 @@ pub struct GrpcAuthzFilter {
     /// Descriptor pool wrapped in Arc to avoid cloning on every HTTP context creation
     /// This significantly reduces memory allocation overhead per request
     pub descriptor_pool: Option<Arc<DescriptorPool>>,
+    /// Precomputed route table (P1), shared read-only from the root context.
+    /// `None` until the descriptor pool has loaded.
+    pub routes: Option<RouteTable>,
     pub request_message_type: Option<String>,
     pub response_message_type: Option<String>,
     pub grpc_method_type: Option<GrpcMethodType>,
     pub grpc_service_path: Option<String>,
-    pub auto_detected_types: bool,
 
     // ===== AUTHORIZATION TRACKING (UNIFIED SYSTEM) =====
     pub authz_enabled: bool,
@@ -166,18 +236,23 @@ pub struct GrpcAuthzFilter {
     /// Replaces legacy separate HashMaps and boolean flags
     pub pending_authz: HashMap<u32, AuthzContext>,
 
-    /// Counter for authorization messages that were allowed
-    /// Used for batch authorization tracking (parallel gRPC, WebSocket)
-    pub authz_allowed_count: usize,
+    /// Verdict tallies for the request-direction batch (gRPC streaming request
+    /// messages, WebSocket client→server frames).
+    pub request_verdicts: BatchVerdicts,
 
-    /// Counter for authorization messages that were denied
-    /// Used for batch authorization tracking (parallel gRPC, WebSocket)
-    pub authz_denied_count: usize,
+    /// Verdict tallies for the response-direction batch (gRPC streaming response
+    /// messages, WebSocket server→client frames).
+    pub response_verdicts: BatchVerdicts,
 
     /// Max in-flight authz calls per stream (messages collected+dispatched per
     /// body callback). Configurable via `max_parallel_authz` (default
     /// `MAX_PARALLEL_AUTHZ`); the batch cap that bounds per-stream concurrency.
     pub max_parallel_authz: usize,
+
+    /// Per-message authz HTTP call timeout, in milliseconds. Configurable via
+    /// `authz_timeout_ms` (default `DEFAULT_AUTHZ_TIMEOUT_MS`). Bounds how long a
+    /// single message's stream is stalled waiting on the WAF verdict.
+    pub authz_timeout_ms: u64,
 
     // Failure mode handling
     pub fail_open: bool,
@@ -188,9 +263,6 @@ pub struct GrpcAuthzFilter {
 
     // Envoy cluster configuration
     pub ext_authz_cluster: String,
-
-    // Exclusion flag to skip ALL authorization for this request/response cycle
-    pub skip_authz_for_current_request: bool,
 
     // ===== PERFORMANCE OPTIMIZATIONS =====
     // Phase 1: Caching - Use Arc to avoid cloning MessageDescriptor
@@ -203,9 +275,10 @@ pub struct GrpcAuthzFilter {
     pub cached_http_method: Option<String>,
     pub cached_http_path: Option<String>,
 
-    // Phase 2: Buffer reuse
+    // Phase 2: Buffer reuse — reusable scratch for protobuf→JSON serialization.
+    // (P5 removed the separate authz_request_buffer staging copy; the JSON in
+    // json_buffer is dispatched directly to the WAF.)
     pub json_buffer: String,
-    pub authz_request_buffer: Vec<u8>,
 
     // Header forwarding (for authz requests)
     pub request_headers: Vec<(String, String)>,
@@ -214,6 +287,15 @@ pub struct GrpcAuthzFilter {
     // Phase 3: Header storage (to avoid Box::leak memory leaks)
     // Stores owned strings for authz headers to avoid permanent memory leaks
     pub authz_header_storage: Vec<(String, String)>,
+
+    // P3: per-stream gRPC authz header template. The WAF header set is identical
+    // for every message of a stream in a given direction (only the JSON body
+    // changes), so it is built once and reused — avoiding a full header-set
+    // clone + rebuild per message in a streaming batch. Reset when new
+    // request/response headers arrive. Only the gRPC path uses these; the
+    // REST (single-call) and WebSocket (per-frame opcode varies) paths do not.
+    pub authz_headers_request: Option<Vec<(String, String)>>,
+    pub authz_headers_response: Option<Vec<(String, String)>>,
 
     // ===== WEBSOCKET TRACKING =====
     /// Counter for total WebSocket frames processed
@@ -230,6 +312,34 @@ pub struct GrpcAuthzFilter {
     pub ws_req_reassembly: WsReassembly,
     /// Reassembly state for fragmented server→client WebSocket messages.
     pub ws_resp_reassembly: WsReassembly,
+}
+
+/// Allow/deny tallies for one direction's in-flight authorization batch.
+///
+/// Request- and response-direction batches can be pending at the same time on a
+/// bidirectional stream (gRPC bidi, WebSocket after upgrade). Each direction
+/// must keep its own tallies: with a single shared pair, a denial in one
+/// direction could block the other direction's resume, and the shared reset on
+/// the first batch's completion could erase a real denial before the second
+/// batch's completion check ran.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BatchVerdicts {
+    /// Messages in this direction's batch allowed by the authz service.
+    pub allowed: usize,
+    /// Messages in this direction's batch denied by the authz service.
+    pub denied: usize,
+}
+
+impl GrpcAuthzFilter {
+    /// Batch verdict tallies for one direction (`is_response`: response vs
+    /// request). Used by the parallel gRPC and WebSocket callback handlers.
+    pub(crate) fn verdicts_mut(&mut self, is_response: bool) -> &mut BatchVerdicts {
+        if is_response {
+            &mut self.response_verdicts
+        } else {
+            &mut self.request_verdicts
+        }
+    }
 }
 
 /// In-progress reassembly of a fragmented WebSocket message (RFC 6455 §5.4),
@@ -256,31 +366,32 @@ impl GrpcAuthzFilter {
             response_buffer: Vec::new(),
             message_count: 0,
             descriptor_pool: None,
+            routes: None,
             request_message_type: None,
             response_message_type: None,
             grpc_method_type: None,
             grpc_service_path: None,
-            auto_detected_types: false,
             authz_enabled: true,
             pending_authz: HashMap::new(),
-            authz_allowed_count: 0,
-            authz_denied_count: 0,
+            request_verdicts: BatchVerdicts::default(),
+            response_verdicts: BatchVerdicts::default(),
             max_parallel_authz: crate::constants::MAX_PARALLEL_AUTHZ,
+            authz_timeout_ms: crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS,
             fail_open: false,
             deny_on_uninspectable: true,
             descriptor_load_failed: false,
             ext_authz_cluster: String::new(),
-            skip_authz_for_current_request: false,
             cached_request_descriptor: None,
             cached_response_descriptor: None,
             cached_service_method: None,
             cached_http_method: None,
             cached_http_path: None,
             json_buffer: String::new(),
-            authz_request_buffer: Vec::new(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
             authz_header_storage: Vec::new(),
+            authz_headers_request: None,
+            authz_headers_response: None,
             websocket_frame_count: 0,
             is_websocket_connection: false,
             is_websocket_closing: false,

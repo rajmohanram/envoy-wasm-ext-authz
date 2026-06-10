@@ -92,9 +92,8 @@ impl GrpcAuthzFilter {
                 body.len(),
                 String::from_utf8_lossy(&body[..body.len().min(100)])
             );
-            match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(response) => {
-                    let allowed = response["allowed"].as_bool().unwrap_or(false);
+            match Self::parse_authz_verdict(&body) {
+                Ok((allowed, reason)) => {
                     // Single-call path serves gRPC unary AND non-gRPC (REST);
                     // grpc_method_type is set only for gRPC.
                     let proto = if self.grpc_method_type.is_some() {
@@ -116,7 +115,6 @@ impl GrpcAuthzFilter {
                         }
                     } else {
                         crate::metrics::denied(proto);
-                        let reason = response["reason"].as_str().unwrap_or("Forbidden");
                         // Identify the denied request even for non-gRPC traffic (where
                         // there is no service-method) — failure logs must be actionable.
                         let direction = if is_response { "response" } else { "request" };

@@ -55,9 +55,12 @@ pub const MAX_RECURSION_DEPTH: usize = 32;
 // Network: Timeout and Retry Configuration
 // ============================================================================
 
-/// Authorization HTTP call timeout in seconds
-/// Used for all dispatch_http_call to authorization service
-pub const AUTHZ_TIMEOUT_SECS: u64 = 5;
+/// Default per-message authorization HTTP call timeout, in milliseconds.
+/// Used for every authz dispatch (gRPC/REST/WebSocket) unless overridden by the
+/// `authz_timeout_ms` plugin config key. 5000ms preserves the historical 5s
+/// default; production deployments typically want it much lower (e.g. 250–1000ms)
+/// so a single slow WAF verdict does not stall a stream — see `authz_timeout_ms`.
+pub const DEFAULT_AUTHZ_TIMEOUT_MS: u64 = 5000;
 
 /// Default maximum retries for descriptor fetch
 /// Used in config.rs for descriptor loading with exponential backoff
@@ -106,3 +109,13 @@ pub const GRPC_MIN_FRAME_SIZE: usize = GRPC_FRAME_HEADER_SIZE;
 /// Conservative limit to avoid overwhelming authorization service
 /// Tuning: Start with 10, increase to 20-50 based on authz service capacity
 pub const MAX_PARALLEL_AUTHZ: usize = 50;
+
+/// Default per-worker (per WASM VM) cap on TOTAL in-flight authz calls across
+/// all streams (configurable via `max_global_inflight_authz`). Bounds the
+/// multiplicative worst case (streams × MAX_PARALLEL_AUTHZ) that would overrun
+/// the authz cluster's circuit breakers and turn overload into fail-closed
+/// denials of genuine traffic. Soft cap: each stream always gets a batch of at
+/// least 1 per callback so it keeps making progress (see `budget`).
+/// Tuning: cap × Envoy worker count should stay within the authz cluster's
+/// circuit breaker (max_pending_requests / max_requests).
+pub const MAX_GLOBAL_INFLIGHT_AUTHZ: usize = 128;

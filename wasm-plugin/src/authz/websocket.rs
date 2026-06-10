@@ -130,7 +130,11 @@ impl GrpcAuthzFilter {
         );
 
         // Client → Server frames MUST be masked (RFC 6455)
-        let config = ParserConfig::client_to_server();
+        // Cap the frames parsed per callback to the remaining VM-wide in-flight
+        // budget (≥1, so the stream keeps progressing); unparsed bytes stay in
+        // the buffer for the next callback.
+        let mut config = ParserConfig::client_to_server();
+        config.max_frames = crate::budget::effective_batch(self.max_parallel_authz);
         self.authorize_websocket_frames(true, &config)
     }
 
@@ -158,7 +162,10 @@ impl GrpcAuthzFilter {
         );
 
         // Server → Client frames MUST NOT be masked (RFC 6455)
-        let config = ParserConfig::server_to_client();
+        // Cap the frames parsed per callback to the remaining VM-wide in-flight
+        // budget (≥1); unparsed bytes stay in the buffer for the next callback.
+        let mut config = ParserConfig::server_to_client();
+        config.max_frames = crate::budget::effective_batch(self.max_parallel_authz);
         self.authorize_websocket_frames(false, &config)
     }
 
@@ -222,6 +229,11 @@ impl GrpcAuthzFilter {
             frames.len(),
             bytes_consumed
         );
+
+        if frames.len() >= config.max_frames && config.max_frames < self.max_parallel_authz {
+            // The global budget (not the per-stream cap) bounded this batch.
+            crate::metrics::throttled();
+        }
 
         // Update frame counter for all parsed frames
         self.increment_frame_counter(frames.len());
@@ -353,7 +365,7 @@ impl GrpcAuthzFilter {
             authz_headers,
             Some(&frame.payload),
             vec![],
-            std::time::Duration::from_secs(crate::constants::AUTHZ_TIMEOUT_SECS),
+            std::time::Duration::from_millis(self.authz_timeout_ms),
         ) {
             Ok(call_id) => {
                 self.track_pending_frame_authz(call_id, is_request);
@@ -453,7 +465,7 @@ impl GrpcAuthzFilter {
             }
         };
 
-        self.pending_authz.insert(call_id, ctx);
+        self.track_authz_call(call_id, ctx);
     }
 
     /// Handle authorization failure (parse error or dispatch error)
@@ -568,8 +580,8 @@ impl GrpcAuthzFilter {
     ///
     /// Parses JSON response: `{"allowed": true/false, "reason": "..."}`
     ///
-    /// - **Allowed**: Increment `authz_allowed_count`, log debug
-    /// - **Denied**: Increment `authz_denied_count`, send 403 response
+    /// - **Allowed**: Increment the direction's `BatchVerdicts.allowed`, log debug
+    /// - **Denied**: Increment the direction's `BatchVerdicts.denied`, send 403 response
     ///
     /// # Arguments
     ///
@@ -603,14 +615,14 @@ impl GrpcAuthzFilter {
             .unwrap_or(self.fail_open);
 
         if is_allowed {
-            self.authz_allowed_count += 1;
+            self.verdicts_mut(is_response).allowed += 1;
             crate::metrics::allowed(crate::metrics::Proto::Websocket);
             debug!(
                 "[grpc_authz_filter] [WebSocket] {} frame #{} authorized (call_id: {})",
                 direction, frame_index, token_id
             );
         } else {
-            self.authz_denied_count += 1;
+            self.verdicts_mut(is_response).denied += 1;
             crate::metrics::denied(crate::metrics::Proto::Websocket);
             error!(
                 "[grpc_authz_filter] [WebSocket] {} frame #{} DENIED (call_id: {})",

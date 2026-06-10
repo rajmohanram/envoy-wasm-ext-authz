@@ -154,6 +154,12 @@ pub fn parse_websocket_frames_with_config(
         });
 
         offset = frame_end;
+
+        // Per-callback batch cap (in-flight budget): leave the rest unconsumed
+        // so the caller drains only `offset` and re-parses on the next callback.
+        if frames.len() >= config.max_frames {
+            break;
+        }
     }
 
     Ok((frames, offset))
@@ -181,6 +187,23 @@ mod tests {
         assert_eq!(consumed, buf.len());
         assert_eq!(frames[0].payload, b"Hello");
         assert_eq!(frames[1].payload, b"World");
+    }
+
+    #[test]
+    fn max_frames_caps_batch_and_consumed_bytes() {
+        let mut buf = unmasked_text(b"a");
+        let one = buf.len();
+        buf.extend(unmasked_text(b"b"));
+        buf.extend(unmasked_text(b"c"));
+        let mut cfg = ParserConfig::server_to_client();
+        cfg.max_frames = 2;
+        let (frames, consumed) = parse_websocket_frames_with_config(&buf, &cfg).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            consumed,
+            2 * one,
+            "third frame left unconsumed for next callback"
+        );
     }
 
     #[test]

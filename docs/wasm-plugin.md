@@ -64,6 +64,8 @@ struct PluginConfig {
     fail_open: Option<bool>,                   // default true
     deny_on_uninspectable: Option<bool>,       // default true: deny if a message can't be inspected
     max_parallel_authz: Option<usize>,         // in-flight authz cap per stream (default 50)
+    max_global_inflight_authz: Option<usize>,  // in-flight authz cap per Envoy worker, across ALL streams (default 128)
+    authz_timeout_ms: Option<u64>,             // per-message authz call timeout in ms (default 5000; lower in prod, e.g. 250–1000)
     log_level: Option<String>,
 }
 ```
@@ -186,15 +188,19 @@ series):
 | `wasm_authz_dispatch_failed_total` | counter | WAF/authz unreachable |
 | `wasm_authz_uninspectable_denied_total` | counter | denied because the message couldn't be inspected |
 | `wasm_authz_latency_ms` | histogram | per-message authz round-trip (dispatch → verdict) |
+| `wasm_authz_inflight` | gauge | in-flight authz calls in this worker's VM |
+| `wasm_authz_throttled_total` | counter | per-callback batches shrunk by the global in-flight budget (`max_global_inflight_authz`) — the authz path is saturated and backpressure is active |
 
 The per-protocol total is the PromQL sum. The latency histogram is the **outer**
 band that contains the authz-service handler and WAF-call latencies.
 
 ## Failure behavior
 
-- **Descriptor load fails** in fail-open mode → warn and continue in
-  pass-through; in fail-closed mode → all requests are denied until a successful
-  load (logged as CRITICAL).
+- **Descriptor load fails** → retried with exponential backoff (2^attempt
+  seconds, max 8 attempts), whether the failure was the dispatch itself or a bad
+  response (empty body / JSON / base64 / decode). After retries are exhausted:
+  fail-open mode warns and continues in pass-through; fail-closed mode denies
+  all requests until a successful load (logged as CRITICAL).
 - **authz call fails / times out** → counted as `wasm_authz_dispatch_failed_total`
   and governed by the context's `fail_open` flag.
 - **Message can't be inspected** (decode failure, missing descriptor, oversized) →

@@ -15,6 +15,8 @@
 //!   wasm_authz_dispatch_failed_total                 WAF/authz unreachable
 //!   wasm_authz_uninspectable_denied_total            denied (could not inspect) by policy
 //!   wasm_authz_latency_ms (histogram)                per-message authz round-trip
+//!   wasm_authz_inflight (gauge)                      in-flight authz calls (per worker)
+//!   wasm_authz_throttled_total                       batches shrunk by the global in-flight budget
 //!
 //! Metric IDs are defined once per VM (lazily, idempotent — Envoy dedups by name)
 //! and cached. The WASM VM is single-threaded per Envoy worker, so a `thread_local`
@@ -39,6 +41,10 @@ struct Ids {
     dispatch_failed: u32,
     uninspectable_denied: u32,
     latency_ms: u32,
+    // Only read via `inflight()`, which host-side unit tests compile out.
+    #[cfg_attr(test, allow(dead_code))]
+    inflight: u32,
+    throttled: u32,
 }
 
 thread_local! {
@@ -56,6 +62,7 @@ fn ids() -> Ids {
         let counter = |name| hostcalls::define_metric(MetricType::Counter, name).unwrap_or(UNSET);
         let histogram =
             |name| hostcalls::define_metric(MetricType::Histogram, name).unwrap_or(UNSET);
+        let gauge = |name| hostcalls::define_metric(MetricType::Gauge, name).unwrap_or(UNSET);
         // Order matches `Proto as usize`: [grpc, rest, websocket].
         let ids = Ids {
             allowed: [
@@ -71,6 +78,8 @@ fn ids() -> Ids {
             dispatch_failed: counter("wasm_authz_dispatch_failed_total"),
             uninspectable_denied: counter("wasm_authz_uninspectable_denied_total"),
             latency_ms: histogram("wasm_authz_latency_ms"),
+            inflight: gauge("wasm_authz_inflight"),
+            throttled: counter("wasm_authz_throttled_total"),
         };
         cell.set(Some(ids));
         ids
@@ -116,4 +125,23 @@ pub fn latency_ms(ms: u64) {
     if id != UNSET {
         let _ = hostcalls::record_metric(id, ms);
     }
+}
+
+/// Publish the current number of in-flight authz calls in this worker's VM.
+/// (Unused under `cfg(test)`: the budget module's gauge publication is compiled
+/// out for host-side unit tests, which have no proxy-wasm host functions.)
+#[cfg_attr(test, allow(dead_code))]
+#[inline]
+pub fn inflight(now: u64) {
+    let id = ids().inflight;
+    if id != UNSET {
+        let _ = hostcalls::record_metric(id, now);
+    }
+}
+
+/// A per-callback batch was shrunk by the global in-flight budget — the WAF/
+/// authz path is saturated and the filter is applying backpressure.
+#[inline]
+pub fn throttled() {
+    inc(ids().throttled);
 }
