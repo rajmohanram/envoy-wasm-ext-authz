@@ -272,7 +272,7 @@ func (c *Client) do(r *http.Request) (int, error) {
 	c.inflight.Add(1)
 	defer c.inflight.Add(-1)
 
-	resp, err := c.httpClient.Do(out)
+	resp, err := c.httpClient.Do(out) //nolint:gosec // G704: destination host is the fixed configured WAF_URL, not attacker-controlled
 	if err != nil {
 		return 0, fmt.Errorf("waf: call failed: %w", err)
 	}

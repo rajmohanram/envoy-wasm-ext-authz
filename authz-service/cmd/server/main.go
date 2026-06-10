@@ -11,7 +11,7 @@ import (
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/middleware"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/waf"
 	"net/http"
-	_ "net/http/pprof" // registers /debug/pprof on its own listener (opt-in via PPROF_ADDR)
+	_ "net/http/pprof" //nolint:gosec // G108: pprof is opt-in via PPROF_ADDR and binds localhost only (registers /debug/pprof)
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -91,7 +91,7 @@ func main() {
 			MaxConcurrency: cfg.WAFMaxConcurrency,
 			Breaker: waf.BreakerConfig{
 				Enabled:     cfg.WAFBreakerEnabled,
-				MaxFailures: uint32(cfg.WAFBreakerFailures),
+				MaxFailures: uint32(cfg.WAFBreakerFailures), //nolint:gosec // G115: small positive config value (WAF_BREAKER_FAILURES)
 				OpenTimeout: time.Duration(cfg.WAFBreakerOpenSecs) * time.Second,
 			},
 		}, log)
@@ -179,9 +179,10 @@ func main() {
 		log.Info("Middleware enabled: panic-recovery (body-limit disabled)")
 	}
 
-	// Get TLS configuration from environment variables
-	certFile := os.Getenv("TLS_CERT_FILE")
-	keyFile := os.Getenv("TLS_KEY_FILE")
+	// TLS configuration (from config: TLS_CERT_FILE / TLS_KEY_FILE). The port
+	// default already tracks this mode: 8443 with TLS, 8080 for plaintext h2c.
+	certFile := cfg.TLSCertFile
+	keyFile := cfg.TLSKeyFile
 
 	// Setup primary HTTP server (port 8443 - main authorization)
 	server := createHTTPServer(":"+cfg.Port, handler, cfg)
@@ -214,7 +215,15 @@ func main() {
 			log.Info("TLS enabled with HTTP/2 support (cert: %s, key: %s)", certFile, keyFile)
 			err = server.ListenAndServeTLS(certFile, keyFile)
 		} else {
-			log.Info("Running without TLS (plain HTTP/1.1)")
+			// h2c: Envoy's authz_cluster speaks prior-knowledge HTTP/2 over
+			// plaintext loopback; without UnencryptedHTTP2 the stdlib would
+			// silently downgrade this hop to HTTP/1.1. HTTP/1.1 stays enabled
+			// for the container healthcheck (wget /health/live).
+			var protocols http.Protocols
+			protocols.SetHTTP1(true)
+			protocols.SetUnencryptedHTTP2(true)
+			server.Protocols = &protocols
+			log.Info("Running without TLS (h2c: plaintext HTTP/2 + HTTP/1.1)")
 			err = server.ListenAndServe()
 		}
 

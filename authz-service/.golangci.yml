@@ -1,8 +1,25 @@
 version: "2"
 
+run:
+  timeout: 5m
+
 linters:
   default: none
   enable:
     - errcheck
     - govet
     - staticcheck
+    # Security + correctness (added for the native security stack).
+    - gosec      # SAST: hardcoded creds, weak crypto, unsafe TLS, injection, etc.
+    - bodyclose  # HTTP response bodies must be closed (this service proxies HTTP)
+    - noctx      # outbound HTTP requests should carry a context
+    - misspell   # spelling mistakes in comments/strings
+    - unconvert  # redundant type conversions
+  exclusions:
+    rules:
+      # Test code legitimately uses fixed inputs, no-context requests, and the
+      # like — gosec/noctx findings there are noise, not real risk.
+      - path: _test\.go
+        linters:
+          - gosec
+          - noctx
