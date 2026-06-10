@@ -152,15 +152,13 @@ Located at: `authz-service/.golangci.yml`
 **Enabled Linters:**
 
 - errcheck (unchecked errors)
-- gosimple (code simplification)
 - govet (go vet checks)
 - staticcheck (static analysis)
-- gosec (security issues)
-- revive (golint replacement)
-- gocritic (opinionated checks)
-- misspell (spelling)
+- gosec (security issues — SAST)
 - bodyclose (HTTP body leaks)
-- And more...
+- noctx (HTTP requests without context)
+- misspell (spelling)
+- unconvert (redundant conversions)
 
 ## Local Development
 
@@ -290,6 +288,6 @@ Optional for external services:
 - [ ] Add integration tests
 - [ ] Add E2E tests with Envoy
 - [ ] Add performance benchmarks
-- [ ] Add security scanning (Snyk, Trivy)
+- [x] Add security scanning — gosec, govulncheck, OSV-Scanner, Trivy, cargo-deny, CodeQL (Go + Rust); see `security.yml` and `codeql.yml`
 - [ ] Add automated changelog generation
 - [ ] Add deployment workflows (staging/production)

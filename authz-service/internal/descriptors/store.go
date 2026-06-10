@@ -45,7 +45,7 @@ func (s *Store) LoadFromFile(name, filePath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	data, err := os.ReadFile(filePath)
+	data, err := os.ReadFile(filePath) //nolint:gosec // G304: descriptor path is operator-supplied (DESCRIPTOR_FILE), not user input
 	if err != nil {
 		return err
 	}

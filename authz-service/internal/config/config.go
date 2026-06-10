@@ -2,7 +2,9 @@
 // Configuration is loaded from environment variables with sensible production defaults.
 //
 // Environment Variables:
-//   - PORT: Main authorization server port - default: "8443"
+//   - PORT: Main authorization server port - default: "8443" with TLS, "8080" without
+//   - TLS_CERT_FILE: TLS certificate path; TLS is enabled only when both cert and key are set
+//   - TLS_KEY_FILE: TLS private key path
 //   - LOG_LEVEL: Logging level (debug, info, warn, error) - default: "info"
 //   - READ_TIMEOUT: HTTP read timeout in seconds - default: 10
 //   - WRITE_TIMEOUT: HTTP write timeout in seconds - default: 10
@@ -31,7 +33,9 @@ import (
 // Config holds all service configuration settings.
 // All fields are loaded from environment variables with sensible defaults.
 type Config struct {
-	Port            string // Main authorization server port (default: "8443")
+	Port            string // Main authorization server port (default: "8443" with TLS, "8080" without)
+	TLSCertFile     string // TLS certificate path; empty disables TLS
+	TLSKeyFile      string // TLS private key path; empty disables TLS
 	LogLevel        string // Logging level: debug, info, warn, error
 	ReadTimeout     int    // HTTP server read timeout in seconds
 	WriteTimeout    int    // HTTP server write timeout in seconds
@@ -49,10 +53,10 @@ type Config struct {
 	WAFTimeout       int    // WAF request timeout in seconds
 	WAFTLSSkipVerify bool   // Skip TLS certificate verification (insecure, dev only)
 	// WAF Resilience Settings
-	WAFMaxConcurrency  int64 // Max in-flight WAF calls (0 = unbounded)
-	WAFBreakerEnabled  bool  // Enable the WAF circuit breaker
-	WAFBreakerFailures int   // Consecutive failures before the breaker opens
-	WAFBreakerOpenSecs int   // Seconds the breaker stays open before probing
+	WAFMaxConcurrency  int64  // Max in-flight WAF calls (0 = unbounded)
+	WAFBreakerEnabled  bool   // Enable the WAF circuit breaker
+	WAFBreakerFailures uint32 // Consecutive failures before the breaker opens
+	WAFBreakerOpenSecs int    // Seconds the breaker stays open before probing
 }
 
 // Load reads configuration from environment variables and returns a Config instance
@@ -61,8 +65,20 @@ type Config struct {
 // This function never fails - invalid or missing environment variables fall back to
 // sensible defaults to ensure the service can always start.
 func Load() *Config {
+	certFile := utils.GetString("TLS_CERT_FILE", "")
+	keyFile := utils.GetString("TLS_KEY_FILE", "")
+
+	// Port default tracks the serving mode so 8443 keeps its "TLS port"
+	// meaning: 8443 for TLS, 8080 for plaintext h2c. Explicit PORT wins.
+	defaultPort := "8080"
+	if certFile != "" && keyFile != "" {
+		defaultPort = "8443"
+	}
+
 	return &Config{
-		Port:            utils.GetString("PORT", "8443"), // Main authorization port
+		Port:            utils.GetString("PORT", defaultPort), // Main authorization port
+		TLSCertFile:     certFile,
+		TLSKeyFile:      keyFile,
 		LogLevel:        strings.ToLower(utils.GetString("LOG_LEVEL", "info")),
 		ReadTimeout:     utils.GetInt("READ_TIMEOUT", 10),     // 10 seconds
 		WriteTimeout:    utils.GetInt("WRITE_TIMEOUT", 10),    // 10 seconds
@@ -83,7 +99,7 @@ func Load() *Config {
 		// WAF Resilience
 		WAFMaxConcurrency:  int64(utils.GetInt("WAF_MAX_CONCURRENCY", 0)), // Default: 0 (unbounded)
 		WAFBreakerEnabled:  utils.GetBool("WAF_BREAKER_ENABLED", true),    // Default: enabled
-		WAFBreakerFailures: utils.GetInt("WAF_BREAKER_FAILURES", 5),
+		WAFBreakerFailures: utils.GetUint32("WAF_BREAKER_FAILURES", 5),
 		WAFBreakerOpenSecs: utils.GetInt("WAF_BREAKER_OPEN_SECS", 5),
 	}
 }
