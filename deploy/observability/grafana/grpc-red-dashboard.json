@@ -1,0 +1,911 @@
+{
+  "title": "Envoy \u2014 gRPC (RED, per service/method)",
+  "uid": "envoy-grpc-red",
+  "tags": [
+    "envoy",
+    "grpc",
+    "red"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "",
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Data source",
+        "current": {},
+        "hide": 0,
+        "refresh": 1
+      },
+      {
+        "name": "node",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(envoy_server_live, instance)",
+          "refId": "node"
+        },
+        "definition": "label_values(envoy_server_live, instance)",
+        "label": "Node",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2,
+        "sort": 1
+      },
+      {
+        "name": "grpc_service",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(envoy_cluster_grpc_total, envoy_grpc_bridge_service)",
+          "refId": "svc"
+        },
+        "definition": "label_values(envoy_cluster_grpc_total, envoy_grpc_bridge_service)",
+        "label": "gRPC service",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2,
+        "sort": 1
+      },
+      {
+        "name": "grpc_method",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\"}, envoy_grpc_bridge_method)",
+          "refId": "mth"
+        },
+        "definition": "label_values(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\"}, envoy_grpc_bridge_method)",
+        "label": "gRPC method",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2,
+        "sort": 1
+      }
+    ]
+  },
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "gRPC golden signals",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "gRPC RPS",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Failure rate",
+      "description": "grpc-status != OK / total",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "100 * sum(rate(envoy_cluster_grpc_failure{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])) / clamp_min(sum(rate(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])),1)",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "p99 upstream latency",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 250
+              },
+              {
+                "color": "red",
+                "value": 1000
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(envoy_cluster_grpc_upstream_rq_time_bucket{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])))",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Messages/s (req+resp)",
+      "description": "gRPC frames in+out \u2248 the per-message authz call volume the WASM filter dispatches",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(envoy_cluster_grpc_request_message_count{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])) + sum(rate(envoy_cluster_grpc_response_message_count{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Rate",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "RPS by service / method",
+          "description": "Per-method request rate (unary + every streaming kind)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 6,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+              "legendFormat": "{{envoy_grpc_bridge_service}}/{{envoy_grpc_bridge_method}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 7,
+          "type": "timeseries",
+          "title": "Success vs failure rate",
+          "description": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 6,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 15,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "calcs": []
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum(rate(envoy_cluster_grpc_success{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+              "legendFormat": "success (OK)",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum(rate(envoy_cluster_grpc_failure{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+              "legendFormat": "failure (non-OK)",
+              "refId": "B"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "Errors",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 9,
+          "type": "timeseries",
+          "title": "Failure rate by method",
+          "description": "grpc-status != 0 (Unavailable, DeadlineExceeded, Internal, ...)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 7,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_failure{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+              "legendFormat": "{{envoy_grpc_bridge_service}}/{{envoy_grpc_bridge_method}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Failure % by method",
+          "description": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 7,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "100 * sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_failure{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])) / clamp_min(sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])),1)",
+              "legendFormat": "{{envoy_grpc_bridge_service}}/{{envoy_grpc_bridge_method}}",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Duration  (latency)",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 12,
+          "type": "timeseries",
+          "title": "Upstream latency (p50/p90/p99)",
+          "description": "Per-method upstream request time (needs enable_upstream_stats: true \u2014 it's set)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 8,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "calcs": []
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "histogram_quantile(0.50, sum by (le)(rate(envoy_cluster_grpc_upstream_rq_time_bucket{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])))",
+              "legendFormat": "p50",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "histogram_quantile(0.90, sum by (le)(rate(envoy_cluster_grpc_upstream_rq_time_bucket{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])))",
+              "legendFormat": "p90",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "histogram_quantile(0.99, sum by (le)(rate(envoy_cluster_grpc_upstream_rq_time_bucket{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])))",
+              "legendFormat": "p99",
+              "refId": "C"
+            }
+          ]
+        },
+        {
+          "id": 13,
+          "type": "timeseries",
+          "title": "p99 latency by method",
+          "description": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 8,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "histogram_quantile(0.99, sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method, le)(rate(envoy_cluster_grpc_upstream_rq_time_bucket{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])))",
+              "legendFormat": "{{envoy_grpc_bridge_service}}/{{envoy_grpc_bridge_method}}",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "row",
+      "title": "Streaming & messages",
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 15,
+          "type": "timeseries",
+          "title": "Message throughput (req vs resp)",
+          "description": "Each frame = one authz subrequest. Cross-check against wasm_authz_* on the WASM board",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 9,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "calcs": []
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum(rate(envoy_cluster_grpc_request_message_count{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+              "legendFormat": "request msgs/s",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum(rate(envoy_cluster_grpc_response_message_count{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval]))",
+              "legendFormat": "response msgs/s",
+              "refId": "B"
+            }
+          ]
+        },
+        {
+          "id": 16,
+          "type": "timeseries",
+          "title": "Messages per RPC (streaming fan-out)",
+          "description": "~1 = unary; >>1 = streaming. Shows which methods stream and how heavily",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 9,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "stacking": {
+                  "mode": "none"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ]
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_request_message_count{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])) / clamp_min(sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])),1)",
+              "legendFormat": "{{envoy_grpc_bridge_service}}/{{envoy_grpc_bridge_method}} req/RPC",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_response_message_count{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])) / clamp_min(sum by (envoy_grpc_bridge_service,envoy_grpc_bridge_method)(rate(envoy_cluster_grpc_total{envoy_grpc_bridge_service=~\"$grpc_service\",envoy_grpc_bridge_method=~\"$grpc_method\",instance=~\"$node\"}[$__rate_interval])),1)",
+              "legendFormat": "{{envoy_grpc_bridge_service}}/{{envoy_grpc_bridge_method}} resp/RPC",
+              "refId": "B"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

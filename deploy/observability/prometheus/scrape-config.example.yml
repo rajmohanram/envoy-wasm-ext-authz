@@ -1,16 +1,111 @@
-# Example Prometheus scrape job for authz-service.
+# Prometheus scrape config for the envoy-wasm-ext-authz edge (2-node deployment).
 #
-# The service exposes Prometheus metrics at GET /metrics when ENABLE_METRICS=true
-# (enabled by default). Metrics are served on a dedicated plain-HTTP listener on
-# METRICS_PORT (default 9090) — separate from the main authz port and never over
-# TLS. Merge this into your prometheus.yml `scrape_configs:`.
+# Endpoints (all plain HTTP, no TLS, no auth — see the security note at the end):
+#   Envoy  /stats/prometheus  :9901   (dedicated stats listener → proxies admin)
+#   authz  /metrics           :9902   (METRICS_PORT, dedicated plain-HTTP listener)
+#   cAdvisor /metrics         :8080   (OPTIONAL — powers the CPU/mem-by-container panel)
+#
+# Replace the node IPs with your two edge VMs. The instance relabel rewrites
+# `<ip>:<port>` → `<ip>` so the Grafana `$node` variable is clean and the Envoy
+# and authz jobs share the same per-node `instance` label.
+#
+# Merge the `scrape_configs:` below into your prometheus.yml. The `global:` block
+# is shown for reference — keep your own if you already have one.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+# Load the companion alert rules (overview signals) in the same dir.
+rule_files:
+  - alerts.yml
 
 scrape_configs:
+  # ── Envoy proxy stats ────────────────────────────────────────────────────
+  - job_name: envoy
+    metrics_path: /stats/prometheus
+    scheme: http
+    static_configs:
+      - targets:
+          - "10.81.17.106:9901"
+          - "10.81.17.107:9901"
+        labels:
+          cluster: edge-proxy
+          env: prod
+    relabel_configs:
+      # <ip>:<port> -> <ip>  (clean $node; aligns with the authz job per node)
+      - source_labels: [__address__]
+        regex: "([^:]+):\\d+"
+        target_label: instance
+        replacement: "${1}"
+    # OPTIONAL cardinality control: Envoy + grpc_stats(stats_for_all_methods)
+    # can emit a lot of per-method histogram series. Uncomment to drop the
+    # heaviest if your TSDB feels it (the RED dashboard does not need them):
+    # metric_relabel_configs:
+    #   - source_labels: [__name__]
+    #     regex: "envoy_cluster_grpc_.*"
+    #     action: drop
+
+  # ── authz-service decision/WAF metrics ───────────────────────────────────
   - job_name: authz-service
     metrics_path: /metrics
     scheme: http
     static_configs:
       - targets:
-          - "authz-service:9090"
+          - "10.81.17.106:9902"
+          - "10.81.17.107:9902"
         labels:
           service: authz-service
+          cluster: edge-proxy
+          env: prod
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "([^:]+):\\d+"
+        target_label: instance
+        replacement: "${1}"
+
+  # ── node_exporter — HOST: CPU(incl. softirq) / mem / NIC / conntrack / FDs / TCP ──
+  # Powers the host-saturation panels and ties back to the sysctl/conntrack tuning.
+  - job_name: node
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - "10.81.17.106:9100"
+          - "10.81.17.107:9100"
+        labels:
+          cluster: edge-proxy
+          env: prod
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "([^:]+):\\d+"
+        target_label: instance
+        replacement: "${1}"
+
+  # ── cAdvisor — per-CONTAINER CPU/mem + CFS throttle (the p99-tail signal under
+  #    the hard cpus: caps). Host-net containers: CPU/mem/throttle work; IGNORE
+  #    its container_network_* (shares host netns — use node_exporter for NIC). ──
+  - job_name: cadvisor
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - "10.81.17.106:8080"
+          - "10.81.17.107:8080"
+        labels:
+          cluster: edge-proxy
+          env: prod
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "([^:]+):\\d+"
+        target_label: instance
+        replacement: "${1}"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SECURITY: :9901 and :9902 serve metrics over plain HTTP with no auth, bound to
+# 0.0.0.0 on the host (host networking, ufw disabled on these VMs). Restrict them
+# to the Prometheus host at the network / cloud security-group layer, or front
+# them with an authenticating reverse proxy. The Envoy ADMIN API stays on
+# 127.0.0.1:9903 and is NOT exposed — only /stats/prometheus is reachable via :9901.
+# ─────────────────────────────────────────────────────────────────────────────
