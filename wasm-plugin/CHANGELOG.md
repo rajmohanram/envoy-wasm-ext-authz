@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.4.2...wasm-plugin-v0.5.0) (2026-06-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **wasm-plugin:** the per-protocol metric series are renamed. Old wasm_authz_(allowed|denied)_{grpc,rest,websocket}_total are replaced by the 7-class names above. External dashboards/alerts must migrate; the in-repo dashboard is already updated. Metrics-only change — no header/ body/verdict/on-wire behavior is altered.
+
+### Features
+
+* **wasm-plugin:** per-class traffic metrics, mode gauges, grand totals ([#52](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/52)) ([5ce435a](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/5ce435a0f5dcd6fdcb3d1e9cfbb9fb4a76e4bb09))
+
 ## [0.4.2](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.4.1...wasm-plugin-v0.4.2) (2026-06-10)
 
 
