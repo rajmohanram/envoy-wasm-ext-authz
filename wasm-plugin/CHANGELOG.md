@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.3.1...wasm-plugin-v0.4.0) (2026-06-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **wasm-plugin:** x-waf-inspection no longer bypasses authorization in the filter (deployments must rely on Envoy routing for loop-prevention), and REST responses are no longer size-denied. New optional config key max_global_inflight_authz.
+
+### Features
+
+* **wasm-plugin:** scale-hardening — correctness, in-flight budget, performance ([#46](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/46)) ([047519b](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/047519b418cbb2681e8f318cd015174f35c51f89))
+
 ## [0.3.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.3.0...wasm-plugin-v0.3.1) (2026-06-10)
 
 
