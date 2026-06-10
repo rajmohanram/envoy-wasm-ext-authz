@@ -39,6 +39,22 @@ func GetInt(key string, defaultVal int) int {
 	return defaultVal
 }
 
+// GetUint32 reads a uint32 environment variable with a default fallback value.
+// Returns the parsed uint32 if the environment variable is set and valid,
+// otherwise returns the default value.
+//
+// Invalid integers (including negative values, overflow, non-numeric strings)
+// are treated as unset and return the default. Parsing into uint32 directly
+// avoids an unchecked int->uint32 narrowing conversion at the call site.
+func GetUint32(key string, defaultVal uint32) uint32 {
+	if val := os.Getenv(key); val != "" {
+		if i, err := strconv.ParseUint(val, 10, 32); err == nil {
+			return uint32(i)
+		}
+	}
+	return defaultVal
+}
+
 // GetBool reads a boolean environment variable with a default fallback value.
 // Returns the parsed boolean if the environment variable is set and valid,
 // otherwise returns the default value.

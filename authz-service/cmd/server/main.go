@@ -10,7 +10,6 @@ import (
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/metrics"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/middleware"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/waf"
-	"math"
 	"net/http"
 	_ "net/http/pprof" //nolint:gosec // G108: pprof is opt-in via PPROF_ADDR and binds localhost only (registers /debug/pprof)
 	"os"
@@ -85,17 +84,6 @@ func main() {
 	// Initialize WAF client if enabled
 	var wafClient *waf.Client
 	if cfg.WAFEnabled {
-		// WAF_BREAKER_FAILURES is operator-supplied; bound it to the uint32 range
-		// so the narrowing conversion is well-defined regardless of platform int
-		// width (CodeQL go/incorrect-integer-conversion, gosec G115).
-		var maxFailures uint32
-		if f := cfg.WAFBreakerFailures; f > 0 {
-			if f > math.MaxUint32 {
-				maxFailures = math.MaxUint32
-			} else {
-				maxFailures = uint32(f)
-			}
-		}
 		wafClient = waf.NewClient(waf.Config{
 			URL:            cfg.WAFURL,
 			Timeout:        time.Duration(cfg.WAFTimeout) * time.Second,
@@ -103,7 +91,7 @@ func main() {
 			MaxConcurrency: cfg.WAFMaxConcurrency,
 			Breaker: waf.BreakerConfig{
 				Enabled:     cfg.WAFBreakerEnabled,
-				MaxFailures: maxFailures,
+				MaxFailures: cfg.WAFBreakerFailures,
 				OpenTimeout: time.Duration(cfg.WAFBreakerOpenSecs) * time.Second,
 			},
 		}, log)

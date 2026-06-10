@@ -53,10 +53,10 @@ type Config struct {
 	WAFTimeout       int    // WAF request timeout in seconds
 	WAFTLSSkipVerify bool   // Skip TLS certificate verification (insecure, dev only)
 	// WAF Resilience Settings
-	WAFMaxConcurrency  int64 // Max in-flight WAF calls (0 = unbounded)
-	WAFBreakerEnabled  bool  // Enable the WAF circuit breaker
-	WAFBreakerFailures int   // Consecutive failures before the breaker opens
-	WAFBreakerOpenSecs int   // Seconds the breaker stays open before probing
+	WAFMaxConcurrency  int64  // Max in-flight WAF calls (0 = unbounded)
+	WAFBreakerEnabled  bool   // Enable the WAF circuit breaker
+	WAFBreakerFailures uint32 // Consecutive failures before the breaker opens
+	WAFBreakerOpenSecs int    // Seconds the breaker stays open before probing
 }
 
 // Load reads configuration from environment variables and returns a Config instance
@@ -99,7 +99,7 @@ func Load() *Config {
 		// WAF Resilience
 		WAFMaxConcurrency:  int64(utils.GetInt("WAF_MAX_CONCURRENCY", 0)), // Default: 0 (unbounded)
 		WAFBreakerEnabled:  utils.GetBool("WAF_BREAKER_ENABLED", true),    // Default: enabled
-		WAFBreakerFailures: utils.GetInt("WAF_BREAKER_FAILURES", 5),
+		WAFBreakerFailures: utils.GetUint32("WAF_BREAKER_FAILURES", 5),
 		WAFBreakerOpenSecs: utils.GetInt("WAF_BREAKER_OPEN_SECS", 5),
 	}
 }
