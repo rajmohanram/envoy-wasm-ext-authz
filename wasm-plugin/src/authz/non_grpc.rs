@@ -28,8 +28,10 @@
 //! The request/response body is sent AS-IS (raw bytes) with original Content-Type,
 //! allowing WAF to inspect without decoding overhead.
 
+use crate::constants::LOG_SAMPLE_EVERY;
 use crate::types::GrpcAuthzFilter;
-use log::{debug, error, warn};
+use crate::{error_sampled, warn_sampled};
+use log::debug;
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::*;
 
@@ -279,13 +281,15 @@ impl GrpcAuthzFilter {
             Err(e) => {
                 crate::metrics::dispatch_failed();
                 if self.fail_open {
-                    warn!(
+                    warn_sampled!(
+                        LOG_SAMPLE_EVERY,
                         "[grpc_authz_filter] Failed to dispatch non-gRPC request authz: {:?}. Allowing (fail-open)",
                         e
                     );
                     Action::Continue
                 } else {
-                    error!(
+                    error_sampled!(
+                        LOG_SAMPLE_EVERY,
                         "[grpc_authz_filter] Failed to dispatch non-gRPC request authz: {:?}. Denying (fail-closed)",
                         e
                     );
@@ -406,13 +410,15 @@ impl GrpcAuthzFilter {
             Err(e) => {
                 crate::metrics::dispatch_failed();
                 if self.fail_open {
-                    warn!(
+                    warn_sampled!(
+                        LOG_SAMPLE_EVERY,
                         "[grpc_authz_filter] Failed to dispatch non-gRPC response authz: {:?}. Allowing (fail-open)",
                         e
                     );
                     Action::Continue
                 } else {
-                    error!(
+                    error_sampled!(
+                        LOG_SAMPLE_EVERY,
                         "[grpc_authz_filter] Failed to dispatch non-gRPC response authz: {:?}. Denying (fail-closed)",
                         e
                     );

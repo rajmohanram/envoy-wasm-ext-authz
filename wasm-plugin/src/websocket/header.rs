@@ -4,7 +4,8 @@
 
 use super::config::{ParseError, ParserConfig};
 use super::frame::WebSocketOpCode;
-use log::warn;
+use crate::constants::LOG_SAMPLE_EVERY;
+use crate::warn_sampled;
 
 /// Parsed frame header information
 pub struct FrameInfo {
@@ -54,9 +55,12 @@ pub fn parse_frame_header(
 
     // RFC 6455 Section 5.2: Reserved bits must be 0 unless extension negotiated
     if config.enforce_reserved_bits && (rsv1 || rsv2 || rsv3) {
-        warn!(
+        warn_sampled!(
+            LOG_SAMPLE_EVERY,
             "[websocket] Reserved bits set (RSV1={}, RSV2={}, RSV3={}) without extension",
-            rsv1, rsv2, rsv3
+            rsv1,
+            rsv2,
+            rsv3
         );
         return Err(ParseError::ReservedBitsSet);
     }
@@ -65,7 +69,11 @@ pub fn parse_frame_header(
     let opcode = match WebSocketOpCode::from_u8(opcode_value) {
         Some(op) => op,
         None => {
-            warn!("[websocket] Invalid opcode: 0x{:02X}", opcode_value);
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
+                "[websocket] Invalid opcode: 0x{:02X}",
+                opcode_value
+            );
             return Err(ParseError::InvalidOpCode(opcode_value));
         }
     };
@@ -86,9 +94,11 @@ pub fn parse_frame_header(
     // total-frame-size computation (wasm32 is 32-bit), wrap to a small value,
     // bypass the max_frame_size check below, and panic on the later payload slice.
     if payload_length > config.max_frame_size {
-        warn!(
+        warn_sampled!(
+            LOG_SAMPLE_EVERY,
             "[websocket] Payload length {} exceeds maximum {} bytes",
-            payload_length, config.max_frame_size
+            payload_length,
+            config.max_frame_size
         );
         return Err(ParseError::FrameTooLarge);
     }
@@ -102,9 +112,11 @@ pub fn parse_frame_header(
         .saturating_add(if masked { 4 } else { 0 })
         .saturating_add(payload_length);
     if total_frame_size > config.max_frame_size {
-        warn!(
+        warn_sampled!(
+            LOG_SAMPLE_EVERY,
             "[websocket] Frame size {} exceeds maximum {} bytes",
-            total_frame_size, config.max_frame_size
+            total_frame_size,
+            config.max_frame_size
         );
         return Err(ParseError::FrameTooLarge);
     }
@@ -176,11 +188,17 @@ fn parse_payload_length(
 /// Server-to-client frames MUST NOT be masked.
 fn validate_masking(masked: bool, config: &ParserConfig) -> Result<(), ParseError> {
     if config.expect_masked && !masked {
-        warn!("[websocket] Client-to-server frame is not masked (violation of RFC 6455)");
+        warn_sampled!(
+            LOG_SAMPLE_EVERY,
+            "[websocket] Client-to-server frame is not masked (violation of RFC 6455)"
+        );
         return Err(ParseError::UnmaskedClientFrame);
     }
     if !config.expect_masked && masked {
-        warn!("[websocket] Server-to-client frame is masked (violation of RFC 6455)");
+        warn_sampled!(
+            LOG_SAMPLE_EVERY,
+            "[websocket] Server-to-client frame is masked (violation of RFC 6455)"
+        );
         return Err(ParseError::MaskedServerFrame);
     }
     Ok(())
@@ -204,12 +222,16 @@ fn validate_control_frame(
     if is_control {
         // Control frames MUST have FIN=1
         if !fin {
-            warn!("[websocket] Control frame with FIN=0 (fragmented control frame)");
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
+                "[websocket] Control frame with FIN=0 (fragmented control frame)"
+            );
             return Err(ParseError::FragmentedControlFrame);
         }
         // Control frames MUST have payload length <= 125 bytes
         if payload_length > 125 {
-            warn!(
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[websocket] Control frame payload too large: {} bytes (max 125)",
                 payload_length
             );

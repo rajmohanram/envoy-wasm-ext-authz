@@ -75,6 +75,26 @@ parsed into `PluginConfig` (`wasm-plugin/src/config.rs`).
 | `deny_on_uninspectable`   | `true`          | When a message can't be inspected (decode failure, unresolved descriptor, compressed frame): `true` denies it (fail-closed), `false` allows it through. |
 | `log_level`               | `info`          | `trace` \| `debug` \| `info` \| `warn`/`warning` \| `error` \| `critical`.                                                                          |
 
+### Production logging
+
+Run both components at their defaults in production: `LOG_LEVEL=info` +
+`ACCESS_LOG=deny` on the authz-service, `"log_level": "info"` on the plugin.
+At `info` the consoles carry only significant events — startup/config, denials
+(`AUTHZ DENY`), circuit-breaker transitions, and degraded-mode signals. All
+healthy per-request detail (HTTP annotations, frame/body state, allow verdicts,
+upstream gRPC error trailers) is at `debug` and costs nothing when disabled.
+
+Plugin logs that fire **once per message or frame on a degraded path** — the
+fail-open "Allowing" / fail-closed "Denying" lines during an authz outage, and
+RFC 6455 violation warnings from a misbehaving WebSocket client — are
+**sampled** so a sustained outage cannot flood the console at production RPS:
+the 1st occurrence and every 100th (per call site, per worker) are logged at
+their real severity with an `(occurrence #N, sampled 1/100)` suffix; the
+suppressed occurrences are still emitted at `debug`. Metrics
+(`wasm_authz_dispatch_failed_total`, allow/deny counters) count every event
+regardless of sampling. The rate is the compile-time `LOG_SAMPLE_EVERY`
+constant in `wasm-plugin/src/constants.rs`.
+
 ### Validation rules (enforced in `on_configure`)
 
 An invalid combination returns `false`, which **stops the Envoy filter**:

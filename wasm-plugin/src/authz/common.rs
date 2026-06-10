@@ -6,9 +6,10 @@
 //! - JSON validation
 //! - Size validation
 
-use crate::constants::MAX_AUTHZ_REQUEST_SIZE;
+use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_REQUEST_SIZE};
 use crate::types::{AuthzContext, GrpcAuthzFilter};
-use log::{debug, error, info, warn};
+use crate::{error_sampled, warn_sampled};
+use log::{debug, error};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::*;
 
@@ -470,16 +471,20 @@ impl GrpcAuthzFilter {
     ) -> Action {
         if self.fail_open {
             // Fail-open: log warning and allow
-            warn!(
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] {} in {} message. Allowing (fail-open)",
-                error_type, direction
+                error_type,
+                direction
             );
             Action::Continue
         } else {
             // Fail-closed: log error, send response, and pause
-            error!(
+            error_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] {} in {} message. Denying (fail-closed)",
-                error_type, direction
+                error_type,
+                direction
             );
 
             if is_response_authz {
@@ -527,7 +532,8 @@ impl GrpcAuthzFilter {
     /// pass-through for un-inspectable messages.
     pub(crate) fn deny_uninspectable(&mut self, reason: &str) -> Action {
         if !self.deny_on_uninspectable || self.fail_open {
-            warn!(
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] Allowing uninspectable message ({}) — deny_on_uninspectable={}, fail_open={}",
                 reason, self.deny_on_uninspectable, self.fail_open
             );
@@ -615,14 +621,18 @@ impl GrpcAuthzFilter {
         crate::metrics::dispatch_failed();
         // Log the actual error for debugging
         if self.fail_open {
-            info!(
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] {} authz call failed: {:?}. Allowing (fail-open)",
-                direction, e
+                direction,
+                e
             );
         } else {
-            error!(
+            error_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] {} authz service unavailable: {:?}. Denying (fail-closed)",
-                direction, e
+                direction,
+                e
             );
         }
 

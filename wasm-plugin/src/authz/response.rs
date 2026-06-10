@@ -6,9 +6,10 @@
 //! Note: Response message authorization now uses parallel mode exclusively.
 //! This module only handles callbacks for single-message request authorization.
 
-use crate::constants::MAX_AUTHZ_RESPONSE_SIZE;
+use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_RESPONSE_SIZE};
 use crate::types::GrpcAuthzFilter;
-use log::{debug, error, info, warn};
+use crate::{error_sampled, warn_sampled};
+use log::{debug, warn};
 use proxy_wasm::traits::{Context, HttpContext};
 
 impl GrpcAuthzFilter {
@@ -61,7 +62,10 @@ impl GrpcAuthzFilter {
         // Security: Validate response size to prevent DOS
         if body_size > MAX_AUTHZ_RESPONSE_SIZE {
             if self.fail_open {
-                warn!("[grpc_authz_filter] Authz response too large. Allowing (fail-open)");
+                warn_sampled!(
+                    LOG_SAMPLE_EVERY,
+                    "[grpc_authz_filter] Authz response too large. Allowing (fail-open)"
+                );
                 // Resume the correct context based on is_response parameter
                 if is_response {
                     self.resume_http_response();
@@ -70,7 +74,10 @@ impl GrpcAuthzFilter {
                 }
                 return;
             } else {
-                error!("[grpc_authz_filter] Authz response too large. Denying (fail-closed)");
+                error_sampled!(
+                    LOG_SAMPLE_EVERY,
+                    "[grpc_authz_filter] Authz response too large. Denying (fail-closed)"
+                );
                 self.send_http_response(
                     403,
                     vec![
@@ -134,7 +141,8 @@ impl GrpcAuthzFilter {
                 }
                 Err(e) => {
                     if self.fail_open {
-                        info!(
+                        warn_sampled!(
+                            LOG_SAMPLE_EVERY,
                             "[grpc_authz_filter] Failed to parse authz response: {}. Allowing (fail-open)",
                             e
                         );
@@ -145,7 +153,8 @@ impl GrpcAuthzFilter {
                             self.resume_http_request();
                         }
                     } else {
-                        error!(
+                        error_sampled!(
+                            LOG_SAMPLE_EVERY,
                             "[grpc_authz_filter] Failed to parse authz response: {}. Denying (fail-closed)",
                             e
                         );
@@ -163,7 +172,10 @@ impl GrpcAuthzFilter {
         } else {
             // No response body from authz service
             if self.fail_open {
-                info!("[grpc_authz_filter] No response from authz service. Allowing (fail-open)");
+                warn_sampled!(
+                    LOG_SAMPLE_EVERY,
+                    "[grpc_authz_filter] No response from authz service. Allowing (fail-open)"
+                );
                 // Resume the correct context based on is_response parameter
                 if is_response {
                     self.resume_http_response();
@@ -171,7 +183,10 @@ impl GrpcAuthzFilter {
                     self.resume_http_request();
                 }
             } else {
-                error!("[grpc_authz_filter] No response from authz service. Denying (fail-closed)");
+                error_sampled!(
+                    LOG_SAMPLE_EVERY,
+                    "[grpc_authz_filter] No response from authz service. Denying (fail-closed)"
+                );
                 self.send_http_response(
                     503,
                     vec![

@@ -30,12 +30,13 @@
 //! - **Fail-open**: Parse/dispatch errors allow traffic (degraded security)
 //! - **Fail-closed**: Parse/dispatch errors deny traffic (fail-safe)
 
-use crate::constants::MAX_AUTHZ_REQUEST_SIZE;
+use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_REQUEST_SIZE};
 use crate::types::{AuthzContext, GrpcAuthzFilter, WsReassembly};
 use crate::websocket::{
     parse_websocket_frames_with_config, ParserConfig, WebSocketFrame, WebSocketOpCode,
 };
-use log::{debug, error, warn};
+use crate::{error_sampled, warn_sampled};
+use log::{debug, error};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::Action;
 
@@ -212,7 +213,11 @@ impl GrpcAuthzFilter {
         let (frames, bytes_consumed) = match parse_result {
             Ok(result) => result,
             Err(e) => {
-                error!("[grpc_authz_filter] [WebSocket] Frame parse error: {:?}", e);
+                error_sampled!(
+                    LOG_SAMPLE_EVERY,
+                    "[grpc_authz_filter] [WebSocket] Frame parse error: {:?}",
+                    e
+                );
                 return self.handle_authz_failure("Parse error", 400, b"Invalid WebSocket frame\n");
             }
         };
@@ -376,9 +381,11 @@ impl GrpcAuthzFilter {
                 Action::Pause
             }
             Err(e) => {
-                warn!(
+                warn_sampled!(
+                    LOG_SAMPLE_EVERY,
                     "[grpc_authz_filter] [WebSocket] Failed to dispatch {} authz: {:?}",
-                    direction, e
+                    direction,
+                    e
                 );
                 self.handle_authz_failure(
                     "Dispatch failed",
@@ -487,13 +494,15 @@ impl GrpcAuthzFilter {
     /// - `Action::Pause` - Fail-closed: deny traffic with HTTP response
     fn handle_authz_failure(&mut self, error_msg: &str, http_code: u32, body: &[u8]) -> Action {
         if self.fail_open {
-            warn!(
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] [WebSocket] {}. Allowing (fail-open)",
                 error_msg
             );
             Action::Continue
         } else {
-            error!(
+            error_sampled!(
+                LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] [WebSocket] {}. Denying (fail-closed)",
                 error_msg
             );
