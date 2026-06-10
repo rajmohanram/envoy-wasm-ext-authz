@@ -33,7 +33,8 @@
 //!
 //! - **Descriptor caching**: MessageDescriptors wrapped in Arc to avoid cloning
 //! - **Parallel authorization**: Up to MAX_PARALLEL_AUTHZ (50) concurrent authz calls
-//! - **Buffer reuse**: json_buffer and authz_request_buffer pre-allocated
+//! - **Buffer reuse**: json_buffer reused across messages (the JSON is dispatched
+//!   directly to the WAF; P5 removed the separate authz_request_buffer copy)
 //!
 //! # Error Handling
 //!
@@ -219,7 +220,7 @@ impl GrpcAuthzFilter {
                     dispatch_time_ms: self.get_current_time_millis(),
                 };
 
-                self.pending_authz.insert(call_id, ctx);
+                self.track_authz_call(call_id, ctx);
 
                 // `pending` is an O(n) scan; inlining it as a `debug!` arg keeps it lazy —
                 // the log macro skips arg evaluation entirely when debug is disabled.
@@ -384,7 +385,7 @@ impl GrpcAuthzFilter {
                     dispatch_time_ms: self.get_current_time_millis(),
                 };
 
-                self.pending_authz.insert(call_id, ctx);
+                self.track_authz_call(call_id, ctx);
 
                 // `pending` is an O(n) scan; inlining it as a `debug!` arg keeps it lazy —
                 // the log macro skips arg evaluation entirely when debug is disabled.
@@ -457,7 +458,6 @@ impl GrpcAuthzFilter {
         self.dispatch_authz_core(body_bytes, direction, validate_size)
             .map_err(|e| match e {
                 AuthzDispatchError::Disabled => Status::InternalFailure,
-                AuthzDispatchError::InvalidJson => Status::ParseFailure,
                 AuthzDispatchError::TooLarge => Status::BadArgument,
                 AuthzDispatchError::Dispatch(s) => s,
             })

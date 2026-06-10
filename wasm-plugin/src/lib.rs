@@ -2,6 +2,7 @@ use proxy_wasm::traits::*;
 
 // Module declarations
 mod authz;
+mod budget;
 mod config;
 mod constants;
 mod context;

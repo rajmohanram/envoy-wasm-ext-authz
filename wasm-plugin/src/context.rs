@@ -55,8 +55,8 @@
 use crate::constants::{GRPC_FRAME_HEADER_SIZE, GRPC_MIN_FRAME_SIZE, MAX_BODY_SIZE};
 use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::utils::{
-    auto_detect_message_types, detect_grpc_method_type, extract_http_annotation_from_path,
-    extract_service_method, is_grpc_traffic,
+    auto_detect_message_types, extract_http_annotation_from_path, extract_service_method,
+    is_grpc_traffic,
 };
 use log::{debug, error, info, warn};
 use proxy_wasm::traits::*;
@@ -101,132 +101,81 @@ impl Context for GrpcAuthzFilter {
         // (e.g., WebSocket requests can complete while gRPC responses are still pending).
 
         if let Some(ctx) = self.pending_authz.remove(&token_id) {
+            // Every tracked call holds one unit of the VM-wide in-flight budget.
+            crate::budget::release(1);
             let latency_ms = self.get_current_time_millis() - ctx.dispatch_time_ms();
             // Every authz callback (gRPC/REST/WS, request/response) flows through
             // here, so this records the per-message authz round-trip latency once.
             crate::metrics::latency_ms(latency_ms);
 
-            match ctx {
-                AuthzContext::WebSocketResponse { frame_index, .. } => {
+            match ctx.batch_kind() {
+                // Batch authz (gRPC streaming message OR WebSocket frame, either
+                // direction). One code path replaces the four near-identical arms:
+                // dispatch to the transport's handler, then resume the direction's
+                // stream once that direction's batch has fully drained.
+                Some(kind) => {
+                    let index = ctx.batch_index();
+                    let ws = if kind.websocket { "[WebSocket] " } else { "" };
+                    let dir = if kind.is_response {
+                        "response"
+                    } else {
+                        "request"
+                    };
                     debug!(
-                        "[grpc_authz_filter] [WebSocket] Response frame #{} authz callback (latency: {}ms, call_id: {})",
-                        frame_index, latency_ms, token_id
+                        "[grpc_authz_filter] {}{} #{} authz callback (latency: {}ms, call_id: {})",
+                        ws, dir, index, latency_ms, token_id
                     );
 
-                    // Handle WebSocket authorization response
-                    self.handle_websocket_authz_response(body_size, token_id, true, frame_index);
+                    if kind.websocket {
+                        self.handle_websocket_authz_response(
+                            body_size,
+                            token_id,
+                            kind.is_response,
+                            index,
+                        );
+                    } else {
+                        self.handle_authz_response_parallel(
+                            body_size,
+                            token_id,
+                            kind.is_response,
+                            index,
+                        );
+                    }
 
-                    // Check if all WebSocket response authz completed
+                    // Resume this direction only once every in-flight call of the
+                    // same batch kind has completed (independent of the other
+                    // direction's still-pending batch on a bidi stream).
                     let has_pending = self
                         .pending_authz
                         .values()
-                        .any(|c| matches!(c, AuthzContext::WebSocketResponse { .. }));
-
+                        .any(|c| c.batch_kind() == Some(kind));
                     if !has_pending {
+                        let verdicts = *self.verdicts_mut(kind.is_response);
                         debug!(
-                            "[grpc_authz_filter] [WebSocket] All response authz completed ({} allowed, {} denied)",
-                            self.authz_allowed_count, self.authz_denied_count
+                            "[grpc_authz_filter] {}all {} authz completed ({} allowed, {} denied)",
+                            ws, dir, verdicts.allowed, verdicts.denied
                         );
-                        if self.authz_denied_count == 0 {
-                            self.resume_http_response();
+                        if verdicts.denied == 0 {
+                            if kind.is_response {
+                                self.resume_http_response();
+                            } else {
+                                self.resume_http_request();
+                            }
                         }
-                        self.authz_allowed_count = 0;
-                        self.authz_denied_count = 0;
+                        *self.verdicts_mut(kind.is_response) = Default::default();
                     }
                 }
 
-                AuthzContext::WebSocketRequest { frame_index, .. } => {
-                    debug!(
-                        "[grpc_authz_filter] [WebSocket] Request frame #{} authz callback (latency: {}ms, call_id: {})",
-                        frame_index, latency_ms, token_id
-                    );
-
-                    // Handle WebSocket authorization response
-                    self.handle_websocket_authz_response(body_size, token_id, false, frame_index);
-
-                    // Check if all WebSocket request authz completed
-                    let has_pending = self
-                        .pending_authz
-                        .values()
-                        .any(|c| matches!(c, AuthzContext::WebSocketRequest { .. }));
-
-                    if !has_pending {
-                        debug!(
-                            "[grpc_authz_filter] [WebSocket] All request authz completed ({} allowed, {} denied)",
-                            self.authz_allowed_count, self.authz_denied_count
-                        );
-                        if self.authz_denied_count == 0 {
-                            self.resume_http_request();
-                        }
-                        self.authz_allowed_count = 0;
-                        self.authz_denied_count = 0;
-                    }
-                }
-
-                AuthzContext::GrpcResponse { message_index, .. } => {
-                    debug!(
-                        "[grpc_authz_filter] Response msg #{} authz callback received (latency: {}ms, call_id: {})",
-                        message_index, latency_ms, token_id
-                    );
-
-                    // Handle parallel gRPC response authorization
-                    self.handle_authz_response_parallel(body_size, token_id, true, message_index);
-
-                    // Check if all gRPC response authz completed
-                    let has_pending = self
-                        .pending_authz
-                        .values()
-                        .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }));
-
-                    if !has_pending {
-                        debug!(
-                            "[grpc_authz_filter] All parallel response authz completed ({} allowed, {} denied)",
-                            self.authz_allowed_count, self.authz_denied_count
-                        );
-                        if self.authz_denied_count == 0 {
-                            self.resume_http_response();
-                        }
-                        self.authz_allowed_count = 0;
-                        self.authz_denied_count = 0;
-                    }
-                }
-
-                AuthzContext::GrpcRequest { message_index, .. } => {
-                    debug!(
-                        "[grpc_authz_filter] Request msg #{} authz callback received (latency: {}ms, call_id: {})",
-                        message_index, latency_ms, token_id
-                    );
-
-                    // Handle parallel gRPC request authorization
-                    self.handle_authz_response_parallel(body_size, token_id, false, message_index);
-
-                    // Check if all gRPC request authz completed
-                    let has_pending = self
-                        .pending_authz
-                        .values()
-                        .any(|c| matches!(c, AuthzContext::GrpcRequest { .. }));
-
-                    if !has_pending {
-                        debug!(
-                            "[grpc_authz_filter] All parallel request authz completed ({} allowed, {} denied)",
-                            self.authz_allowed_count, self.authz_denied_count
-                        );
-                        if self.authz_denied_count == 0 {
-                            self.resume_http_request();
-                        }
-                        self.authz_allowed_count = 0;
-                        self.authz_denied_count = 0;
-                    }
-                }
-
-                AuthzContext::SingleCall { is_response, .. } => {
+                // Single-call authz (Unary gRPC, REST request/response).
+                None => {
+                    let AuthzContext::SingleCall { is_response, .. } = ctx else {
+                        unreachable!("batch_kind() is None only for SingleCall")
+                    };
                     debug!(
                         "[grpc_authz_filter] Single-message {} authz callback (call_id: {})",
                         if is_response { "response" } else { "request" },
                         token_id
                     );
-
-                    // Handle single-call authorization (Unary, non-gRPC)
                     self.handle_authz_response(body_size, is_response);
                 }
             }
@@ -240,6 +189,18 @@ impl Context for GrpcAuthzFilter {
             token_id
         );
     }
+
+    fn on_done(&mut self) -> bool {
+        // Release in-flight budget held by callbacks that will never arrive:
+        // when the HTTP context is torn down (client disconnect, stream reset)
+        // its pending HTTP-call callbacks are dropped by the host, which would
+        // otherwise leak the VM-wide budget permanently.
+        if !self.pending_authz.is_empty() {
+            crate::budget::release(self.pending_authz.len());
+            self.pending_authz.clear();
+        }
+        true
+    }
 }
 
 impl HttpContext for GrpcAuthzFilter {
@@ -247,7 +208,8 @@ impl HttpContext for GrpcAuthzFilter {
         // Reset request state for new HTTP request
         self.request_body.clear();
         self.request_body_offset = 0;
-        self.skip_authz_for_current_request = false; // Reset flag
+        // P3: invalidate the cached request-direction authz header template.
+        self.authz_headers_request = None;
 
         // Capture all request headers for forwarding to authz service
         self.request_headers.clear();
@@ -255,25 +217,17 @@ impl HttpContext for GrpcAuthzFilter {
             self.request_headers.push((name, value));
         }
 
-        // EARLY EXCLUSION CHECK: Skip ALL authorization for authz service's own traffic
-        // Check for x-waf-inspection header to prevent infinite loops
-        if let Some((_, value)) = self
-            .request_headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("x-waf-inspection"))
-        {
-            if value == "true" {
-                self.skip_authz_for_current_request = true;
-                debug!(
-                    "[grpc_authz_filter] x-waf-inspection:true detected - skipping ALL authorization for this request/response"
-                );
-                return Action::Continue;
-            }
-        }
+        // NOTE: authz-loop prevention is handled in Envoy routing, not here.
+        // The deployment's route config exact-matches `x-waf-inspection: true`
+        // and serves an immediate response, so authz subrequest traffic never
+        // reaches this filter. An in-filter skip on that header would be a
+        // client-spoofable authorization bypass — do not reintroduce it.
 
+        // P8: read from the captured request_headers (no host call).
         let path = self
-            .get_http_request_header(":path")
-            .unwrap_or_else(|| "unknown".to_string());
+            .request_header(":path")
+            .unwrap_or("unknown")
+            .to_string();
         debug!(
             "[grpc_authz_filter] on_http_request_headers: path={}, eos={}",
             path, _end_of_stream
@@ -282,8 +236,9 @@ impl HttpContext for GrpcAuthzFilter {
         // Early classification: Check content-type to determine if this is gRPC traffic
         // This must happen BEFORE descriptor checks to allow non-gRPC traffic through
         let content_type = self
-            .get_http_request_header("content-type")
-            .unwrap_or_else(|| "unknown".to_string());
+            .request_header("content-type")
+            .unwrap_or("unknown")
+            .to_string();
 
         // Non-gRPC traffic - authorize with RAW body forwarding
         if !is_grpc_traffic(&content_type) {
@@ -339,9 +294,19 @@ impl HttpContext for GrpcAuthzFilter {
             return Action::Pause;
         }
 
-        if let Some(_method) = self.get_http_request_header(":method") {
-            if let Some(path) = self.get_http_request_header(":path") {
-                if let Some(_authority) = self.get_http_request_header(":authority") {
+        // gRPC requires :method, :path, :authority. P8: read them from the
+        // already-captured request_headers instead of issuing fresh host calls.
+        // (Owned/bool up front so no header borrow is held across the &mut self
+        // body below.)
+        let method_present = self.request_header(":method").is_some();
+        let authority_present = self.request_header(":authority").is_some();
+        let path = self.request_header(":path").map(|s| s.to_string());
+        // Kept as nested ifs (not collapsed) to leave the large body's indentation
+        // unchanged from the original — purely structural, no behavior difference.
+        #[allow(clippy::collapsible_if)]
+        if method_present {
+            if authority_present {
+                if let Some(path) = path {
                     // Already classified as gRPC traffic above
                     // Handle gRPC traffic with authorization
                     self.grpc_service_path = Some(path.clone());
@@ -349,102 +314,86 @@ impl HttpContext for GrpcAuthzFilter {
                     // Cache service_method for reuse (Phase 1 optimization)
                     self.cached_service_method = Some(service_method.clone());
 
-                    if let Some(pool) = &self.descriptor_pool {
-                        // STEP 1: Check if service/method exists in descriptor
-                        // This validates package.service/method or service/method format
-                        let service_method_exists = if self.request_message_type.is_none()
+                    // P1: resolve message types / method type / HTTP annotation via
+                    // the precomputed route table (single hash lookup), falling back
+                    // to a direct pool scan on a miss. Replaces the two per-request
+                    // O(services × methods) descriptor scans.
+                    let resolved = self.resolve_grpc_route(&path);
+
+                    // STEP 1: service/method must exist in the descriptor.
+                    let service_method_exists = if let Some(r) = &resolved {
+                        // Preserve configured-type override: only adopt the
+                        // descriptor's types when they were not pinned in config.
+                        if self.request_message_type.is_none()
                             || self.response_message_type.is_none()
                         {
-                            if let Some((req_type, resp_type, method_type)) =
-                                auto_detect_message_types(pool, &path)
-                            {
-                                self.request_message_type = Some(req_type);
-                                self.response_message_type = Some(resp_type);
-                                self.grpc_method_type = Some(method_type);
-                                self.auto_detected_types = true;
-                                debug!(
-                                    "[grpc_authz_filter] {} detected: {}",
-                                    method_type.as_str(),
-                                    service_method
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        } else if let Some(method_type) = detect_grpc_method_type(pool, &path) {
-                            self.grpc_method_type = Some(method_type);
-                            debug!(
-                                "[grpc_authz_filter] {} detected: {}",
-                                method_type.as_str(),
-                                service_method
-                            );
-                            true
-                        } else {
-                            false
-                        };
-
-                        // Fail-closed mode: Reject if service/method not found in descriptor
-                        if !self.fail_open && !service_method_exists {
-                            error!("[grpc_authz_filter] DENY: Service/method not found in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                            self.send_http_response(
-                                    501,
-                                    vec![
-                                        ("grpc-status", "12"),
-                                        ("grpc-message", "Not implemented: Service or method not found in descriptor")
-                                    ],
-                                    Some(b"Not implemented: Service or method not found in descriptor\n"),
-                                );
-                            return Action::Pause;
+                            self.request_message_type = Some(r.request_type.clone());
+                            self.response_message_type = Some(r.response_type.clone());
                         }
-
-                        // STEP 2: Check if HTTP annotation exists in descriptor (only after service/method validation passes)
-                        debug!("[grpc_authz_filter] Attempting HTTP annotation extraction for path: {}", path);
-                        let http_annotation_found = if let Some((http_method, http_path)) =
-                            extract_http_annotation_from_path(pool, &path)
-                        {
-                            info!(
-                                "[grpc_authz_filter] HTTP annotation for {}: {} {}",
-                                service_method, http_method, http_path
-                            );
-                            self.cached_http_method = Some(http_method);
-                            self.cached_http_path = Some(http_path);
-                            true
-                        } else {
-                            debug!(
-                                "[grpc_authz_filter] No HTTP annotation found for {}",
-                                service_method
-                            );
-                            false
-                        };
-
-                        // Fail-closed mode: Reject if HTTP annotation is missing
-                        if !self.fail_open && !http_annotation_found {
-                            error!("[grpc_authz_filter] DENY: HTTP annotation missing in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                            self.send_http_response(
-                                501,
-                                vec![
-                                    ("grpc-status", "12"),
-                                    (
-                                        "grpc-message",
-                                        "Not implemented: HTTP annotation missing in descriptor",
-                                    ),
-                                ],
-                                Some(b"Not implemented: HTTP annotation missing in descriptor\n"),
-                            );
-                            return Action::Pause;
-                        }
-
-                        debug!(
-                            "[grpc_authz_filter] {} START: {}",
-                            self.grpc_method_type
-                                .as_ref()
-                                .map(|t| t.as_str())
-                                .unwrap_or("gRPC"),
-                            service_method
-                        );
+                        self.grpc_method_type = Some(r.method_type);
+                        true
                     } else {
-                        debug!("[grpc_authz_filter] gRPC START: {}", service_method);
+                        false
+                    };
+
+                    // Fail-closed mode: Reject if service/method not found in descriptor
+                    if !self.fail_open && !service_method_exists {
+                        error!("[grpc_authz_filter] DENY: Service/method not found in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
+                        self.send_http_response(
+                            501,
+                            vec![
+                                ("grpc-status", "12"),
+                                (
+                                    "grpc-message",
+                                    "Not implemented: Service or method not found in descriptor",
+                                ),
+                            ],
+                            Some(b"Not implemented: Service or method not found in descriptor\n"),
+                        );
+                        return Action::Pause;
                     }
+
+                    // STEP 2: HTTP annotation must exist (checked only after
+                    // service/method validation passes).
+                    let http_annotation_found =
+                        match resolved.as_ref().and_then(|r| r.http_annotation.as_ref()) {
+                            Some((http_method, http_path)) => {
+                                info!(
+                                    "[grpc_authz_filter] HTTP annotation for {}: {} {}",
+                                    service_method, http_method, http_path
+                                );
+                                self.cached_http_method = Some(http_method.clone());
+                                self.cached_http_path = Some(http_path.clone());
+                                true
+                            }
+                            None => false,
+                        };
+
+                    // Fail-closed mode: Reject if HTTP annotation is missing
+                    if !self.fail_open && !http_annotation_found {
+                        error!("[grpc_authz_filter] DENY: HTTP annotation missing in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
+                        self.send_http_response(
+                            501,
+                            vec![
+                                ("grpc-status", "12"),
+                                (
+                                    "grpc-message",
+                                    "Not implemented: HTTP annotation missing in descriptor",
+                                ),
+                            ],
+                            Some(b"Not implemented: HTTP annotation missing in descriptor\n"),
+                        );
+                        return Action::Pause;
+                    }
+
+                    debug!(
+                        "[grpc_authz_filter] {} START: {}",
+                        self.grpc_method_type
+                            .as_ref()
+                            .map(|t| t.as_str())
+                            .unwrap_or("gRPC"),
+                        service_method
+                    );
                 }
             }
         }
@@ -486,11 +435,6 @@ impl HttpContext for GrpcAuthzFilter {
 
             // Wait until end_of_stream to authorize complete request
             if end_of_stream {
-                // Skip authorization if already excluded
-                if self.skip_authz_for_current_request {
-                    return Action::Continue;
-                }
-
                 return self.authorize_non_grpc_request();
             }
 
@@ -590,14 +534,19 @@ impl HttpContext for GrpcAuthzFilter {
                 return Action::Continue;
             }
 
-            // Body has at least 5 bytes (gRPC frame header + message)
-            // Safe copy to satisfy borrow checker (handlers need mutable self)
-            let message_bytes: Vec<u8> = self.request_body[GRPC_FRAME_HEADER_SIZE..].to_vec();
+            // Body has at least 5 bytes (gRPC frame header + message). P5: move the
+            // accumulated body out of self instead of copying the payload — the
+            // local `body` is not `self`, so the message slice can coexist with the
+            // `&mut self` handler calls without the previous per-request `.to_vec()`.
+            // The request is at end-of-stream, so `request_body` is not reused
+            // (it's cleared on the next request's headers).
+            let body = std::mem::take(&mut self.request_body);
+            let message_bytes = &body[GRPC_FRAME_HEADER_SIZE..];
 
             // Dispatch to appropriate handler based on method type
             return match &self.grpc_method_type {
                 // All known method types take the same buffered single-message path.
-                Some(_) => self.decode_and_authorize_request(&message_bytes),
+                Some(_) => self.decode_and_authorize_request(message_bytes),
                 None => {
                     // Unknown method type - use default authorization
                     if let (Some(pool), Some(msg_type)) =
@@ -606,7 +555,7 @@ impl HttpContext for GrpcAuthzFilter {
                         if let Some(message_descriptor) = pool.get_message_by_name(msg_type) {
                             if let Ok(dynamic_msg) = prost_reflect::DynamicMessage::decode(
                                 message_descriptor,
-                                message_bytes.as_slice(),
+                                message_bytes,
                             ) {
                                 if self.authz_enabled {
                                     return self.call_authz(&dynamic_msg);
@@ -626,6 +575,8 @@ impl HttpContext for GrpcAuthzFilter {
         // Reset response state for new HTTP response
         self.response_buffer.clear();
         self.message_count = 0;
+        // P3: invalidate the cached response-direction authz header template.
+        self.authz_headers_response = None;
 
         // Capture all response headers for forwarding to authz service
         self.response_headers.clear();
@@ -635,21 +586,17 @@ impl HttpContext for GrpcAuthzFilter {
 
         // WebSocket 101 Switching Protocols response authorization
         // These responses have no body, so authorize immediately for audit trail
-        if !self.skip_authz_for_current_request {
-            let status = self
-                .response_headers
-                .iter()
-                .find(|(name, _)| name == ":status")
-                .map(|(_, value)| value.as_str())
-                .unwrap_or("200");
+        let status = self
+            .response_headers
+            .iter()
+            .find(|(name, _)| name == ":status")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("200");
 
-            if status == "101" {
-                debug!(
-                    "[grpc_authz_filter] WebSocket 101 response detected - authorizing immediately"
-                );
-                self.is_websocket_connection = true; // Mark connection as WebSocket
-                return self.authorize_non_grpc_response();
-            }
+        if status == "101" {
+            debug!("[grpc_authz_filter] WebSocket 101 response detected - authorizing immediately");
+            self.is_websocket_connection = true; // Mark connection as WebSocket
+            return self.authorize_non_grpc_response();
         }
 
         Action::Continue
@@ -691,11 +638,6 @@ impl HttpContext for GrpcAuthzFilter {
 
             // Wait until end_of_stream to authorize complete response
             if end_of_stream {
-                // Skip authorization if already excluded
-                if self.skip_authz_for_current_request {
-                    return Action::Continue;
-                }
-
                 return self.authorize_non_grpc_response();
             }
 
@@ -723,13 +665,18 @@ impl HttpContext for GrpcAuthzFilter {
         }
 
         // gRPC Frame Format: [1 byte compression flag][4 bytes BE length][N bytes payload]
-        // Phase 1: Parse all complete frames (capped at the configured in-flight
-        // limit per callback) into messages to authorize, plus the consumed bytes.
-        let max_parallel = self.max_parallel_authz;
+        // Phase 1: Parse all complete frames (capped at the per-stream limit,
+        // shrunk to the VM-wide in-flight budget) into messages to authorize,
+        // plus the consumed bytes.
+        let max_parallel = crate::budget::effective_batch(self.max_parallel_authz);
         let (messages_to_authorize, offset) =
             crate::utils::parse_grpc_frames(&self.response_buffer, max_parallel);
         self.message_count += messages_to_authorize.len();
         if messages_to_authorize.len() >= max_parallel {
+            if max_parallel < self.max_parallel_authz {
+                // The global budget (not the per-stream cap) bounded this batch.
+                crate::metrics::throttled();
+            }
             debug!(
                 "[grpc_authz_filter] Reached max parallel authz limit ({}), will process in batches",
                 max_parallel
@@ -842,6 +789,42 @@ impl HttpContext for GrpcAuthzFilter {
 
 // Helper methods for GrpcAuthzFilter
 impl GrpcAuthzFilter {
+    /// Look up a request header by name (case-insensitive) from the already-
+    /// captured `request_headers` (P8). All request headers are captured up front
+    /// in `on_http_request_headers`, so this avoids per-header host calls (each a
+    /// VM-boundary crossing plus an allocation) for `:path` / `:method` /
+    /// `:authority` / `content-type`.
+    fn request_header(&self, name: &str) -> Option<&str> {
+        self.request_headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Resolve per-request gRPC routing data (message types, method type, HTTP
+    /// annotation) for `path`.
+    ///
+    /// Fast path: the precomputed route table (P1) — a single hash lookup keyed
+    /// by the canonical `/{service}/{method}` path. Fallback: a direct pool scan
+    /// (`auto_detect_message_types` + `extract_http_annotation_from_path`), which
+    /// handles the no-package path form and the window before the table is built,
+    /// preserving the original resolution behavior exactly.
+    fn resolve_grpc_route(&self, path: &str) -> Option<crate::types::RouteEntry> {
+        if let Some(routes) = &self.routes {
+            if let Some(entry) = routes.get(path) {
+                return Some(entry.clone());
+            }
+        }
+        let pool = self.descriptor_pool.as_ref()?;
+        let (request_type, response_type, method_type) = auto_detect_message_types(pool, path)?;
+        Some(crate::types::RouteEntry {
+            request_type,
+            response_type,
+            method_type,
+            http_annotation: extract_http_annotation_from_path(pool, path),
+        })
+    }
+
     /// Validate body size to prevent DOS attacks
     /// Returns Some(Action::Pause) if size exceeds limit, None if valid
     ///
@@ -905,13 +888,18 @@ impl GrpcAuthzFilter {
             _ => "Streaming",
         };
 
-        // Phase 1: Parse all complete gRPC frames (capped at the configured
-        // in-flight limit per callback) into messages, plus the consumed bytes.
-        let max_parallel = self.max_parallel_authz;
+        // Phase 1: Parse all complete gRPC frames (capped at the per-stream
+        // limit, shrunk to the VM-wide in-flight budget) into messages, plus
+        // the consumed bytes.
+        let max_parallel = crate::budget::effective_batch(self.max_parallel_authz);
         let (messages_to_authorize, offset) =
             crate::utils::parse_grpc_frames(&self.request_body, max_parallel);
         self.message_count += messages_to_authorize.len();
         if messages_to_authorize.len() >= max_parallel {
+            if max_parallel < self.max_parallel_authz {
+                // The global budget (not the per-stream cap) bounded this batch.
+                crate::metrics::throttled();
+            }
             debug!(
                 "[grpc_authz_filter] Reached max parallel authz limit ({}) for requests, will process in batches",
                 max_parallel
@@ -1017,14 +1005,14 @@ impl GrpcAuthzFilter {
                     "[grpc_authz_filter] Authz response too large for msg #{}. Allowing (fail-open)",
                     message_index
                 );
-                self.authz_allowed_count += 1;
+                self.verdicts_mut(is_response_authz).allowed += 1;
                 crate::metrics::allowed(crate::metrics::Proto::Grpc);
             } else {
                 error!(
                     "[grpc_authz_filter] Authz response too large for msg #{}. Denying (fail-closed)",
                     message_index
                 );
-                self.authz_denied_count += 1;
+                self.verdicts_mut(is_response_authz).denied += 1;
                 crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                 // Send denial response
@@ -1059,9 +1047,8 @@ impl GrpcAuthzFilter {
         }
 
         if let Some(body) = self.get_http_call_response_body(0, body_size) {
-            match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(response) => {
-                    let allowed = response["allowed"].as_bool().unwrap_or(false);
+            match Self::parse_authz_verdict(&body) {
+                Ok((allowed, reason)) => {
                     let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
 
                     if allowed {
@@ -1069,15 +1056,14 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Msg #{} AUTHZ ALLOW: {} (call_id: {})",
                             message_index, service_method, call_id
                         );
-                        self.authz_allowed_count += 1;
+                        self.verdicts_mut(is_response_authz).allowed += 1;
                         crate::metrics::allowed(crate::metrics::Proto::Grpc);
                     } else {
-                        let reason = response["reason"].as_str().unwrap_or("Forbidden");
                         warn!(
                             "[grpc_authz_filter] Msg #{} AUTHZ DENY: {} - {} (call_id: {})",
                             message_index, service_method, reason, call_id
                         );
-                        self.authz_denied_count += 1;
+                        self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                         // Send denial response immediately
@@ -1087,7 +1073,7 @@ impl GrpcAuthzFilter {
                                 vec![
                                     ("content-type", "application/grpc"),
                                     ("grpc-status", "7"),
-                                    ("grpc-message", reason),
+                                    ("grpc-message", reason.as_str()),
                                 ],
                                 None,
                             );
@@ -1106,14 +1092,14 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Allowing (fail-open)",
                             message_index, e
                         );
-                        self.authz_allowed_count += 1;
+                        self.verdicts_mut(is_response_authz).allowed += 1;
                         crate::metrics::allowed(crate::metrics::Proto::Grpc);
                     } else {
                         error!(
                             "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Denying (fail-closed)",
                             message_index, e
                         );
-                        self.authz_denied_count += 1;
+                        self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                         if is_response_authz {
@@ -1146,14 +1132,14 @@ impl GrpcAuthzFilter {
                     "[grpc_authz_filter] No response from authz service for msg #{}. Allowing (fail-open)",
                     message_index
                 );
-                self.authz_allowed_count += 1;
+                self.verdicts_mut(is_response_authz).allowed += 1;
                 crate::metrics::allowed(crate::metrics::Proto::Grpc);
             } else {
                 error!(
                     "[grpc_authz_filter] No response from authz service for msg #{}. Denying (fail-closed)",
                     message_index
                 );
-                self.authz_denied_count += 1;
+                self.verdicts_mut(is_response_authz).denied += 1;
                 crate::metrics::denied(crate::metrics::Proto::Grpc);
 
                 if is_response_authz {

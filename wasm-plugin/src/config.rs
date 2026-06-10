@@ -46,6 +46,7 @@ pub struct PluginConfig {
     pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
     pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
     pub max_parallel_authz: Option<usize>, // Max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
+    pub max_global_inflight_authz: Option<usize>, // Per-worker cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
     pub log_level: Option<String>,
 }
 
@@ -54,6 +55,9 @@ pub struct GrpcAuthzRoot {
     /// Descriptor pool wrapped in Arc to enable efficient sharing across HTTP contexts
     /// Avoids cloning the entire pool on every request
     pub descriptor_pool: Option<Arc<DescriptorPool>>,
+    /// Precomputed route table (P1), built once when the pool loads and shared
+    /// read-only with every HTTP context (Arc clone).
+    pub routes: Option<crate::types::RouteTable>,
     pub request_message_type: Option<String>,
     pub response_message_type: Option<String>,
     pub authz_enabled: bool,
@@ -83,6 +87,31 @@ impl GrpcAuthzRoot {
             warn!("[grpc_authz_filter] Descriptor load failed in fail-open mode - continuing in pass-through mode");
         }
     }
+
+    /// Schedule a descriptor fetch retry with exponential backoff (2^retries
+    /// seconds), or give up and log the failure once retries are exhausted.
+    ///
+    /// Used for BOTH dispatch failures (on_tick) and response-side failures
+    /// (bad status/empty body/JSON/base64/decode in on_http_call_response).
+    /// Previously a response-side failure never re-armed the timer, so one
+    /// transient hiccup at startup permanently denied all gRPC traffic in
+    /// fail-closed mode until the pod restarted.
+    fn schedule_descriptor_retry(&mut self) {
+        if self.descriptor_fetch_retries < self.descriptor_fetch_max_retries {
+            let backoff_secs = 2u64.pow(self.descriptor_fetch_retries);
+            info!(
+                "[grpc_authz_filter] Retrying descriptor fetch in {} seconds (attempt {}/{})",
+                backoff_secs,
+                self.descriptor_fetch_retries + 1,
+                self.descriptor_fetch_max_retries
+            );
+            self.descriptor_fetch_attempted = false; // Allow retry in on_tick
+            self.set_tick_period(std::time::Duration::from_secs(backoff_secs));
+        } else {
+            self.log_descriptor_failure();
+            self.set_tick_period(std::time::Duration::from_secs(0));
+        }
+    }
 }
 
 impl Context for GrpcAuthzRoot {
@@ -107,7 +136,7 @@ impl Context for GrpcAuthzRoot {
                     "[grpc_authz_filter] WARNING: Empty response from descriptor URL (body_size=0)"
                 );
                 self.descriptor_load_failed = true;
-                self.log_descriptor_failure();
+                self.schedule_descriptor_retry();
                 return;
             }
 
@@ -130,6 +159,15 @@ impl Context for GrpcAuthzRoot {
                                             let file_count = pool.files().count();
                                             debug!("[grpc_authz_filter] Descriptor pool loaded from HTTP with {} files",
                                                 file_count);
+                                            // P1: precompute the route table once, before
+                                            // sharing the pool — turns per-request descriptor
+                                            // scans into a single hash lookup.
+                                            let routes = crate::utils::build_route_table(&pool);
+                                            info!(
+                                                "[grpc_authz_filter] Route table built: {} methods",
+                                                routes.len()
+                                            );
+                                            self.routes = Some(Arc::new(routes));
                                             // Wrap descriptor pool in Arc for efficient sharing
                                             self.descriptor_pool = Some(Arc::new(pool));
                                             self.descriptor_load_failed = false;
@@ -141,20 +179,20 @@ impl Context for GrpcAuthzRoot {
                                         Err(e) => {
                                             error!("[grpc_authz_filter] ERROR: Failed to parse descriptor from HTTP: {}", e);
                                             self.descriptor_load_failed = true;
-                                            self.log_descriptor_failure();
+                                            self.schedule_descriptor_retry();
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     error!("[grpc_authz_filter] ERROR: Failed to decode base64 from HTTP response: {}", e);
                                     self.descriptor_load_failed = true;
-                                    self.log_descriptor_failure();
+                                    self.schedule_descriptor_retry();
                                 }
                             }
                         } else {
                             error!("[grpc_authz_filter] ERROR: No 'data' field in JSON response");
                             self.descriptor_load_failed = true;
-                            self.log_descriptor_failure();
+                            self.schedule_descriptor_retry();
                         }
                     }
                     Err(e) => {
@@ -163,13 +201,13 @@ impl Context for GrpcAuthzRoot {
                             e
                         );
                         self.descriptor_load_failed = true;
-                        self.log_descriptor_failure();
+                        self.schedule_descriptor_retry();
                     }
                 }
             } else {
                 error!("[grpc_authz_filter] ERROR: No response body from descriptor URL");
                 self.descriptor_load_failed = true;
-                self.log_descriptor_failure();
+                self.schedule_descriptor_retry();
             }
         }
     }
@@ -217,6 +255,15 @@ impl RootContext for GrpcAuthzRoot {
                         .max_parallel_authz
                         .filter(|&n| n > 0)
                         .unwrap_or(MAX_PARALLEL_AUTHZ);
+                    // VM-wide (per worker) in-flight authz cap; 0 falls back to the
+                    // default. Stored in the budget module's thread_local — the root
+                    // context and all HTTP contexts of a VM share one worker thread.
+                    crate::budget::set_cap(
+                        config
+                            .max_global_inflight_authz
+                            .filter(|&n| n > 0)
+                            .unwrap_or(crate::constants::MAX_GLOBAL_INFLIGHT_AUTHZ),
+                    );
                     let descriptor_path = config.descriptor_path;
                     let ext_authz_cluster = config
                         .ext_authz_cluster
@@ -345,16 +392,17 @@ impl RootContext for GrpcAuthzRoot {
             message_count: 0,
             // Clone Arc (cheap reference counting) instead of cloning entire DescriptorPool
             descriptor_pool: self.descriptor_pool.clone(),
+            // P1: share the precomputed route table (cheap Arc clone)
+            routes: self.routes.clone(),
             request_message_type: self.request_message_type.clone(),
             response_message_type: self.response_message_type.clone(),
             grpc_method_type: None,
             grpc_service_path: None,
-            auto_detected_types: false,
             authz_enabled: self.authz_enabled,
             // Unified authorization tracking for all types
             pending_authz: HashMap::new(),
-            authz_allowed_count: 0,
-            authz_denied_count: 0,
+            request_verdicts: crate::types::BatchVerdicts::default(),
+            response_verdicts: crate::types::BatchVerdicts::default(),
             fail_open: self.fail_open,
             deny_on_uninspectable: self.deny_on_uninspectable,
             // Guard against an unconfigured root (Default = 0): always hand the
@@ -367,8 +415,6 @@ impl RootContext for GrpcAuthzRoot {
             descriptor_load_failed: self.descriptor_load_failed,
             // Envoy cluster configuration
             ext_authz_cluster: self.ext_authz_cluster.clone(),
-            // Exclusion flag
-            skip_authz_for_current_request: false,
             // Performance optimization caches
             cached_request_descriptor: None,
             cached_response_descriptor: None,
@@ -380,12 +426,14 @@ impl RootContext for GrpcAuthzRoot {
             // idle pre-allocation (× thousands of in-flight streams) dominates. They
             // grow once on the first message and are then reused for the stream.
             json_buffer: String::new(),
-            authz_request_buffer: Vec::new(),
             // Header forwarding
             request_headers: Vec::new(),
             response_headers: Vec::new(),
             // Header storage (to avoid Box::leak memory leaks)
             authz_header_storage: Vec::new(),
+            // P3: per-stream gRPC authz header template (built lazily per direction)
+            authz_headers_request: None,
+            authz_headers_response: None,
             // WebSocket tracking
             websocket_frame_count: 0,
             is_websocket_connection: false,
@@ -487,18 +535,8 @@ impl RootContext for GrpcAuthzRoot {
                     error!("[grpc_authz_filter] ERROR: Failed to initiate descriptor fetch (attempt {}): {:?}",
                            self.descriptor_fetch_retries, e);
                     self.descriptor_load_failed = true;
-
-                    if self.descriptor_fetch_retries < self.descriptor_fetch_max_retries {
-                        // Retry with exponential backoff: 2^retry seconds (2, 4, 8, 16, 32)
-                        let backoff_secs = 2u64.pow(self.descriptor_fetch_retries);
-                        info!("[grpc_authz_filter] Retrying descriptor fetch in {} seconds (attempt {}/{})",
-                              backoff_secs, self.descriptor_fetch_retries + 1, self.descriptor_fetch_max_retries);
-                        self.descriptor_fetch_attempted = false; // Allow retry
-                        self.set_tick_period(std::time::Duration::from_secs(backoff_secs));
-                    } else {
-                        self.log_descriptor_failure();
-                        self.set_tick_period(std::time::Duration::from_secs(0));
-                    }
+                    // Retry with exponential backoff (2^retry seconds), or give up.
+                    self.schedule_descriptor_retry();
                 }
             }
         }

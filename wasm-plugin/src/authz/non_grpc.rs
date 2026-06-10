@@ -270,7 +270,7 @@ impl GrpcAuthzFilter {
                     dispatch_time_ms: self.get_current_time_millis(),
                     is_response: false,
                 };
-                self.pending_authz.insert(call_id, ctx);
+                self.track_authz_call(call_id, ctx);
                 debug!(
                     "[grpc_authz_filter] Non-gRPC request authz dispatched: {} {} (call_id: {})",
                     original_method, original_path, call_id
@@ -324,10 +324,10 @@ impl GrpcAuthzFilter {
             return Action::Continue;
         }
 
-        // Security: cap the body forwarded to the authz service (DoS protection).
-        if let Some(action) = self.enforce_authz_body_size(self.response_buffer.len()) {
-            return action;
-        }
+        // Deliberately NO size cap here: a REST response is never denied (or
+        // bypassed) based on payload size — every response goes through the
+        // regular authz chain with its full raw body. Upstream limits (Envoy
+        // buffer limits, authz-service/WAF body limits) govern oversized bodies.
 
         // Extract headers from cached response_headers (avoid hostcalls during body phase)
         let status = self
@@ -397,7 +397,7 @@ impl GrpcAuthzFilter {
                     dispatch_time_ms: self.get_current_time_millis(),
                     is_response: true,
                 };
-                self.pending_authz.insert(call_id, ctx);
+                self.track_authz_call(call_id, ctx);
                 debug!(
                     "[grpc_authz_filter] Non-gRPC response authz dispatched: {} {}, status={} (call_id: {})",
                     original_method, original_path, status, call_id

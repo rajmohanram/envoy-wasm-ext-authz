@@ -42,6 +42,7 @@ pub enum ParseError {
 ///     expect_masked: true,
 ///     validate_utf8: true,
 ///     enforce_reserved_bits: false,  // Skip for performance
+///     max_frames: usize::MAX,
 /// };
 /// ```
 #[derive(Debug, Clone)]
@@ -54,6 +55,10 @@ pub struct ParserConfig {
     pub validate_utf8: bool,
     /// Whether to enforce reserved bit validation
     pub enforce_reserved_bits: bool,
+    /// Maximum frames to parse per call (default: unlimited). The caller uses
+    /// this as a per-callback batch cap: parsing stops once the cap is reached
+    /// and the remaining bytes stay in the buffer for the next callback.
+    pub max_frames: usize,
 }
 
 impl Default for ParserConfig {
@@ -63,6 +68,7 @@ impl Default for ParserConfig {
             expect_masked: false,    // Default to server-to-client (unmasked)
             validate_utf8: true,
             enforce_reserved_bits: true,
+            max_frames: usize::MAX,
         }
     }
 }
