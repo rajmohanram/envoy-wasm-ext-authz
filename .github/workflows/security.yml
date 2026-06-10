@@ -26,12 +26,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Run govulncheck
-        uses: golang/govulncheck-action@v1.0.4
+      - uses: actions/setup-go@v6
         with:
-          go-version-input: ${{ env.GO_VERSION }}
-          work-dir: authz-service
-          go-package: ./...
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: authz-service/go.sum
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Run govulncheck
+        working-directory: authz-service
+        run: govulncheck ./...
 
   # One scanner for both ecosystems: resolves go.sum and Cargo.lock against the
   # OSV database (https://osv.dev).
@@ -44,8 +47,7 @@ jobs:
         uses: google/osv-scanner-action/osv-scanner-action@v2.3.8
         with:
           scan-args: |-
-            --recursive
-            --skip-git
+            -r
             ./
 
   # Rust supply-chain policy: duplicate versions, wildcard requirements, and
