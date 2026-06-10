@@ -283,6 +283,9 @@ impl RootContext for GrpcAuthzRoot {
                     self.request_message_type = config.request_message_type;
                     self.response_message_type = config.response_message_type;
                     let fail_open = config.fail_open.unwrap_or(true);
+                    // Publish the operating mode as a gauge (per worker VM) so the
+                    // fail-open/fail-closed posture is visible in Envoy stats.
+                    crate::metrics::mode(fail_open);
                     let authz_enabled = config.authz_enabled.unwrap_or(false);
                     // Default to deny when a message cannot be inspected.
                     self.deny_on_uninspectable = config.deny_on_uninspectable.unwrap_or(true);
