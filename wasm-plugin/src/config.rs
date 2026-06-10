@@ -128,6 +128,19 @@ impl Context for GrpcAuthzRoot {
         if self.descriptor_loading {
             self.descriptor_loading = false;
 
+            // Failure context for every error below: where the descriptor was
+            // fetched from and what the upstream answered. Without these the
+            // logs are unactionable (e.g. an Envoy "no healthy upstream" local
+            // reply surfaced as a bare "expected value at line 1 column 1").
+            let source = format!(
+                "{} (cluster: {})",
+                self.descriptor_path.as_deref().unwrap_or("<unset>"),
+                self.ext_authz_cluster
+            );
+            let status = self
+                .get_http_call_response_header(":status")
+                .unwrap_or_else(|| "<none>".to_string());
+
             debug!(
                 "[grpc_authz_filter] HTTP response received: {} headers, {} bytes body",
                 num_headers, body_size
@@ -135,7 +148,8 @@ impl Context for GrpcAuthzRoot {
 
             if body_size == 0 {
                 warn!(
-                    "[grpc_authz_filter] WARNING: Empty response from descriptor URL (body_size=0)"
+                    "[grpc_authz_filter] Descriptor fetch from {} returned an empty body (HTTP status {}) — is the authz service up and serving the descriptor?",
+                    source, status
                 );
                 self.descriptor_load_failed = true;
                 self.schedule_descriptor_retry();
@@ -179,27 +193,41 @@ impl Context for GrpcAuthzRoot {
                                             );
                                         }
                                         Err(e) => {
-                                            error!("[grpc_authz_filter] ERROR: Failed to parse descriptor from HTTP: {}", e);
+                                            error!(
+                                                "[grpc_authz_filter] Descriptor fetch from {}: base64 decoded ({} bytes) but is not a valid protobuf descriptor set: {}",
+                                                source,
+                                                bytes.len(),
+                                                e
+                                            );
                                             self.descriptor_load_failed = true;
                                             self.schedule_descriptor_retry();
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    error!("[grpc_authz_filter] ERROR: Failed to decode base64 from HTTP response: {}", e);
+                                    error!(
+                                        "[grpc_authz_filter] Descriptor fetch from {}: 'data' field is not valid base64: {}",
+                                        source, e
+                                    );
                                     self.descriptor_load_failed = true;
                                     self.schedule_descriptor_retry();
                                 }
                             }
                         } else {
-                            error!("[grpc_authz_filter] ERROR: No 'data' field in JSON response");
+                            error!(
+                                "[grpc_authz_filter] Descriptor fetch from {}: JSON response has no 'data' field (HTTP status {}) — expected {{\"data\":\"<base64>\"}}; check the descriptor path includes ?format=base64",
+                                source, status
+                            );
                             self.descriptor_load_failed = true;
                             self.schedule_descriptor_retry();
                         }
                     }
                     Err(e) => {
                         error!(
-                            "[grpc_authz_filter] ERROR: Failed to parse JSON response: {}",
+                            "[grpc_authz_filter] Descriptor fetch from {} failed: response is not JSON (HTTP status {}, body starts with {:?}): {} — a non-2xx status or an Envoy local reply (e.g. \"no healthy upstream\") usually means the authz cluster is down or misconfigured",
+                            source,
+                            status,
+                            String::from_utf8_lossy(&body[..body.len().min(100)]),
                             e
                         );
                         self.descriptor_load_failed = true;
@@ -207,7 +235,10 @@ impl Context for GrpcAuthzRoot {
                     }
                 }
             } else {
-                error!("[grpc_authz_filter] ERROR: No response body from descriptor URL");
+                error!(
+                    "[grpc_authz_filter] Descriptor fetch from {}: host reported {} body bytes but returned no body (HTTP status {})",
+                    source, body_size, status
+                );
                 self.descriptor_load_failed = true;
                 self.schedule_descriptor_retry();
             }
@@ -545,12 +576,10 @@ impl RootContext for GrpcAuthzRoot {
                     self.set_tick_period(std::time::Duration::from_secs(0));
                 }
                 Err(e) => {
-                    debug!(
-                        "[grpc_authz_filter] HTTP call dispatch failed: URL=https://{}{}, error={:?}",
-                        self.authz_service_authority, descriptor_path, e
+                    error!(
+                        "[grpc_authz_filter] Failed to dispatch descriptor fetch for {} via cluster {} (attempt {}): {:?} — InternalFailure here usually means the cluster has no healthy endpoints or is missing from the Envoy config",
+                        descriptor_path, self.ext_authz_cluster, self.descriptor_fetch_retries, e
                     );
-                    error!("[grpc_authz_filter] ERROR: Failed to initiate descriptor fetch (attempt {}): {:?}",
-                           self.descriptor_fetch_retries, e);
                     self.descriptor_load_failed = true;
                     // Retry with exponential backoff (2^retry seconds), or give up.
                     self.schedule_descriptor_retry();
