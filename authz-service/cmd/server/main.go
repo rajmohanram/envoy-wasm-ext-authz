@@ -90,7 +90,7 @@ func main() {
 		// width (CodeQL go/incorrect-integer-conversion, gosec G115).
 		var maxFailures uint32
 		if f := cfg.WAFBreakerFailures; f > 0 {
-			if int64(f) > math.MaxUint32 {
+			if f > math.MaxUint32 {
 				maxFailures = math.MaxUint32
 			} else {
 				maxFailures = uint32(f)
