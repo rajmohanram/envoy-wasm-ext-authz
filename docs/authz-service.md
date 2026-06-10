@@ -142,11 +142,13 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
 
   | Metric | Type | Labels | Meaning |
   | --- | --- | --- | --- |
-  | `authz_requests_total` | counter | `decision`, `proto`, `reason` | Final verdicts returned to Envoy (allow/deny) by protocol (`grpc`/`rest`/`websocket`, from the filter's headers) and reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). |
-  | `authz_request_duration_seconds` | histogram | `decision`, `proto` | Handler latency (Envoy-facing), per protocol. p50/p95/p99 via PromQL. |
+  | `authz_requests_total` | counter | `decision`, `proto`, `reason` | Final verdicts returned to Envoy (allow/deny) by coarse traffic class (`grpc`/`websocket`/`json`/`other`, from the filter's headers and content-type) and reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). `proto` is intentionally coarse — gRPC streaming sub-types live in the filter's own metrics. |
+  | `authz_request_duration_seconds` | histogram | `decision`, `proto` | Handler latency (Envoy-facing), per traffic class. p50/p95/p99 via PromQL. |
+  | `authz_operation_state` | gauge | `mode` | Operating posture: `{mode="fail-open"}`/`{mode="fail-close"}`, the active mode `1` and the other `0`. Set once at startup. |
   | `authz_panics_total` | counter | — | Recovered handler panics. |
   | `waf_requests_total` | counter | `result` | WAF outcomes: `allow`, `deny`, `error`, `shed`, `circuit_open`. |
   | `waf_request_duration_seconds` | histogram | `result` | WAF call latency (authz→WAF), for calls that reached the WAF. |
+  | `waf_requests_timed_out` | counter | — | WAF calls that failed due to a timeout — a drill-down subset of `waf_requests_total{result="error"}`. |
   | `waf_inflight_requests` | gauge | — | In-flight WAF calls (when WAF enabled). |
   | `waf_circuit_breaker_state` | gauge | — | `0` closed / `1` half-open / `2` open. |
 

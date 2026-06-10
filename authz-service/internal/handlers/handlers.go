@@ -119,25 +119,27 @@ func metricReason(allowed bool, reason string) string {
 	}
 }
 
-// protoLabel derives the traffic protocol for metrics from the headers the WASM
-// filter stamps on the reconstructed HTTP/1.1 subrequest. The filter signals the
-// origin protocol so this service (and the WAF) can attribute the inspection:
-//   - gRPC      → "x-grpc-type" (unary / *-streaming) is present
-//   - WebSocket → "x-authz-traffic-type: websocket"
-//   - REST/JSON → "x-authz-traffic-type: non_grpc"
+// protoLabel derives the coarse traffic class for metrics from the headers the
+// WASM filter stamps on the reconstructed HTTP/1.1 subrequest. Deliberately
+// coarse — grpc is a single class here (no streaming sub-types; that breakdown
+// lives in the filter's own metrics):
+//   - grpc      → "x-grpc-type" is present
+//   - websocket → "x-authz-traffic-type: websocket"
+//   - json      → non-gRPC with a JSON content-type
+//   - other     → any other non-gRPC body (HTML, text, form, binary, …)
 //
 // Header lookups are case-insensitive (net/http canonicalizes names).
 func protoLabel(r *http.Request) string {
 	if r.Header.Get("X-Grpc-Type") != "" {
 		return "grpc"
 	}
-	switch r.Header.Get("X-Authz-Traffic-Type") {
-	case "websocket":
+	if r.Header.Get("X-Authz-Traffic-Type") == "websocket" {
 		return "websocket"
-	case "non_grpc":
-		return "rest"
 	}
-	return "unknown"
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
+		return "json"
+	}
+	return "other"
 }
 
 // logDecision emits a single access-log line per request. To keep high-RPS,
@@ -331,6 +333,11 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 		default:
 			h.metrics.IncWAFResult(metrics.WAFError)
 			h.metrics.ObserveWAFLatency(metrics.WAFError, elapsed)
+			// A timeout is the dominant kind of WAF error worth alerting on
+			// separately; count it as a drill-down of the generic error result.
+			if waf.IsTimeout(err) {
+				h.metrics.IncWAFTimeout()
+			}
 		}
 		// The verdict follows the fail-open/closed posture; only the reason text
 		// distinguishes why the WAF was not consulted. Logged at Debug to avoid

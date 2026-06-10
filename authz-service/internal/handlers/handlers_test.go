@@ -224,3 +224,41 @@ func BenchmarkAuthzHandlerWithBody(b *testing.B) {
 		handler.ServeHTTP(w, req)
 	}
 }
+
+// TestProtoLabel locks the coarse traffic-class mapping: grpc / websocket / json
+// / other (no gRPC streaming sub-types at this layer).
+func TestProtoLabel(t *testing.T) {
+	cases := []struct {
+		name        string
+		grpcType    string
+		trafficType string
+		contentType string
+		want        string
+	}{
+		{"grpc wins over content-type", "unary", "", "application/json", "grpc"},
+		{"websocket", "", "websocket", "text/plain", "websocket"},
+		{"json", "", "non_grpc", "application/json", "json"},
+		{"json with charset", "", "non_grpc", "application/json; charset=utf-8", "json"},
+		{"vendor +json", "", "non_grpc", "application/vnd.api+json", "json"},
+		{"html is other", "", "non_grpc", "text/html", "other"},
+		{"form is other", "", "non_grpc", "application/x-www-form-urlencoded", "other"},
+		{"no headers is other", "", "", "", "other"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/x", nil)
+			if tc.grpcType != "" {
+				r.Header.Set("X-Grpc-Type", tc.grpcType)
+			}
+			if tc.trafficType != "" {
+				r.Header.Set("X-Authz-Traffic-Type", tc.trafficType)
+			}
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			if got := protoLabel(r); got != tc.want {
+				t.Errorf("protoLabel = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

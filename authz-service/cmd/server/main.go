@@ -77,6 +77,8 @@ func main() {
 
 	// Initialize metrics
 	m := metrics.New()
+	// Publish the operating posture (fail-open vs fail-closed) once at startup.
+	m.SetOperationState(cfg.FailOpen)
 	if cfg.EnableMetrics {
 		log.Info("Metrics enabled on /metrics endpoint")
 	}

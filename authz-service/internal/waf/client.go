@@ -290,6 +290,21 @@ func IsAllowed(statusCode int) bool {
 	return statusCode >= 200 && statusCode < 400
 }
 
+// IsTimeout reports whether a Decide error was caused by a timeout — the per-call
+// deadline (WAF_TIMEOUT) elapsing or a net-level timeout. A caller cancellation
+// (context.Canceled, e.g. an aborted gRPC stream) is deliberately NOT a timeout:
+// that is the client giving up, not the WAF being slow.
+func IsTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var nerr net.Error
+	return errors.As(err, &nerr) && nerr.Timeout()
+}
+
 // clientAuthority returns the caller's original host/authority. In HTTP/2 this
 // is the :authority pseudo-header; in HTTP/1.1 it is the Host header (r.Host).
 func clientAuthority(r *http.Request) string {
