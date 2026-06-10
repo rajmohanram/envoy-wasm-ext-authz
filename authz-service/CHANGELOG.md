@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v3.0.0...authz-service-v4.0.0) (2026-06-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **security:** plaintext deployments (no TLS_CERT_FILE/TLS_KEY_FILE) now default to port 8080 instead of 8443. Set PORT=8443 explicitly to keep the old binding.
+
+### CI
+
+* **security:** native security scanning — gosec, govulncheck, OSV, Trivy, cargo-deny, CodeQL ([#41](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/41)) ([36422f6](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/36422f6517c0a5270b15e52aadd274360e31042e))
+
 ## [3.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v2.0.0...authz-service-v3.0.0) (2026-06-09)
 
 

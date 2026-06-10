@@ -1,4 +1,4 @@
 {
-  "authz-service": "3.0.0",
+  "authz-service": "4.0.0",
   "wasm-plugin": "0.2.0"
 }
