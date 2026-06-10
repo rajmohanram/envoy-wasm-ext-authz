@@ -355,6 +355,13 @@ jobs:
             -o target/wasm32-wasip1/release/grpc_authz_filter.wasm
           ls -lh target/wasm32-wasip1/release/grpc_authz_filter.wasm
 
+      # Boot the optimized module in real Envoy and assert the V8 VM loads and
+      # serves. Catches the class of failure that shipped in v0.3.0 (a wasm-opt
+      # encoding that segfaulted Envoy at module load) — which neither the unit
+      # tests nor wasm-opt validation detect, only actually loading it does.
+      - name: Smoke-test wasm loads in Envoy
+        run: bash ci/smoke-test.sh target/wasm32-wasip1/release/grpc_authz_filter.wasm
+
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v7
         with:

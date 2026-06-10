@@ -199,6 +199,12 @@ jobs:
             -o target/wasm32-wasip1/release/grpc_authz_filter.wasm
           ls -lh target/wasm32-wasip1/release/grpc_authz_filter.wasm
 
+      # Gate the release: boot the optimized module in real Envoy and assert the
+      # V8 VM loads and serves BEFORE attaching it. This is exactly the check that
+      # was missing when v0.3.0 shipped an artifact that segfaulted Envoy.
+      - name: Smoke-test wasm loads in Envoy
+        run: bash ci/smoke-test.sh target/wasm32-wasip1/release/grpc_authz_filter.wasm
+
       - name: Attach .wasm to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
