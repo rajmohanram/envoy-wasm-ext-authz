@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.4.0...wasm-plugin-v0.4.1) (2026-06-10)
+
+
+### Refactoring
+
+* **wasm-plugin:** production-safe log levels for high-RPS deployments ([#48](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/48)) ([4944b7f](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/4944b7fed3d9e7ad58094e19477358084d562c40))
+
 ## [0.4.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.3.1...wasm-plugin-v0.4.0) (2026-06-10)
 
 
