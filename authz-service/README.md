@@ -37,7 +37,9 @@ Set via environment variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PORT` | `8443` | Main authorization server port |
+| `PORT` | `8443` (TLS) / `8080` (plaintext) | Main authorization server port; default tracks the serving mode |
+| `TLS_CERT_FILE` | _(unset)_ | TLS certificate path; TLS is enabled only when both cert and key are set |
+| `TLS_KEY_FILE` | _(unset)_ | TLS private key path. When unset, the server speaks plaintext h2c (HTTP/2 prior-knowledge) + HTTP/1.1 |
 | `LOG_LEVEL` | `info` | Log level: debug, info, warn, error |
 | `MAX_REQUEST_SIZE` | `262144` | Max request size in bytes (256KB) |
 | `READ_TIMEOUT` | `10` | Read timeout in seconds |
