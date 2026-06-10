@@ -623,16 +623,17 @@ impl GrpcAuthzFilter {
             .and_then(|response| response["allowed"].as_bool())
             .unwrap_or(self.fail_open);
 
+        let proto = self.message_proto(is_response);
         if is_allowed {
             self.verdicts_mut(is_response).allowed += 1;
-            crate::metrics::allowed(crate::metrics::Proto::Websocket);
+            crate::metrics::allowed(proto);
             debug!(
                 "[grpc_authz_filter] [WebSocket] {} frame #{} authorized (call_id: {})",
                 direction, frame_index, token_id
             );
         } else {
             self.verdicts_mut(is_response).denied += 1;
-            crate::metrics::denied(crate::metrics::Proto::Websocket);
+            crate::metrics::denied(proto);
             error!(
                 "[grpc_authz_filter] [WebSocket] {} frame #{} DENIED (call_id: {})",
                 direction, frame_index, token_id

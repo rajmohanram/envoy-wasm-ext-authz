@@ -6,17 +6,24 @@
 //! authz-service's `authz_*` series.
 //!
 //! proxy-wasm metrics are flat (no labels), so the protocol dimension on the
-//! allow/deny counters is encoded as separate named series (grpc/rest/websocket);
-//! the "any protocol" total is their PromQL sum.
+//! allow/deny counters is encoded as separate named series — gRPC split by
+//! streaming sub-type, REST split by JSON-vs-other, plus websocket; the "any
+//! protocol" or "all gRPC" totals are their PromQL sums.
 //!
 //! Series:
-//!   wasm_authz_allowed_{grpc,rest,websocket}_total   messages allowed + forwarded
-//!   wasm_authz_denied_{grpc,rest,websocket}_total    messages denied by the WAF
+//!   wasm_authz_allowed_{grpc_unary,grpc_client_stream,grpc_server_stream,
+//!                       grpc_bidi_stream,websocket,rest_json,others}_total
+//!                                                    messages allowed + forwarded
+//!   wasm_authz_denied_{…same 7…}_total               messages denied by the WAF
+//!   wasm_authz_allowed_total                         all allowed (sum over protocols)
+//!   wasm_authz_denied_total                          all denied (sum over protocols)
 //!   wasm_authz_dispatch_failed_total                 WAF/authz unreachable
 //!   wasm_authz_uninspectable_denied_total            denied (could not inspect) by policy
 //!   wasm_authz_latency_ms (histogram)                per-message authz round-trip
 //!   wasm_authz_inflight (gauge)                      in-flight authz calls (per worker)
 //!   wasm_authz_throttled_total                       batches shrunk by the global in-flight budget
+//!   wasm_authz_mode_fail_close (gauge)              1 when operating fail-closed, else 0
+//!   wasm_authz_mode_fail_open (gauge)              1 when operating fail-open, else 0
 //!
 //! Metric IDs are defined once per VM (lazily, idempotent — Envoy dedups by name)
 //! and cached. The WASM VM is single-threaded per Envoy worker, so a `thread_local`
@@ -26,18 +33,30 @@ use proxy_wasm::hostcalls;
 use proxy_wasm::types::MetricType;
 use std::cell::Cell;
 
-/// Origin protocol of the inspected message, used to pick the per-protocol series.
+/// Traffic class of the inspected message, used to pick the per-protocol series.
+/// gRPC is split by streaming sub-type; non-gRPC is split into JSON vs everything
+/// else, with WebSocket frames kept as their own class. The classification is
+/// computed by `GrpcAuthzFilter::message_proto`.
 #[derive(Clone, Copy)]
 pub enum Proto {
-    Grpc = 0,
-    Rest = 1,
-    Websocket = 2,
+    GrpcUnary = 0,
+    GrpcClientStream = 1,
+    GrpcServerStream = 2,
+    GrpcBidiStream = 3,
+    Websocket = 4,
+    RestJson = 5,
+    Others = 6,
 }
 
 #[derive(Clone, Copy)]
 struct Ids {
-    allowed: [u32; 3],
-    denied: [u32; 3],
+    allowed: [u32; 7],
+    denied: [u32; 7],
+    // Protocol-agnostic grand totals, incremented alongside the per-protocol
+    // series on every verdict so a dashboard/alert can use them directly without
+    // a PromQL sum over the per-protocol names.
+    allowed_total: u32,
+    denied_total: u32,
     dispatch_failed: u32,
     uninspectable_denied: u32,
     latency_ms: u32,
@@ -45,6 +64,12 @@ struct Ids {
     #[cfg_attr(test, allow(dead_code))]
     inflight: u32,
     throttled: u32,
+    // Operating-mode gauges (mutually exclusive 0/1), set once at config time.
+    // Only set via `mode()`, which host-side unit tests compile out.
+    #[cfg_attr(test, allow(dead_code))]
+    mode_fail_close: u32,
+    #[cfg_attr(test, allow(dead_code))]
+    mode_fail_open: u32,
 }
 
 thread_local! {
@@ -63,23 +88,36 @@ fn ids() -> Ids {
         let histogram =
             |name| hostcalls::define_metric(MetricType::Histogram, name).unwrap_or(UNSET);
         let gauge = |name| hostcalls::define_metric(MetricType::Gauge, name).unwrap_or(UNSET);
-        // Order matches `Proto as usize`: [grpc, rest, websocket].
+        // Order matches `Proto as usize`: [grpc_unary, grpc_client_stream,
+        // grpc_server_stream, grpc_bidi_stream, websocket, rest_json, others].
         let ids = Ids {
             allowed: [
-                counter("wasm_authz_allowed_grpc_total"),
-                counter("wasm_authz_allowed_rest_total"),
+                counter("wasm_authz_allowed_grpc_unary_total"),
+                counter("wasm_authz_allowed_grpc_client_stream_total"),
+                counter("wasm_authz_allowed_grpc_server_stream_total"),
+                counter("wasm_authz_allowed_grpc_bidi_stream_total"),
                 counter("wasm_authz_allowed_websocket_total"),
+                counter("wasm_authz_allowed_rest_json_total"),
+                counter("wasm_authz_allowed_others_total"),
             ],
             denied: [
-                counter("wasm_authz_denied_grpc_total"),
-                counter("wasm_authz_denied_rest_total"),
+                counter("wasm_authz_denied_grpc_unary_total"),
+                counter("wasm_authz_denied_grpc_client_stream_total"),
+                counter("wasm_authz_denied_grpc_server_stream_total"),
+                counter("wasm_authz_denied_grpc_bidi_stream_total"),
                 counter("wasm_authz_denied_websocket_total"),
+                counter("wasm_authz_denied_rest_json_total"),
+                counter("wasm_authz_denied_others_total"),
             ],
+            allowed_total: counter("wasm_authz_allowed_total"),
+            denied_total: counter("wasm_authz_denied_total"),
             dispatch_failed: counter("wasm_authz_dispatch_failed_total"),
             uninspectable_denied: counter("wasm_authz_uninspectable_denied_total"),
             latency_ms: histogram("wasm_authz_latency_ms"),
             inflight: gauge("wasm_authz_inflight"),
             throttled: counter("wasm_authz_throttled_total"),
+            mode_fail_close: gauge("wasm_authz_mode_fail_close"),
+            mode_fail_open: gauge("wasm_authz_mode_fail_open"),
         };
         cell.set(Some(ids));
         ids
@@ -96,13 +134,17 @@ fn inc(id: u32) {
 /// A message was authorized (allowed) and forwarded to the backend.
 #[inline]
 pub fn allowed(proto: Proto) {
-    inc(ids().allowed[proto as usize]);
+    let ids = ids();
+    inc(ids.allowed[proto as usize]);
+    inc(ids.allowed_total);
 }
 
 /// A message was denied by the WAF — the stream is terminated / message blocked.
 #[inline]
 pub fn denied(proto: Proto) {
-    inc(ids().denied[proto as usize]);
+    let ids = ids();
+    inc(ids.denied[proto as usize]);
+    inc(ids.denied_total);
 }
 
 /// An authz dispatch to the WAF cluster failed (WAF/authz unreachable).
@@ -144,4 +186,22 @@ pub fn inflight(now: u64) {
 #[inline]
 pub fn throttled() {
     inc(ids().throttled);
+}
+
+/// Publish the filter's operating mode as two mutually-exclusive 0/1 gauges
+/// (`wasm_authz_mode_fail_close` / `wasm_authz_mode_fail_open`). Set once per
+/// worker VM from `on_configure` so the fail-open vs fail-closed posture is
+/// visible in Envoy stats. (Compiled out for host-side unit tests, which have no
+/// proxy-wasm host functions.)
+#[cfg_attr(test, allow(dead_code))]
+#[inline]
+pub fn mode(fail_open: bool) {
+    let ids = ids();
+    let (close_val, open_val) = if fail_open { (0, 1) } else { (1, 0) };
+    if ids.mode_fail_close != UNSET {
+        let _ = hostcalls::record_metric(ids.mode_fail_close, close_val);
+    }
+    if ids.mode_fail_open != UNSET {
+        let _ = hostcalls::record_metric(ids.mode_fail_open, open_val);
+    }
 }

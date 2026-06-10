@@ -1001,6 +1001,10 @@ impl GrpcAuthzFilter {
     ) {
         use crate::constants::MAX_AUTHZ_RESPONSE_SIZE;
 
+        // This path only runs for gRPC streaming messages, so the class is one of
+        // the grpc_* sub-types and is stable for the whole callback — resolve once.
+        let proto = self.message_proto(is_response_authz);
+
         // Security: Validate response size to prevent DOS
         if body_size > MAX_AUTHZ_RESPONSE_SIZE {
             if self.fail_open {
@@ -1010,7 +1014,7 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).allowed += 1;
-                crate::metrics::allowed(crate::metrics::Proto::Grpc);
+                crate::metrics::allowed(proto);
             } else {
                 error_sampled!(
                     LOG_SAMPLE_EVERY,
@@ -1018,7 +1022,7 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).denied += 1;
-                crate::metrics::denied(crate::metrics::Proto::Grpc);
+                crate::metrics::denied(proto);
 
                 // Send denial response
                 if is_response_authz {
@@ -1062,14 +1066,14 @@ impl GrpcAuthzFilter {
                             message_index, service_method, call_id
                         );
                         self.verdicts_mut(is_response_authz).allowed += 1;
-                        crate::metrics::allowed(crate::metrics::Proto::Grpc);
+                        crate::metrics::allowed(proto);
                     } else {
                         warn!(
                             "[grpc_authz_filter] Msg #{} AUTHZ DENY: {} - {} (call_id: {})",
                             message_index, service_method, reason, call_id
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
-                        crate::metrics::denied(crate::metrics::Proto::Grpc);
+                        crate::metrics::denied(proto);
 
                         // Send denial response immediately
                         if is_response_authz {
@@ -1099,7 +1103,7 @@ impl GrpcAuthzFilter {
                             message_index, e
                         );
                         self.verdicts_mut(is_response_authz).allowed += 1;
-                        crate::metrics::allowed(crate::metrics::Proto::Grpc);
+                        crate::metrics::allowed(proto);
                     } else {
                         error_sampled!(
                             LOG_SAMPLE_EVERY,
@@ -1107,7 +1111,7 @@ impl GrpcAuthzFilter {
                             message_index, e
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
-                        crate::metrics::denied(crate::metrics::Proto::Grpc);
+                        crate::metrics::denied(proto);
 
                         if is_response_authz {
                             self.send_http_response(
@@ -1141,7 +1145,7 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).allowed += 1;
-                crate::metrics::allowed(crate::metrics::Proto::Grpc);
+                crate::metrics::allowed(proto);
             } else {
                 error_sampled!(
                     LOG_SAMPLE_EVERY,
@@ -1149,7 +1153,7 @@ impl GrpcAuthzFilter {
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).denied += 1;
-                crate::metrics::denied(crate::metrics::Proto::Grpc);
+                crate::metrics::denied(proto);
 
                 if is_response_authz {
                     self.send_http_response(

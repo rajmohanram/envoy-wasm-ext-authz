@@ -7,7 +7,8 @@
 //! - Size validation
 
 use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_REQUEST_SIZE};
-use crate::types::{AuthzContext, GrpcAuthzFilter};
+use crate::metrics::Proto;
+use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::{error_sampled, warn_sampled};
 use log::{debug, error};
 use proxy_wasm::traits::{Context, HttpContext};
@@ -608,6 +609,54 @@ impl GrpcAuthzFilter {
             header(":method").unwrap_or("-"),
             header(":path").unwrap_or("-")
         )
+    }
+
+    /// Classify the message being authorized into its metrics [`Proto`] bucket.
+    ///
+    /// Single source of truth for the `wasm_authz_(allowed|denied)_<proto>_total`
+    /// label. Cheap on the gRPC hot path — the streaming sub-type is already
+    /// resolved into `grpc_method_type` (a cached enum match, no scan, and
+    /// direction-independent). WebSocket short-circuits on the connection flag /
+    /// upgrade header. Only the low-volume non-gRPC single-call path pays a
+    /// content-type scan, and it inspects the body's own direction:
+    /// `content-type` containing "json" → `rest_json`, else `others`.
+    pub(crate) fn message_proto(&self, is_response: bool) -> Proto {
+        if let Some(mt) = self.grpc_method_type {
+            return match mt {
+                GrpcMethodType::Unary => Proto::GrpcUnary,
+                GrpcMethodType::ClientStreaming => Proto::GrpcClientStream,
+                GrpcMethodType::ServerStreaming => Proto::GrpcServerStream,
+                GrpcMethodType::BidirectionalStreaming => Proto::GrpcBidiStream,
+            };
+        }
+        // Post-upgrade frames and the 101 response carry `is_websocket_connection`;
+        // the upgrade *request* is caught by its `Upgrade: websocket` header so the
+        // whole WebSocket lifecycle buckets consistently.
+        if self.is_websocket_connection || self.has_websocket_upgrade() {
+            return Proto::Websocket;
+        }
+        let headers = if is_response {
+            &self.response_headers
+        } else {
+            &self.request_headers
+        };
+        let is_json = headers.iter().any(|(n, v)| {
+            n.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("json")
+        });
+        if is_json {
+            Proto::RestJson
+        } else {
+            Proto::Others
+        }
+    }
+
+    /// Whether the captured request carries a WebSocket `Upgrade` header. Mirrors
+    /// the detection in `on_http_request_headers` so the handshake request, the
+    /// 101 response, and the post-upgrade frames all classify as `websocket`.
+    fn has_websocket_upgrade(&self) -> bool {
+        self.request_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+        })
     }
 
     /// Handle dispatch HTTP call errors

@@ -183,16 +183,25 @@ series):
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `wasm_authz_allowed_{grpc,rest,websocket}_total` | counter | messages allowed + forwarded |
-| `wasm_authz_denied_{grpc,rest,websocket}_total` | counter | messages denied by the WAF |
+| `wasm_authz_allowed_<proto>_total` | counter | messages allowed + forwarded, per traffic class |
+| `wasm_authz_denied_<proto>_total` | counter | messages denied by the WAF, per traffic class |
+| `wasm_authz_allowed_total` | counter | all messages allowed (protocol-agnostic grand total) |
+| `wasm_authz_denied_total` | counter | all messages denied (protocol-agnostic grand total) |
 | `wasm_authz_dispatch_failed_total` | counter | WAF/authz unreachable |
 | `wasm_authz_uninspectable_denied_total` | counter | denied because the message couldn't be inspected |
 | `wasm_authz_latency_ms` | histogram | per-message authz round-trip (dispatch → verdict) |
 | `wasm_authz_inflight` | gauge | in-flight authz calls in this worker's VM |
 | `wasm_authz_throttled_total` | counter | per-callback batches shrunk by the global in-flight budget (`max_global_inflight_authz`) — the authz path is saturated and backpressure is active |
+| `wasm_authz_mode_fail_close` | gauge | `1` when the filter is operating fail-closed, else `0` (set once at config time, per worker) |
+| `wasm_authz_mode_fail_open` | gauge | `1` when the filter is operating fail-open, else `0` (mutually exclusive with the above) |
 
-The per-protocol total is the PromQL sum. The latency histogram is the **outer**
-band that contains the authz-service handler and WAF-call latencies.
+`<proto>` is the traffic class (classified by `GrpcAuthzFilter::message_proto`):
+`grpc_unary`, `grpc_client_stream`, `grpc_server_stream`, `grpc_bidi_stream`,
+`websocket`, `rest_json` (non-gRPC body whose `content-type` contains "json"),
+or `others` (any other non-gRPC body). The all-gRPC or any-protocol total is the
+PromQL sum (e.g. `sum(rate(wasm_authz_allowed_grpc_.+_total[…]))`). The latency
+histogram is the **outer** band that contains the authz-service handler and
+WAF-call latencies.
 
 ## Failure behavior
 
