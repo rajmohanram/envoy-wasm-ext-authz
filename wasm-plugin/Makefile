@@ -9,11 +9,18 @@ build-rust:
 	@mkdir -p bin
 	cp target/wasm32-wasip1/release/grpc_authz_filter.wasm bin/grpc_authz_filter.wasm
 	@# Further size-optimize with binaryen's wasm-opt if available (-Oz).
-	@# -all enables the wasm features (bulk-memory, etc.) rustc emits; wasm-opt
-	@# disables them by default and otherwise fails validation.
+	@# Enable ONLY the features rustc emits (bulk-memory etc.; `strip = true`
+	@# removes the target_features section, so they must be listed explicitly).
+	@# NEVER use `-all`: with --enable-gc, binaryen emits the isorecursive
+	@# type-section encoding, which SEGFAULTS Envoy's V8 at module load
+	@# (reproduced on Envoy 1.37/1.38 — wasm-plugin-v0.3.0 release artifact).
+	@# If rustc starts emitting a new feature, wasm-opt fails validation loudly
+	@# here — add that one flag, never -all.
 	@if command -v wasm-opt >/dev/null 2>&1; then \
-		echo "→ wasm-opt -Oz -all"; \
-		wasm-opt -Oz -all bin/grpc_authz_filter.wasm -o bin/grpc_authz_filter.wasm; \
+		echo "→ wasm-opt -Oz (explicit rustc feature set)"; \
+		wasm-opt -Oz --enable-bulk-memory --enable-sign-ext \
+			--enable-mutable-globals --enable-nontrapping-float-to-int \
+			bin/grpc_authz_filter.wasm -o bin/grpc_authz_filter.wasm; \
 	else \
 		echo "⚠ wasm-opt not found (install binaryen) — skipping extra size optimization"; \
 	fi

@@ -157,7 +157,8 @@ jobs:
 
   # ============================================
   # WASM filter binary → GitHub Release asset
-  # Same build as CI: rust 1.96 / wasm32-wasip1 / wasm-opt -Oz -all (binaryen 130).
+  # Same build as CI: rust 1.96 / wasm32-wasip1 / wasm-opt -Oz with the explicit
+  # rustc feature set (binaryen 130) — see the wasm-opt step for why never -all.
   # ============================================
   build-wasm:
     name: Build WASM filter
@@ -180,12 +181,20 @@ jobs:
 
       - name: Optimize with wasm-opt (binaryen)
         run: |
-          # Pinned binaryen; -all enables the wasm features (bulk-memory, etc.)
-          # rustc emits, which wasm-opt disables by default.
+          # Pinned binaryen. Enable ONLY the features rustc emits (bulk-memory
+          # etc.; `strip = true` removes the target_features section, so they
+          # must be listed explicitly). NEVER use `-all`: with --enable-gc,
+          # binaryen emits the isorecursive type-section encoding, which
+          # SEGFAULTS Envoy's V8 at module load (reproduced on Envoy 1.37/1.38
+          # — wasm-plugin-v0.3.0 artifact). If rustc starts emitting a new
+          # feature, wasm-opt fails validation loudly here — add that one flag,
+          # never -all.
           BINARYEN=version_130
           curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN}/binaryen-${BINARYEN}-x86_64-linux.tar.gz" \
             | tar -xz -C /tmp
-          /tmp/binaryen-${BINARYEN}/bin/wasm-opt -Oz -all \
+          /tmp/binaryen-${BINARYEN}/bin/wasm-opt -Oz \
+            --enable-bulk-memory --enable-sign-ext \
+            --enable-mutable-globals --enable-nontrapping-float-to-int \
             target/wasm32-wasip1/release/grpc_authz_filter.wasm \
             -o target/wasm32-wasip1/release/grpc_authz_filter.wasm
           ls -lh target/wasm32-wasip1/release/grpc_authz_filter.wasm
