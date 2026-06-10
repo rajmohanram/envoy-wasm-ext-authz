@@ -42,8 +42,10 @@
 //! - **Fail-open**: Logs warning and allows traffic (resilience priority)
 //! - **Fail-closed**: Logs error and denies traffic (security priority)
 
+use crate::constants::LOG_SAMPLE_EVERY;
 use crate::types::GrpcAuthzFilter;
-use log::{debug, error, warn};
+use crate::{error_sampled, warn_sampled};
+use log::debug;
 use prost_reflect::{DynamicMessage, MessageDescriptor};
 use proxy_wasm::traits::HttpContext;
 use proxy_wasm::types::*;
@@ -238,22 +240,19 @@ impl GrpcAuthzFilter {
             }
             Err(e) => {
                 crate::metrics::dispatch_failed();
-                error!(
-                    "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}",
-                    current_message_index, e
-                );
-
                 // Fallback based on fail_open
                 if self.fail_open {
-                    warn!(
-                        "[grpc_authz_filter] Allowing request msg #{} due to dispatch failure (fail-open)",
-                        current_message_index
+                    warn_sampled!(
+                        LOG_SAMPLE_EVERY,
+                        "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}. Allowing (fail-open)",
+                        current_message_index, e
                     );
                     Action::Continue
                 } else {
-                    error!(
-                        "[grpc_authz_filter] Denying request msg #{} due to dispatch failure (fail-closed)",
-                        current_message_index
+                    error_sampled!(
+                        LOG_SAMPLE_EVERY,
+                        "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}. Denying (fail-closed)",
+                        current_message_index, e
                     );
                     self.send_http_response(
                         403,
@@ -403,22 +402,19 @@ impl GrpcAuthzFilter {
             }
             Err(e) => {
                 crate::metrics::dispatch_failed();
-                error!(
-                    "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}",
-                    current_message_index, e
-                );
-
                 // Fallback based on fail_open
                 if self.fail_open {
-                    warn!(
-                        "[grpc_authz_filter] Allowing msg #{} due to dispatch failure (fail-open)",
-                        current_message_index
+                    warn_sampled!(
+                        LOG_SAMPLE_EVERY,
+                        "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}. Allowing (fail-open)",
+                        current_message_index, e
                     );
                     Action::Continue
                 } else {
-                    error!(
-                        "[grpc_authz_filter] Denying msg #{} due to dispatch failure (fail-closed)",
-                        current_message_index
+                    error_sampled!(
+                        LOG_SAMPLE_EVERY,
+                        "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}. Denying (fail-closed)",
+                        current_message_index, e
                     );
                     self.send_http_response(
                         200,

@@ -36,6 +36,66 @@ use log::debug;
 use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, ReflectMessage};
 use std::collections::HashMap;
 
+/// Whether the `n`-th occurrence of a sampled log is emitted at full severity:
+/// the 1st always, then every `every`-th. Extracted from the sampling macros so
+/// the policy is unit-testable.
+pub fn log_sample_hit(n: u64, every: u64) -> bool {
+    n == 1 || n.is_multiple_of(every)
+}
+
+/// Per-call-site sampled `warn!` for degraded-path logs that fire once per
+/// message/frame and would otherwise flood the console during an outage
+/// (~1000 lines/sec at production RPS). Each expansion owns its own occurrence
+/// counter — proxy-wasm VMs are single-threaded per worker, so a
+/// `thread_local` `Cell` is safe and lock-free. The 1st occurrence and every
+/// `$every`-th are emitted at warn with an occurrence suffix; the suppressed
+/// ones are still emitted at debug, so debug-level runs see every event.
+#[macro_export]
+macro_rules! warn_sampled {
+    ($every:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {{
+        ::std::thread_local! {
+            static COUNT: ::core::cell::Cell<u64> = const { ::core::cell::Cell::new(0) };
+        }
+        let n = COUNT.with(|c| {
+            let v = c.get().wrapping_add(1);
+            c.set(v);
+            v
+        });
+        if $crate::utils::log_sample_hit(n, $every) {
+            ::log::warn!(
+                concat!($fmt, " (occurrence #{}, sampled 1/{})")
+                $(, $arg)*, n, $every
+            );
+        } else {
+            ::log::debug!($fmt $(, $arg)*);
+        }
+    }};
+}
+
+/// Sampled `error!` — same policy as [`warn_sampled!`], for per-message
+/// fail-closed paths that storm during an authz outage.
+#[macro_export]
+macro_rules! error_sampled {
+    ($every:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {{
+        ::std::thread_local! {
+            static COUNT: ::core::cell::Cell<u64> = const { ::core::cell::Cell::new(0) };
+        }
+        let n = COUNT.with(|c| {
+            let v = c.get().wrapping_add(1);
+            c.set(v);
+            v
+        });
+        if $crate::utils::log_sample_hit(n, $every) {
+            ::log::error!(
+                concat!($fmt, " (occurrence #{}, sampled 1/{})")
+                $(, $arg)*, n, $every
+            );
+        } else {
+            ::log::debug!($fmt $(, $arg)*);
+        }
+    }};
+}
+
 /// Build the precomputed route table (P1) from a loaded descriptor pool.
 ///
 /// Walks every service/method once and keys each by its canonical gRPC path
@@ -940,5 +1000,33 @@ mod grpc_frame_tests {
         let (msgs, consumed) = parse_grpc_frames(&buf, 3);
         assert_eq!(msgs.len(), 3); // capped
         assert_eq!(consumed, 3 * frame(0, b"x").len()); // only 3 frames consumed
+    }
+}
+
+#[cfg(test)]
+mod log_sampling_tests {
+    use super::log_sample_hit;
+
+    #[test]
+    fn first_occurrence_always_logs() {
+        assert!(log_sample_hit(1, 100));
+    }
+
+    #[test]
+    fn intermediate_occurrences_suppressed() {
+        for n in 2..100 {
+            assert!(
+                !log_sample_hit(n, 100),
+                "occurrence {n} should be suppressed"
+            );
+        }
+        assert!(!log_sample_hit(101, 100));
+    }
+
+    #[test]
+    fn every_nth_occurrence_logs() {
+        assert!(log_sample_hit(100, 100));
+        assert!(log_sample_hit(200, 100));
+        assert!(log_sample_hit(10_000, 100));
     }
 }

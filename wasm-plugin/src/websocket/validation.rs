@@ -4,7 +4,8 @@
 
 use super::config::{ParseError, ParserConfig};
 use super::frame::WebSocketOpCode;
-use log::warn;
+use crate::constants::LOG_SAMPLE_EVERY;
+use crate::warn_sampled;
 
 /// Validate frame payload
 ///
@@ -23,7 +24,10 @@ pub fn validate_payload(
         && opcode == WebSocketOpCode::Text
         && std::str::from_utf8(payload).is_err()
     {
-        warn!("[websocket] Text frame contains invalid UTF-8");
+        warn_sampled!(
+            LOG_SAMPLE_EVERY,
+            "[websocket] Text frame contains invalid UTF-8"
+        );
         return Err(ParseError::InvalidUtf8);
     }
 

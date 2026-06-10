@@ -101,6 +101,17 @@ pub const GRPC_FRAME_HEADER_SIZE: usize = 5;
 pub const GRPC_MIN_FRAME_SIZE: usize = GRPC_FRAME_HEADER_SIZE;
 
 // ============================================================================
+// Logging
+// ============================================================================
+
+/// Sampling rate for degraded-path logs (`warn_sampled!` / `error_sampled!`).
+/// During an authz outage every message produces a log line; at ~1000 RPS that
+/// floods the container console for the whole outage. Logging the 1st
+/// occurrence then every Nth keeps the operator signal (with an occurrence
+/// counter in the message) while capping volume; metrics still count every event.
+pub const LOG_SAMPLE_EVERY: u64 = 100;
+
+// ============================================================================
 // Parallel Authorization Configuration
 // ============================================================================
 

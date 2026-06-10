@@ -237,7 +237,10 @@ impl RootContext for GrpcAuthzRoot {
                             "error" => LogLevel::Error,
                             "critical" => LogLevel::Critical,
                             _ => {
-                                info!("[grpc_authz_filter] WARNING: Invalid log level '{}', using Info", log_level);
+                                warn!(
+                                    "[grpc_authz_filter] Invalid log level '{}', using Info",
+                                    log_level
+                                );
                                 LogLevel::Info
                             }
                         };

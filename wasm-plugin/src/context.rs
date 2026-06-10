@@ -52,13 +52,16 @@
 //! 2. `on_http_response_body()` - Parse frames, authorize each message
 //! 3. `on_http_response_trailers()` - Log gRPC status
 
-use crate::constants::{GRPC_FRAME_HEADER_SIZE, GRPC_MIN_FRAME_SIZE, MAX_BODY_SIZE};
+use crate::constants::{
+    GRPC_FRAME_HEADER_SIZE, GRPC_MIN_FRAME_SIZE, LOG_SAMPLE_EVERY, MAX_BODY_SIZE,
+};
 use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::utils::{
     auto_detect_message_types, extract_http_annotation_from_path, extract_service_method,
     is_grpc_traffic,
 };
-use log::{debug, error, info, warn};
+use crate::{error_sampled, warn_sampled};
+use log::{debug, error, warn};
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
 
@@ -358,7 +361,7 @@ impl HttpContext for GrpcAuthzFilter {
                     let http_annotation_found =
                         match resolved.as_ref().and_then(|r| r.http_annotation.as_ref()) {
                             Some((http_method, http_path)) => {
-                                info!(
+                                debug!(
                                     "[grpc_authz_filter] HTTP annotation for {}: {} {}",
                                     service_method, http_method, http_path
                                 );
@@ -770,12 +773,12 @@ impl HttpContext for GrpcAuthzFilter {
                 let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
 
                 if !grpc_message.is_empty() {
-                    info!(
+                    debug!(
                         "[grpc_authz_filter] gRPC ERROR: {} - status={}, message={}",
                         service_method, grpc_status, grpc_message
                     );
                 } else {
-                    info!(
+                    debug!(
                         "[grpc_authz_filter] gRPC ERROR: {} - status={}",
                         service_method, grpc_status
                     );
@@ -1001,14 +1004,16 @@ impl GrpcAuthzFilter {
         // Security: Validate response size to prevent DOS
         if body_size > MAX_AUTHZ_RESPONSE_SIZE {
             if self.fail_open {
-                warn!(
+                warn_sampled!(
+                    LOG_SAMPLE_EVERY,
                     "[grpc_authz_filter] Authz response too large for msg #{}. Allowing (fail-open)",
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).allowed += 1;
                 crate::metrics::allowed(crate::metrics::Proto::Grpc);
             } else {
-                error!(
+                error_sampled!(
+                    LOG_SAMPLE_EVERY,
                     "[grpc_authz_filter] Authz response too large for msg #{}. Denying (fail-closed)",
                     message_index
                 );
@@ -1088,14 +1093,16 @@ impl GrpcAuthzFilter {
                 }
                 Err(e) => {
                     if self.fail_open {
-                        info!(
+                        warn_sampled!(
+                            LOG_SAMPLE_EVERY,
                             "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Allowing (fail-open)",
                             message_index, e
                         );
                         self.verdicts_mut(is_response_authz).allowed += 1;
                         crate::metrics::allowed(crate::metrics::Proto::Grpc);
                     } else {
-                        error!(
+                        error_sampled!(
+                            LOG_SAMPLE_EVERY,
                             "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Denying (fail-closed)",
                             message_index, e
                         );
@@ -1128,14 +1135,16 @@ impl GrpcAuthzFilter {
         } else {
             // No response body from authz service
             if self.fail_open {
-                info!(
+                warn_sampled!(
+                    LOG_SAMPLE_EVERY,
                     "[grpc_authz_filter] No response from authz service for msg #{}. Allowing (fail-open)",
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).allowed += 1;
                 crate::metrics::allowed(crate::metrics::Proto::Grpc);
             } else {
-                error!(
+                error_sampled!(
+                    LOG_SAMPLE_EVERY,
                     "[grpc_authz_filter] No response from authz service for msg #{}. Denying (fail-closed)",
                     message_index
                 );
