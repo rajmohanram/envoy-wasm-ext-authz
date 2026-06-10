@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.4.1...wasm-plugin-v0.4.2) (2026-06-10)
+
+
+### Bug Fixes
+
+* **wasm-plugin:** make descriptor-fetch failure logs actionable ([#50](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/50)) ([55ea19b](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/55ea19b09cb9fd1aeb976a353d1d8438991a720e))
+
 ## [0.4.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.4.0...wasm-plugin-v0.4.1) (2026-06-10)
 
 
