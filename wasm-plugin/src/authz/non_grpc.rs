@@ -28,7 +28,6 @@
 //! The request/response body is sent AS-IS (raw bytes) with original Content-Type,
 //! allowing WAF to inspect without decoding overhead.
 
-use crate::constants::AUTHZ_TIMEOUT_SECS;
 use crate::types::GrpcAuthzFilter;
 use log::{debug, error, warn};
 use proxy_wasm::traits::{Context, HttpContext};
@@ -261,7 +260,7 @@ impl GrpcAuthzFilter {
             authz_headers,
             Some(&self.request_body), // ← RAW bytes, not encoded!
             vec![],
-            std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
+            std::time::Duration::from_millis(self.authz_timeout_ms),
         ) {
             Ok(call_id) => {
                 // Track non-gRPC request authorization with unified context
@@ -388,7 +387,7 @@ impl GrpcAuthzFilter {
             authz_headers,
             Some(&self.response_buffer), // ← RAW bytes!
             vec![],
-            std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
+            std::time::Duration::from_millis(self.authz_timeout_ms),
         ) {
             Ok(call_id) => {
                 // Track non-gRPC response authorization with unified context

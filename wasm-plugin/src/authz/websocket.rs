@@ -365,7 +365,7 @@ impl GrpcAuthzFilter {
             authz_headers,
             Some(&frame.payload),
             vec![],
-            std::time::Duration::from_secs(crate::constants::AUTHZ_TIMEOUT_SECS),
+            std::time::Duration::from_millis(self.authz_timeout_ms),
         ) {
             Ok(call_id) => {
                 self.track_pending_frame_authz(call_id, is_request);

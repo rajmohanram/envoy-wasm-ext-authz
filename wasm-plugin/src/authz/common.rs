@@ -6,7 +6,7 @@
 //! - JSON validation
 //! - Size validation
 
-use crate::constants::{AUTHZ_TIMEOUT_SECS, MAX_AUTHZ_REQUEST_SIZE};
+use crate::constants::MAX_AUTHZ_REQUEST_SIZE;
 use crate::types::{AuthzContext, GrpcAuthzFilter};
 use log::{debug, error, info, warn};
 use proxy_wasm::traits::{Context, HttpContext};
@@ -441,7 +441,7 @@ impl GrpcAuthzFilter {
             authz_headers,
             Some(body_bytes),
             vec![],
-            std::time::Duration::from_secs(AUTHZ_TIMEOUT_SECS),
+            std::time::Duration::from_millis(self.authz_timeout_ms),
         )
         .map_err(AuthzDispatchError::Dispatch)
     }

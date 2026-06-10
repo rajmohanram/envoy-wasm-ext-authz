@@ -55,9 +55,12 @@ pub const MAX_RECURSION_DEPTH: usize = 32;
 // Network: Timeout and Retry Configuration
 // ============================================================================
 
-/// Authorization HTTP call timeout in seconds
-/// Used for all dispatch_http_call to authorization service
-pub const AUTHZ_TIMEOUT_SECS: u64 = 5;
+/// Default per-message authorization HTTP call timeout, in milliseconds.
+/// Used for every authz dispatch (gRPC/REST/WebSocket) unless overridden by the
+/// `authz_timeout_ms` plugin config key. 5000ms preserves the historical 5s
+/// default; production deployments typically want it much lower (e.g. 250–1000ms)
+/// so a single slow WAF verdict does not stall a stream — see `authz_timeout_ms`.
+pub const DEFAULT_AUTHZ_TIMEOUT_MS: u64 = 5000;
 
 /// Default maximum retries for descriptor fetch
 /// Used in config.rs for descriptor loading with exponential backoff

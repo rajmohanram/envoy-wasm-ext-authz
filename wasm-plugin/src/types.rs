@@ -249,6 +249,11 @@ pub struct GrpcAuthzFilter {
     /// `MAX_PARALLEL_AUTHZ`); the batch cap that bounds per-stream concurrency.
     pub max_parallel_authz: usize,
 
+    /// Per-message authz HTTP call timeout, in milliseconds. Configurable via
+    /// `authz_timeout_ms` (default `DEFAULT_AUTHZ_TIMEOUT_MS`). Bounds how long a
+    /// single message's stream is stalled waiting on the WAF verdict.
+    pub authz_timeout_ms: u64,
+
     // Failure mode handling
     pub fail_open: bool,
     /// When true (default), deny messages that cannot be inspected (decode
@@ -371,6 +376,7 @@ impl GrpcAuthzFilter {
             request_verdicts: BatchVerdicts::default(),
             response_verdicts: BatchVerdicts::default(),
             max_parallel_authz: crate::constants::MAX_PARALLEL_AUTHZ,
+            authz_timeout_ms: crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS,
             fail_open: false,
             deny_on_uninspectable: true,
             descriptor_load_failed: false,

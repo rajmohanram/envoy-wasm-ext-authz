@@ -65,6 +65,7 @@ struct PluginConfig {
     deny_on_uninspectable: Option<bool>,       // default true: deny if a message can't be inspected
     max_parallel_authz: Option<usize>,         // in-flight authz cap per stream (default 50)
     max_global_inflight_authz: Option<usize>,  // in-flight authz cap per Envoy worker, across ALL streams (default 128)
+    authz_timeout_ms: Option<u64>,             // per-message authz call timeout in ms (default 5000; lower in prod, e.g. 250–1000)
     log_level: Option<String>,
 }
 ```

@@ -47,6 +47,7 @@ pub struct PluginConfig {
     pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
     pub max_parallel_authz: Option<usize>, // Max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
     pub max_global_inflight_authz: Option<usize>, // Per-worker cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
+    pub authz_timeout_ms: Option<u64>, // Per-message authz HTTP call timeout in ms (default: DEFAULT_AUTHZ_TIMEOUT_MS = 5000). Lower (e.g. 250–1000) in production so a slow WAF verdict doesn't stall a stream.
     pub log_level: Option<String>,
 }
 
@@ -64,6 +65,7 @@ pub struct GrpcAuthzRoot {
     pub fail_open: bool,                 // Default true for safety
     pub deny_on_uninspectable: bool,     // Default true: deny messages that can't be inspected
     pub max_parallel_authz: usize, // Max in-flight authz calls per stream (0 = use MAX_PARALLEL_AUTHZ default)
+    pub authz_timeout_ms: u64, // Per-message authz call timeout in ms (0 = use DEFAULT_AUTHZ_TIMEOUT_MS)
     pub ext_authz_cluster: String, // Envoy cluster name for authz service
     pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
     // For async descriptor loading
@@ -264,6 +266,11 @@ impl RootContext for GrpcAuthzRoot {
                             .filter(|&n| n > 0)
                             .unwrap_or(crate::constants::MAX_GLOBAL_INFLIGHT_AUTHZ),
                     );
+                    // Per-message authz timeout; a configured 0 falls back to the default.
+                    self.authz_timeout_ms = config
+                        .authz_timeout_ms
+                        .filter(|&n| n > 0)
+                        .unwrap_or(crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS);
                     let descriptor_path = config.descriptor_path;
                     let ext_authz_cluster = config
                         .ext_authz_cluster
@@ -411,6 +418,13 @@ impl RootContext for GrpcAuthzRoot {
                 MAX_PARALLEL_AUTHZ
             } else {
                 self.max_parallel_authz
+            },
+            // Guard against an unconfigured root (Default = 0): hand the filter a
+            // sane per-message authz timeout.
+            authz_timeout_ms: if self.authz_timeout_ms == 0 {
+                crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS
+            } else {
+                self.authz_timeout_ms
             },
             descriptor_load_failed: self.descriptor_load_failed,
             // Envoy cluster configuration
