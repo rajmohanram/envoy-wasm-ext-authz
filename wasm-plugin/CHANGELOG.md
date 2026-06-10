@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.3.0...wasm-plugin-v0.3.1) (2026-06-10)
+
+
+### Bug Fixes
+
+* **wasm-plugin:** never run wasm-opt with -all (Envoy V8 segfault) ([#44](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/44)) ([dc3fb06](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/dc3fb069c0ccc3f9b0db9a7209ce7878d8ed2abd))
+
 ## [0.3.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.2.0...wasm-plugin-v0.3.0) (2026-06-10)
 
 
