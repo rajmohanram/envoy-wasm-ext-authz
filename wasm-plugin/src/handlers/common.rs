@@ -47,7 +47,6 @@ use crate::types::GrpcAuthzFilter;
 use crate::{error_sampled, warn_sampled};
 use log::debug;
 use prost_reflect::{DynamicMessage, MessageDescriptor};
-use proxy_wasm::traits::HttpContext;
 use proxy_wasm::types::*;
 use std::sync::Arc;
 
@@ -113,6 +112,25 @@ impl GrpcAuthzFilter {
         }
         // No resolvable request message type/descriptor → body cannot be inspected.
         self.deny_uninspectable("request message type/descriptor unavailable")
+    }
+
+    /// Fallback request authorization used when the gRPC method type did not
+    /// resolve from the descriptor (no route match). Decodes with the configured
+    /// request message type if one is available, otherwise passes through. This is
+    /// defensive: a normally-resolved gRPC request always has a method type, so
+    /// this path is rarely taken.
+    pub fn authorize_unknown_method_request(&mut self, message_bytes: &[u8]) -> Action {
+        if !self.authz_enabled {
+            return Action::Continue;
+        }
+        if let (Some(pool), Some(msg_type)) = (&self.descriptor_pool, &self.request_message_type) {
+            if let Some(descriptor) = pool.get_message_by_name(msg_type) {
+                if let Ok(dynamic_msg) = DynamicMessage::decode(descriptor, message_bytes) {
+                    return self.call_authz(&dynamic_msg);
+                }
+            }
+        }
+        Action::Continue
     }
 }
 
@@ -254,14 +272,7 @@ impl GrpcAuthzFilter {
                         "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}. Denying (fail-closed)",
                         current_message_index, e
                     );
-                    self.send_http_response(
-                        403,
-                        vec![
-                            ("grpc-status", "14"),
-                            ("grpc-message", "Service unavailable: authz dispatch failed"),
-                        ],
-                        Some(b"Service unavailable: authz dispatch failed\n"),
-                    );
+                    self.send_authz_unavailable("Service unavailable: authz dispatch failed");
                     Action::Pause
                 }
             }
@@ -416,15 +427,7 @@ impl GrpcAuthzFilter {
                         "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}. Denying (fail-closed)",
                         current_message_index, e
                     );
-                    self.send_http_response(
-                        200,
-                        vec![
-                            ("content-type", "application/grpc"),
-                            ("grpc-status", "14"),
-                            ("grpc-message", "Service unavailable: authz dispatch failed"),
-                        ],
-                        None,
-                    );
+                    self.send_authz_unavailable("Service unavailable: authz dispatch failed");
                     Action::Pause
                 }
             }

@@ -87,17 +87,7 @@ impl GrpcAuthzFilter {
                     "[grpc_authz_filter] Authz response too large. Denying (fail-closed)"
                 );
                 crate::metrics::denied(proto);
-                self.send_http_response(
-                    403,
-                    vec![
-                        ("grpc-status", "7"),
-                        (
-                            "grpc-message",
-                            "Permission denied: authz response too large",
-                        ),
-                    ],
-                    Some(b"Permission denied: authz response too large\n"),
-                );
+                self.send_authz_deny("Permission denied: authz response too large");
                 return;
             }
         }
@@ -132,12 +122,9 @@ impl GrpcAuthzFilter {
                             self.authz_subject(),
                             reason
                         );
-                        // Send deny response (no need to clear authz_pending, already removed from HashMap)
-                        self.send_http_response(
-                            403,
-                            vec![("content-type", "application/json")],
-                            Some(b"{\"error\":\"Forbidden\"}"),
-                        );
+                        // Send deny response in the traffic-class-appropriate shape
+                        // (gRPC trailers-only for gRPC; 403 JSON for REST).
+                        self.send_authz_deny(&reason);
                     }
                 }
                 Err(e) => {
@@ -161,14 +148,7 @@ impl GrpcAuthzFilter {
                             e
                         );
                         crate::metrics::denied(proto);
-                        self.send_http_response(
-                            403,
-                            vec![
-                                ("grpc-status", "7"),
-                                ("grpc-message", "Permission denied: authz service error"),
-                            ],
-                            Some(b"Permission denied: authz service error\n"),
-                        );
+                        self.send_authz_deny("Permission denied: authz service error");
                     }
                 }
             }
@@ -192,14 +172,7 @@ impl GrpcAuthzFilter {
                     "[grpc_authz_filter] No response from authz service. Denying (fail-closed)"
                 );
                 crate::metrics::denied(proto);
-                self.send_http_response(
-                    503,
-                    vec![
-                        ("grpc-status", "14"),
-                        ("grpc-message", "Service unavailable: no authz response"),
-                    ],
-                    Some(b"Service unavailable: no authz response\n"),
-                );
+                self.send_authz_unavailable("Service unavailable: no authz response");
             }
         }
 
