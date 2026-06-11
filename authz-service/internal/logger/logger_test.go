@@ -28,7 +28,7 @@ func TestLoggerLevels(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			log := New(tt.level)
+			log := New(Options{Level: tt.level, Format: "console"})
 			defer func() { _ = log.Close() }()
 
 			buf := &bytes.Buffer{}
@@ -73,7 +73,7 @@ func TestIsDebugEnabled(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.level, func(t *testing.T) {
-			log := New(tt.level)
+			log := New(Options{Level: tt.level, Format: "console"})
 			defer func() { _ = log.Close() }()
 
 			result := log.IsDebugEnabled()
@@ -116,7 +116,7 @@ func TestLoggerDebug(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("debug")
+	log := New(Options{Level: "debug", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -138,7 +138,7 @@ func TestLoggerInfo(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -160,7 +160,7 @@ func TestLoggerWarn(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("warn")
+	log := New(Options{Level: "warn", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -182,7 +182,7 @@ func TestLoggerError(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("error")
+	log := New(Options{Level: "error", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -204,7 +204,7 @@ func TestLoggerFormatting(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -223,7 +223,7 @@ func TestLoggerFilteringAtInfoLevel(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -266,7 +266,7 @@ func TestLoggerClose(t *testing.T) {
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 	defer func() { _ = os.Unsetenv("LOG_BUFFER_SIZE") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 
 	// Write some logs
 	for i := range 10 {
@@ -295,7 +295,7 @@ func TestLoggerSync(t *testing.T) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -314,7 +314,7 @@ func BenchmarkLoggerInfo(b *testing.B) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -331,7 +331,7 @@ func BenchmarkLoggerDebugFiltered(b *testing.B) {
 	_ = os.Setenv("LOG_ASYNC", "false")
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 
-	log := New("info") // Debug will be filtered
+	log := New(Options{Level: "info", Format: "console"}) // Debug will be filtered
 	defer func() { _ = log.Close() }()
 
 	buf := &bytes.Buffer{}
@@ -350,7 +350,7 @@ func BenchmarkLoggerAsync(b *testing.B) {
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 	defer func() { _ = os.Unsetenv("LOG_BUFFER_SIZE") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	b.ResetTimer()
@@ -370,7 +370,7 @@ func BenchmarkLoggerAsyncParallel(b *testing.B) {
 	defer func() { _ = os.Unsetenv("LOG_ASYNC") }()
 	defer func() { _ = os.Unsetenv("LOG_BUFFER_SIZE") }()
 
-	log := New("info")
+	log := New(Options{Level: "info", Format: "console"})
 	defer func() { _ = log.Close() }()
 
 	b.ResetTimer()

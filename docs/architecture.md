@@ -147,7 +147,7 @@ Both layers expose Prometheus metrics that **nest** — so a per-message slowdow
 can be localized (filter ⊃ authz handler ⊃ WAF call):
 
 - **Filter** (Envoy `/stats/prometheus`): `wasm_authz_allowed_<proto>_total` and `..._denied_<proto>_total` where `<proto>` ∈ {`grpc_unary`, `grpc_client_stream`, `grpc_server_stream`, `grpc_bidi_stream`, `websocket`, `rest_json`, `others`}, plus `wasm_authz_dispatch_failed_total`, `wasm_authz_uninspectable_denied_total`, `wasm_authz_latency_ms` (histogram).
-- **authz-service** (`/metrics`): `authz_requests_total{decision,proto,reason}`, `authz_request_duration_seconds{decision,proto}`, `waf_requests_total{result}`, `waf_request_duration_seconds{result}`, `waf_inflight_requests`, `waf_circuit_breaker_state`.
+- **authz-service** (`/metrics`): `authz_requests_total{decision,proto,reason}` and `authz_request_duration_seconds{decision,proto}` where `proto` ∈ {`grpc`, `websocket`, `json`, `other`} (coarse — no gRPC sub-types here), `authz_operation_state{mode="fail-open"|"fail-close"}`, `waf_requests_total{result}`, `waf_request_duration_seconds{result}`, `waf_requests_timed_out`, `waf_inflight_requests`, `waf_circuit_breaker_state`.
 
 Grafana dashboards: `deploy/observability/grafana/`.
 

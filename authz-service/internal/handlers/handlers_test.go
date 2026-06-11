@@ -13,7 +13,7 @@ import (
 
 // TestAuthzHandlerFailOpen verifies fail-open mode
 func TestAuthzHandlerFailOpen(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true, no WAF
 
@@ -41,7 +41,7 @@ func TestAuthzHandlerFailOpen(t *testing.T) {
 
 // TestAuthzHandlerFailClosed verifies fail-closed mode
 func TestAuthzHandlerFailClosed(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, false, nil, false, "all") // fail_open=false, no WAF
 
@@ -71,7 +71,7 @@ func TestAuthzHandlerFailClosed(t *testing.T) {
 // NOTE: Body is now streamed to WAF without reading in authz-service,
 // so body size validation happens downstream (in WAF or backend)
 func TestAuthzHandlerMaxBodySize(t *testing.T) {
-	log := logger.New("debug")
+	log := logger.New(logger.Options{Level: "debug"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true
 
@@ -101,7 +101,7 @@ func TestAuthzHandlerMaxBodySize(t *testing.T) {
 
 // TestAuthzHandlerMetrics verifies metrics tracking
 func TestAuthzHandlerMetrics(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -125,7 +125,7 @@ func TestAuthzHandlerMetrics(t *testing.T) {
 
 // TestHealthHandler verifies health check
 func TestHealthHandler(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	handler := NewHealthHandler(log, "v0.1.0-test")
 
 	req := httptest.NewRequest("GET", "/health", nil)
@@ -157,7 +157,7 @@ func TestHealthHandler(t *testing.T) {
 
 // TestAuthzHandlerDifferentMethods verifies multiple HTTP methods
 func TestAuthzHandlerDifferentMethods(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -179,7 +179,7 @@ func TestAuthzHandlerDifferentMethods(t *testing.T) {
 
 // TestAuthzHandlerEmptyBody verifies empty body handling
 func TestAuthzHandlerEmptyBody(t *testing.T) {
-	log := logger.New("debug")
+	log := logger.New(logger.Options{Level: "debug"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -196,7 +196,7 @@ func TestAuthzHandlerEmptyBody(t *testing.T) {
 
 // BenchmarkAuthzHandler measures handler performance
 func BenchmarkAuthzHandler(b *testing.B) {
-	log := logger.New("error") // Minimal logging
+	log := logger.New(logger.Options{Level: "error"}) // Minimal logging
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -211,7 +211,7 @@ func BenchmarkAuthzHandler(b *testing.B) {
 
 // BenchmarkAuthzHandlerWithBody measures handler with body
 func BenchmarkAuthzHandlerWithBody(b *testing.B) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -222,5 +222,43 @@ func BenchmarkAuthzHandlerWithBody(b *testing.B) {
 		req := httptest.NewRequest("POST", "/v1/test", strings.NewReader(body))
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
+	}
+}
+
+// TestProtoLabel locks the coarse traffic-class mapping: grpc / websocket / json
+// / other (no gRPC streaming sub-types at this layer).
+func TestProtoLabel(t *testing.T) {
+	cases := []struct {
+		name        string
+		grpcType    string
+		trafficType string
+		contentType string
+		want        string
+	}{
+		{"grpc wins over content-type", "unary", "", "application/json", "grpc"},
+		{"websocket", "", "websocket", "text/plain", "websocket"},
+		{"json", "", "non_grpc", "application/json", "json"},
+		{"json with charset", "", "non_grpc", "application/json; charset=utf-8", "json"},
+		{"vendor +json", "", "non_grpc", "application/vnd.api+json", "json"},
+		{"html is other", "", "non_grpc", "text/html", "other"},
+		{"form is other", "", "non_grpc", "application/x-www-form-urlencoded", "other"},
+		{"no headers is other", "", "", "", "other"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/x", nil)
+			if tc.grpcType != "" {
+				r.Header.Set("X-Grpc-Type", tc.grpcType)
+			}
+			if tc.trafficType != "" {
+				r.Header.Set("X-Authz-Traffic-Type", tc.trafficType)
+			}
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			if got := protoLabel(r); got != tc.want {
+				t.Errorf("protoLabel = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

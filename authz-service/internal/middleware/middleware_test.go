@@ -27,7 +27,7 @@ func panicsTotal(t *testing.T, m *metrics.Metrics) float64 {
 
 // TestPanicRecovery verifies panic recovery middleware
 func TestPanicRecovery(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	// Handler that panics
@@ -58,7 +58,7 @@ func TestPanicRecovery(t *testing.T) {
 
 // TestPanicRecoveryNoPanic verifies normal operation
 func TestPanicRecoveryNoPanic(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	// Normal handler
@@ -96,7 +96,7 @@ func TestPanicRecoveryNoPanic(t *testing.T) {
 
 // TestPanicRecoveryMultiplePanics verifies multiple panics are handled
 func TestPanicRecoveryMultiplePanics(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	// Handler that panics
@@ -126,7 +126,7 @@ func TestPanicRecoveryMultiplePanics(t *testing.T) {
 
 // TestPanicRecoveryDifferentPanicTypes verifies handling of different panic types
 func TestPanicRecoveryDifferentPanicTypes(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	tests := []struct {
@@ -161,7 +161,7 @@ func TestPanicRecoveryDifferentPanicTypes(t *testing.T) {
 
 // BenchmarkPanicRecovery measures panic recovery overhead (normal case)
 func BenchmarkPanicRecovery(b *testing.B) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	handler := PanicRecovery(log, m)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +179,7 @@ func BenchmarkPanicRecovery(b *testing.B) {
 
 // BenchmarkPanicRecoveryWithPanic measures panic recovery overhead (panic case)
 func BenchmarkPanicRecoveryWithPanic(b *testing.B) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	handler := PanicRecovery(log, m)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

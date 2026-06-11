@@ -1,0 +1,55 @@
+# authz-service configuration (example).
+#
+# Precedence (lowest → highest): built-in defaults < this file < environment
+# variables. Every key is optional; omitted keys keep their default. Any
+# environment variable still overrides the matching key here.
+#
+# Mount this file read-only (default path /app/config/authz-config.yaml, override
+# with CONFIG_FILE). Editing it + `docker restart` applies changes WITHOUT
+# recreating the container — unlike env vars, which are baked in at create time.
+#
+# Durations: Go duration strings ("10s", "500ms", "1m") or a bare number of
+# seconds. Sizes: human-readable ("1MiB", "4MiB", "512KiB") or raw bytes.
+
+server:
+  port: "8080"                  # 8443 when TLS is configured; this explicit value wins
+  read_timeout: 10s
+  write_timeout: 10s
+  shutdown_timeout: 15s
+  max_header_bytes: 1MiB
+  max_request_body_bytes: 4MiB  # 0 = unlimited
+  tls:
+    cert_file: ""               # both cert+key set => TLS (HTTP/2); else plaintext h2c
+    key_file: ""
+
+descriptor:
+  file: /app/descriptors/service.pb   # REQUIRED — proto descriptor set
+
+authorization:
+  fail_open: true               # true = allow all; false = delegate to the WAF
+
+logging:
+  level: info                   # debug | info | warn | error
+  format: json                  # json | console
+  access_log: deny              # deny (denials only) | all | off
+  async: true
+  buffer_size: 5000
+  drop_on_overflow: true
+
+metrics:
+  enabled: true
+  port: "9090"
+
+profiling:
+  pprof_addr: ""                # e.g. 127.0.0.1:6060; empty disables
+
+waf:
+  enabled: false
+  url: https://waf-service:8443
+  timeout: 5s
+  tls_skip_verify: false        # dev only — skips WAF cert verification
+  max_concurrency: 0            # 0 = unbounded; >0 sheds load fast when reached
+  breaker:
+    enabled: true
+    failures: 5                 # consecutive failures before the breaker opens
+    open_timeout: 5s            # how long it stays open before a half-open probe

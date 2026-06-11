@@ -15,13 +15,42 @@ func TestRecordDecision(t *testing.T) {
 	m := New()
 	m.RecordDecision(true, "grpc", "allow_all", time.Millisecond)
 	m.RecordDecision(true, "grpc", "allow_all", time.Millisecond)
-	m.RecordDecision(false, "rest", "waf_deny", 2*time.Millisecond)
+	m.RecordDecision(false, "json", "waf_deny", 2*time.Millisecond)
 
 	if got := testutil.ToFloat64(m.requests.WithLabelValues("allow", "grpc", "allow_all")); got != 2 {
 		t.Errorf("allow/grpc/allow_all = %v, want 2", got)
 	}
-	if got := testutil.ToFloat64(m.requests.WithLabelValues("deny", "rest", "waf_deny")); got != 1 {
-		t.Errorf("deny/rest/waf_deny = %v, want 1", got)
+	if got := testutil.ToFloat64(m.requests.WithLabelValues("deny", "json", "waf_deny")); got != 1 {
+		t.Errorf("deny/json/waf_deny = %v, want 1", got)
+	}
+}
+
+func TestSetOperationState(t *testing.T) {
+	m := New()
+
+	m.SetOperationState(false) // fail-closed
+	if got := testutil.ToFloat64(m.operationState.WithLabelValues("fail-close")); got != 1 {
+		t.Errorf("fail-close = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.operationState.WithLabelValues("fail-open")); got != 0 {
+		t.Errorf("fail-open = %v, want 0", got)
+	}
+
+	m.SetOperationState(true) // fail-open (idempotent overwrite)
+	if got := testutil.ToFloat64(m.operationState.WithLabelValues("fail-open")); got != 1 {
+		t.Errorf("fail-open = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.operationState.WithLabelValues("fail-close")); got != 0 {
+		t.Errorf("fail-close = %v, want 0", got)
+	}
+}
+
+func TestWAFTimeoutCounter(t *testing.T) {
+	m := New()
+	m.IncWAFTimeout()
+	m.IncWAFTimeout()
+	if got := testutil.ToFloat64(m.wafTimeouts); got != 2 {
+		t.Errorf("waf timeouts = %v, want 2", got)
 	}
 }
 
@@ -60,6 +89,7 @@ func TestHandlerExposesMetrics(t *testing.T) {
 	m := New()
 	m.BindWAF(fakeWAF{inflight: 2, state: 2})
 	m.RecordDecision(true, "grpc", "allow_all", time.Millisecond)
+	m.SetOperationState(false) // fail-closed
 
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -68,6 +98,8 @@ func TestHandlerExposesMetrics(t *testing.T) {
 	for _, want := range []string{
 		"authz_requests_total",
 		"authz_request_duration_seconds",
+		"authz_operation_state{mode=\"fail-close\"} 1",
+		"waf_requests_timed_out 0",
 		"waf_inflight_requests 2",
 		"waf_circuit_breaker_state 2",
 		"go_goroutines",

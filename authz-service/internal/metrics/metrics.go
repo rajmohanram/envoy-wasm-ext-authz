@@ -7,11 +7,16 @@
 //
 //	authz_requests_total{decision,proto,reason}   - final verdicts returned to Envoy
 //	authz_request_duration_seconds{decision,proto} - handler latency (Envoy-facing), histogram
+//	authz_operation_state{mode}                - operating posture, {mode="fail-open"|"fail-close"} 1/0
 //	authz_panics_total                         - recovered handler panics
 //	waf_requests_total{result}                 - WAF outcomes (allow/deny/error/shed/circuit_open)
 //	waf_request_duration_seconds{result}       - WAF call latency (authz->WAF), histogram
+//	waf_requests_timed_out                     - WAF calls that timed out (subset of result=error)
 //	waf_inflight_requests                      - in-flight WAF calls (gauge, when WAF enabled)
 //	waf_circuit_breaker_state                  - 0 closed / 1 half-open / 2 open (gauge)
+//
+// The proto label is the coarse traffic class — grpc, websocket, json, other —
+// deliberately NOT the wasm filter's per-gRPC-subtype breakdown.
 //
 // Latency percentiles (p50/p95/p99) come from the histograms via PromQL, so a
 // single metric replaces the old running-average and is far more diagnosable.
@@ -43,12 +48,14 @@ const (
 
 // Metrics holds the Prometheus collectors and their private registry.
 type Metrics struct {
-	reg         *prometheus.Registry
-	requests    *prometheus.CounterVec
-	duration    *prometheus.HistogramVec
-	panics      prometheus.Counter
-	wafResults  *prometheus.CounterVec
-	wafDuration *prometheus.HistogramVec
+	reg            *prometheus.Registry
+	requests       *prometheus.CounterVec
+	duration       *prometheus.HistogramVec
+	operationState *prometheus.GaugeVec
+	panics         prometheus.Counter
+	wafResults     *prometheus.CounterVec
+	wafDuration    *prometheus.HistogramVec
+	wafTimeouts    prometheus.Counter
 }
 
 // New creates the metric set on a private registry (no global state), including
@@ -65,6 +72,10 @@ func New() *Metrics {
 			Help:    "Authorization request handling latency (Envoy-facing), by decision and protocol.",
 			Buckets: latencyBuckets,
 		}, []string{"decision", "proto"}),
+		operationState: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "authz_operation_state",
+			Help: "Operating posture: the active mode series is 1, the other 0 (mode=fail-open|fail-close).",
+		}, []string{"mode"}),
 		panics: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "authz_panics_total",
 			Help: "Total recovered panics in HTTP handlers.",
@@ -78,18 +89,36 @@ func New() *Metrics {
 			Help:    "WAF call latency (authz-service to WAF), by result.",
 			Buckets: latencyBuckets,
 		}, []string{"result"}),
+		wafTimeouts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "waf_requests_timed_out",
+			Help: "WAF calls that failed because they timed out (a subset of waf_requests_total{result=\"error\"}).",
+		}),
 	}
 
 	m.reg.MustRegister(
-		m.requests, m.duration, m.panics, m.wafResults, m.wafDuration,
+		m.requests, m.duration, m.operationState, m.panics,
+		m.wafResults, m.wafDuration, m.wafTimeouts,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 	return m
 }
 
+// SetOperationState publishes the service's fail-open/fail-closed posture as a
+// labeled gauge (authz_operation_state{mode="fail-open"|"fail-close"}): the
+// active mode is set to 1 and the other to 0. Called once at startup; the mode
+// is config-fixed for the process lifetime.
+func (m *Metrics) SetOperationState(failOpen bool) {
+	open, closed := 0.0, 1.0
+	if failOpen {
+		open, closed = 1.0, 0.0
+	}
+	m.operationState.WithLabelValues("fail-open").Set(open)
+	m.operationState.WithLabelValues("fail-close").Set(closed)
+}
+
 // RecordDecision records the final verdict returned to Envoy and its latency.
-// proto is the traffic protocol ("grpc", "rest", "websocket", "unknown") and
+// proto is the coarse traffic class ("grpc", "websocket", "json", "other") and
 // reason is a low-cardinality category (e.g. "allow_all", "waf_deny").
 func (m *Metrics) RecordDecision(allowed bool, proto, reason string, d time.Duration) {
 	decision := "deny"
@@ -103,6 +132,13 @@ func (m *Metrics) RecordDecision(allowed bool, proto, reason string, d time.Dura
 // IncWAFResult counts a WAF outcome (one of the WAF* constants).
 func (m *Metrics) IncWAFResult(result string) {
 	m.wafResults.WithLabelValues(result).Inc()
+}
+
+// IncWAFTimeout counts a WAF call that failed because it timed out. This is a
+// drill-down of waf_requests_total{result="error"} — a timed-out call also
+// increments the generic error result, so the error total stays complete.
+func (m *Metrics) IncWAFTimeout() {
+	m.wafTimeouts.Inc()
 }
 
 // ObserveWAFLatency records the latency of a WAF call that actually reached the

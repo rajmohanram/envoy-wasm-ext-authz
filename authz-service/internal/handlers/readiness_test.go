@@ -10,7 +10,7 @@ import (
 )
 
 func TestReadinessHandler(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 
 	tests := []struct {
 		name     string

@@ -42,7 +42,7 @@ func TestAuthzHandlerWAFAllow(t *testing.T) {
 	ts := newFakeWAF(t, http.StatusOK, &marker)
 	defer ts.Close()
 
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	client := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 5 * time.Second}, log)
 	handler := NewAuthzHandler(log, m, false, client, true, "all")
@@ -68,7 +68,7 @@ func TestAuthzHandlerWAFDeny(t *testing.T) {
 	ts := newFakeWAF(t, http.StatusForbidden, nil)
 	defer ts.Close()
 
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	client := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 5 * time.Second}, log)
 	handler := NewAuthzHandler(log, m, false, client, true, "all")
@@ -89,7 +89,7 @@ func TestAuthzHandlerWAFUnavailable(t *testing.T) {
 	ts := newFakeWAF(t, http.StatusOK, nil)
 	ts.Close() // immediately closed → unreachable
 
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 
 	// fail-open: unreachable WAF should allow.
@@ -119,7 +119,7 @@ func BenchmarkAuthzHandlerWAFAllow(b *testing.B) {
 	}))
 	defer ts.Close()
 
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	client := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 5 * time.Second}, log)
 	handler := NewAuthzHandler(log, m, false, client, true, "deny") // deny-only: allow path logs nothing

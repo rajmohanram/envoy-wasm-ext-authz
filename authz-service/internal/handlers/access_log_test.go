@@ -16,7 +16,7 @@ func jsonLogger(t *testing.T, buf *bytes.Buffer) *logger.Logger {
 	t.Helper()
 	t.Setenv("LOG_FORMAT", "json")
 	t.Setenv("LOG_ASYNC", "false")
-	l := logger.New("info")
+	l := logger.New(logger.Options{Level: "info"})
 	l.SetOutput(buf)
 	return l
 }

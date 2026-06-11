@@ -19,7 +19,7 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 | Path                            | Responsibility                                                                                                                                  |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cmd/server/main.go`            | Entry point. Loads config, logger, metrics, WAF client, descriptor store; wires routes; starts **two** HTTP servers; handles graceful shutdown. |
-| `internal/config/config.go`     | `Config` struct + `Load()` from environment variables (never fails; falls back to defaults).                                                    |
+| `internal/config/config.go`     | `Config` struct + `Load(path)`: defaults < YAML file (`CONFIG_FILE`, optional) < env overrides. Fails fast on a malformed file or invalid value. See [configuration.md](./configuration.md).                                                    |
 | `internal/handlers/handlers.go` | `AuthzHandler`, `HealthHandler`, `MetricsHandler`, `DescriptorHandler` wiring.                                               |
 | `internal/waf/client.go`        | HTTP client to the WAF; streaming reverse-proxy of requests; `IsAllowed(status)` decision mapping.                                              |
 | `internal/descriptors/store.go` | Thread-safe in-memory descriptor store (`sync.RWMutex`), loaded from a file at startup.                                                         |
@@ -142,11 +142,13 @@ base64-decodes into its `DescriptorPool`. Only `GET` is allowed.
 
   | Metric | Type | Labels | Meaning |
   | --- | --- | --- | --- |
-  | `authz_requests_total` | counter | `decision`, `proto`, `reason` | Final verdicts returned to Envoy (allow/deny) by protocol (`grpc`/`rest`/`websocket`, from the filter's headers) and reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). |
-  | `authz_request_duration_seconds` | histogram | `decision`, `proto` | Handler latency (Envoy-facing), per protocol. p50/p95/p99 via PromQL. |
+  | `authz_requests_total` | counter | `decision`, `proto`, `reason` | Final verdicts returned to Envoy (allow/deny) by coarse traffic class (`grpc`/`websocket`/`json`/`other`, from the filter's headers and content-type) and reason category (`allow_all`, `waf_allow`, `waf_deny`, `waf_disabled`, `waf_unavailable`, `waf_overloaded`, `waf_circuit_open`). `proto` is intentionally coarse — gRPC streaming sub-types live in the filter's own metrics. |
+  | `authz_request_duration_seconds` | histogram | `decision`, `proto` | Handler latency (Envoy-facing), per traffic class. p50/p95/p99 via PromQL. |
+  | `authz_operation_state` | gauge | `mode` | Operating posture: `{mode="fail-open"}`/`{mode="fail-close"}`, the active mode `1` and the other `0`. Set once at startup. |
   | `authz_panics_total` | counter | — | Recovered handler panics. |
   | `waf_requests_total` | counter | `result` | WAF outcomes: `allow`, `deny`, `error`, `shed`, `circuit_open`. |
   | `waf_request_duration_seconds` | histogram | `result` | WAF call latency (authz→WAF), for calls that reached the WAF. |
+  | `waf_requests_timed_out` | counter | — | WAF calls that failed due to a timeout — a drill-down subset of `waf_requests_total{result="error"}`. |
   | `waf_inflight_requests` | gauge | — | In-flight WAF calls (when WAF enabled). |
   | `waf_circuit_breaker_state` | gauge | — | `0` closed / `1` half-open / `2` open. |
 
