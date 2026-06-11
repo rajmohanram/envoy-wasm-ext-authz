@@ -106,6 +106,7 @@ func Load(path string) (*Config, error) {
 	cfg := defaults()
 
 	if path != "" {
+		//nolint:gosec // G304: path is the operator-set CONFIG_FILE (or its fixed default), not attacker-controlled.
 		data, err := os.ReadFile(path)
 		switch {
 		case err == nil:
