@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.5.0...wasm-plugin-v0.5.1) (2026-06-11)
+
+
+### Bug Fixes
+
+* **wasm-plugin:** make all gRPC terminal responses spec-compliant ([#56](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/56)) ([ff5088e](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/ff5088ea5c3378f2fa032a6b4cbca2149c6a5f35))
+
 ## [0.5.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.4.2...wasm-plugin-v0.5.0) (2026-06-10)
 
 
