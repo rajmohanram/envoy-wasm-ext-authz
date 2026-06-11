@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.1.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.0.0...authz-service-v4.1.0) (2026-06-11)
+
+
+### Features
+
+* **authz-service:** YAML config file, new metrics & dashboards ([#54](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/54)) ([e6f49c6](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/e6f49c6fdf9dd019525311073b5c38a324c19b70))
+
 ## [4.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v3.0.0...authz-service-v4.0.0) (2026-06-10)
 
 
