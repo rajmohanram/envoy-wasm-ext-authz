@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -258,7 +259,7 @@ func applyEnvOverrides(cfg *Config) {
 	cfg.ReadTimeout = utils.GetDuration("READ_TIMEOUT", cfg.ReadTimeout)
 	cfg.WriteTimeout = utils.GetDuration("WRITE_TIMEOUT", cfg.WriteTimeout)
 	cfg.ShutdownTimeout = utils.GetDuration("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout)
-	cfg.MaxHeaderBytes = int(utils.GetBytes("MAX_HEADER_BYTES", int64(cfg.MaxHeaderBytes)))
+	cfg.MaxHeaderBytes = int64ToInt(utils.GetBytes("MAX_HEADER_BYTES", int64(cfg.MaxHeaderBytes)))
 	cfg.MaxRequestBodyBytes = utils.GetBytes("MAX_REQUEST_BODY_BYTES", cfg.MaxRequestBodyBytes)
 
 	cfg.DescriptorFile = utils.GetString("DESCRIPTOR_FILE", cfg.DescriptorFile)
@@ -344,8 +345,22 @@ func setBytesInt(dst *int, v string) error {
 	if err != nil {
 		return err
 	}
-	*dst = int(b)
+	*dst = int64ToInt(b)
 	return nil
+}
+
+// int64ToInt narrows a byte-size int64 to int, clamping to [0, MaxInt32] so the
+// conversion is safe on 32-bit platforms (CodeQL G115 / integer-overflow).
+// Header/body size limits never legitimately approach this bound.
+func int64ToInt(v int64) int {
+	switch {
+	case v < 0:
+		return 0
+	case v > math.MaxInt32:
+		return math.MaxInt32
+	default:
+		return int(v)
+	}
 }
 
 func setBytesInt64(dst *int64, v string) error {
