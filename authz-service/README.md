@@ -141,6 +141,93 @@ Performance metrics (when `ENABLE_METRICS=true`).
 }
 ```
 
+### GET /descriptors
+
+List the loaded protocol buffer descriptors.
+
+**Response:**
+```json
+{
+  "descriptors": ["logstream_descriptor.pb"],
+  "count": 1
+}
+```
+
+### GET /descriptors/{name}
+
+Fetch a specific descriptor. Descriptors are validated at startup: the service
+refuses to start if the file is not a fully resolvable `FileDescriptorSet`
+(e.g. it was built without `protoc --include_imports`), and logs a warning for
+every method missing the `google.api.http` annotation that the WASM plugin
+requires in fail-closed mode.
+
+| Query | Result |
+|-------|--------|
+| *(none)* | Raw binary `FileDescriptorSet` (byte-identical to the file on disk) |
+| `?format=base64` | JSON envelope with base64-encoded descriptor (used by the WASM plugin) |
+| `?format=json` | Parsed view: services, methods, HTTP annotations, validation status |
+
+The `format=json` view supports drill-down parameters:
+
+| Query | Result |
+|-------|--------|
+| `&service=logstream.LogService` | Only that service (404 if unknown) |
+| `&method=StreamLogs` | Only that method (requires `service=`) |
+| `&include=messages` | Adds field schemas of the selected methods' input/output messages, plus every message/enum type reachable from their fields |
+
+**Example:** `GET /descriptors/logstream_descriptor.pb?format=json&include=messages`
+```json
+{
+  "name": "logstream_descriptor.pb",
+  "files": ["google/api/annotations.proto", "google/api/http.proto", "google/protobuf/descriptor.proto", "logstream.proto"],
+  "services": [
+    {
+      "name": "logstream.LogService",
+      "methods": [
+        {
+          "name": "StreamLogs",
+          "input": "logstream.StreamRequest",
+          "output": "logstream.LogMessage",
+          "client_streaming": false,
+          "server_streaming": true,
+          "http": { "method": "POST", "path": "/v1/logs/stream", "body": "*" }
+        }
+      ]
+    }
+  ],
+  "validation": {
+    "valid": true,
+    "methods_missing_http_annotation": []
+  },
+  "messages": {
+    "logstream.StreamRequest": {
+      "name": "logstream.StreamRequest",
+      "fields": [
+        { "name": "filter", "number": 1, "type": "string" },
+        { "name": "level", "number": 2, "type": "enum", "type_name": "logstream.Level" }
+      ]
+    }
+  },
+  "enums": {
+    "logstream.Level": {
+      "name": "logstream.Level",
+      "values": [
+        { "name": "DEBUG", "number": 0 },
+        { "name": "INFO", "number": 1 }
+      ]
+    }
+  }
+}
+```
+
+A method without a `google.api.http` annotation is served with `"http": null`
+and listed in `validation.methods_missing_http_annotation` — the WASM plugin
+will DENY such methods in fail-closed mode (see
+[wasm-plugin/DESCRIPTOR_VALIDATION.md](../wasm-plugin/DESCRIPTOR_VALIDATION.md)).
+
+Full reference — validation rules, query cookbook, jq recipes, CI gate:
+[DESCRIPTOR_INSPECTION.md](DESCRIPTOR_INSPECTION.md).
+
 ## Authorization Rules
 
 The service uses a modular rule engine. Add custom rules by implementing the `Rule` interface:

@@ -226,6 +226,7 @@ func main() {
 		log.Info("  - GET   /health          (health check)")
 		log.Info("  - GET   /descriptors     (list proto descriptors)")
 		log.Info("  - GET   /descriptors/:id (get specific descriptor)")
+		log.Info("  - GET   /descriptors/:id?format=json (services/methods/schemas)")
 
 		var err error
 		if certFile != "" && keyFile != "" {
