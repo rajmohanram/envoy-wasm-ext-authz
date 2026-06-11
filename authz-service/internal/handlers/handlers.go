@@ -450,6 +450,15 @@ func NewDescriptorHandler(store *descriptors.Store, log *logger.Logger) *Descrip
 //	GET /descriptors           - List all descriptors
 //	GET /descriptors/{name}    - Get specific descriptor (binary)
 //	GET /descriptors/{name}?format=base64 - Get descriptor as base64
+//	GET /descriptors/{name}?format=json   - Parsed view: services, methods, validation
+//
+// The json format takes additional query parameters for drill-down:
+//
+//	service=<full name>  - Only this service (e.g. logstream.LogService)
+//	method=<name>        - Only this method (requires service=)
+//	include=messages     - Add field schemas of the methods' input/output
+//	                       messages, plus all message/enum types reachable
+//	                       from their fields
 func (h *DescriptorHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -485,6 +494,13 @@ func (h *DescriptorHandler) listDescriptors(w http.ResponseWriter) {
 
 // getDescriptor returns a specific descriptor
 func (h *DescriptorHandler) getDescriptor(w http.ResponseWriter, r *http.Request, name string) {
+	format := r.URL.Query().Get("format")
+
+	if format == "json" {
+		h.sendDescriptorInfo(w, r, name)
+		return
+	}
+
 	data, err := h.store.Get(name)
 	if err != nil {
 		h.logger.Warn("Descriptor not found: %s", name)
@@ -492,14 +508,82 @@ func (h *DescriptorHandler) getDescriptor(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Check format
-	format := r.URL.Query().Get("format")
-
 	if format == "base64" {
 		h.sendDescriptorAsBase64(w, name, data)
 	} else {
 		h.sendDescriptorAsBinary(w, name, data)
 	}
+}
+
+// descriptorInfoResponse is the ?format=json payload: the (possibly filtered)
+// parsed descriptor view, optionally extended with message/enum schemas.
+type descriptorInfoResponse struct {
+	*descriptors.Info
+	Messages map[string]descriptors.MessageInfo `json:"messages,omitempty"`
+	Enums    map[string]descriptors.EnumInfo    `json:"enums,omitempty"`
+}
+
+// sendDescriptorInfo serves the parsed JSON view of a descriptor, honoring the
+// service=/method=/include=messages query parameters.
+func (h *DescriptorHandler) sendDescriptorInfo(w http.ResponseWriter, r *http.Request, name string) {
+	info, err := h.store.Info(name)
+	if err != nil {
+		h.logger.Warn("Descriptor not found: %s", name)
+		http.Error(w, "Descriptor not found", http.StatusNotFound)
+		return
+	}
+
+	query := r.URL.Query()
+	service := query.Get("service")
+	method := query.Get("method")
+	if method != "" && service == "" {
+		http.Error(w, "Query parameter 'method' requires 'service'", http.StatusBadRequest)
+		return
+	}
+
+	view, err := info.Filter(service, method)
+	if err != nil {
+		// Filter only fails on an unknown service/method name.
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+
+	response := descriptorInfoResponse{Info: view}
+
+	if hasIncludeValue(query.Get("include"), "messages") {
+		roots := make([]string, 0, len(view.Services)*2)
+		for _, svc := range view.Services {
+			for _, m := range svc.Methods {
+				roots = append(roots, m.Input, m.Output)
+			}
+		}
+		messages, enums, err := info.MessageSchemas(roots)
+		if err != nil {
+			// The descriptor was fully resolved at load time, so this is unreachable
+			// in practice; surface it rather than serving a silently partial view.
+			h.logger.Error("Failed to resolve message schemas for '%s': %v", name, err)
+			http.Error(w, "Failed to resolve message schemas", http.StatusInternalServerError)
+			return
+		}
+		response.Messages = messages
+		if len(enums) > 0 {
+			response.Enums = enums
+		}
+	}
+
+	sendJSONResponse(w, h.logger, http.StatusOK, response)
+	h.logger.Debug("Served descriptor '%s' as json (service=%q method=%q)", name, service, method)
+}
+
+// hasIncludeValue reports whether a comma-separated include= parameter
+// contains the given value.
+func hasIncludeValue(include, value string) bool {
+	for _, part := range strings.Split(include, ",") {
+		if strings.TrimSpace(part) == value {
+			return true
+		}
+	}
+	return false
 }
 
 // sendDescriptorAsBase64 sends descriptor as base64-encoded JSON

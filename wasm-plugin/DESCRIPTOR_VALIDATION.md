@@ -213,10 +213,26 @@ service MyService {
 ### 2. Test Descriptor Coverage
 
 Before deploying to production with `fail_open=false`:
-1. Generate descriptor: `protoc --descriptor_set_out=descriptor.pb *.proto`
+1. Generate descriptor: `protoc --include_imports --descriptor_set_out=descriptor.pb *.proto`
 2. Verify all services/methods are included
 3. Verify all methods have HTTP annotations
 4. Test with `fail_open=false` in staging environment
+
+The authz-service validates the descriptor at startup (it refuses to start on
+an unresolvable descriptor set) and exposes the parsed view for inspection:
+
+```bash
+# Services, methods, HTTP annotations, and validation status
+curl "http://authz-service:8090/descriptors/logstream_descriptor.pb?format=json"
+
+# Fail CI if any method is missing its HTTP annotation
+curl -s "http://authz-service:8090/descriptors/logstream_descriptor.pb?format=json" \
+  | jq -e '.validation.valid'
+```
+
+See [authz-service/DESCRIPTOR_INSPECTION.md](../authz-service/DESCRIPTOR_INSPECTION.md)
+for the full query syntax (`service=`, `method=`, `include=messages`), jq
+recipes, and CI examples.
 
 ### 3. Monitor Logs
 
