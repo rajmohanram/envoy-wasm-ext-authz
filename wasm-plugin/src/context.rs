@@ -52,9 +52,7 @@
 //! 2. `on_http_response_body()` - Parse frames, authorize each message
 //! 3. `on_http_response_trailers()` - Log gRPC status
 
-use crate::constants::{
-    GRPC_FRAME_HEADER_SIZE, GRPC_MIN_FRAME_SIZE, LOG_SAMPLE_EVERY, MAX_BODY_SIZE,
-};
+use crate::constants::{GRPC_MIN_FRAME_SIZE, LOG_SAMPLE_EVERY, MAX_BODY_SIZE};
 use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::utils::{
     auto_detect_message_types, extract_http_annotation_from_path, extract_service_method,
@@ -283,17 +281,7 @@ impl HttpContext for GrpcAuthzFilter {
         // Fail-closed: Deny gRPC requests if descriptor load failed and fail_open=false
         if self.descriptor_load_failed && !self.fail_open {
             error!("[grpc_authz_filter] DENY: Descriptor load failed and fail_open=false - rejecting gRPC request");
-            self.send_http_response(
-                503,
-                vec![
-                    ("grpc-status", "14"),
-                    (
-                        "grpc-message",
-                        "Service unavailable: descriptor load failed",
-                    ),
-                ],
-                Some(b"Service unavailable: descriptor load failed\n"),
-            );
+            self.send_grpc_status("14", "Service unavailable: descriptor load failed");
             return Action::Pause;
         }
 
@@ -342,16 +330,9 @@ impl HttpContext for GrpcAuthzFilter {
                     // Fail-closed mode: Reject if service/method not found in descriptor
                     if !self.fail_open && !service_method_exists {
                         error!("[grpc_authz_filter] DENY: Service/method not found in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                        self.send_http_response(
-                            501,
-                            vec![
-                                ("grpc-status", "12"),
-                                (
-                                    "grpc-message",
-                                    "Not implemented: Service or method not found in descriptor",
-                                ),
-                            ],
-                            Some(b"Not implemented: Service or method not found in descriptor\n"),
+                        self.send_grpc_status(
+                            "12",
+                            "Not implemented: Service or method not found in descriptor",
                         );
                         return Action::Pause;
                     }
@@ -375,16 +356,9 @@ impl HttpContext for GrpcAuthzFilter {
                     // Fail-closed mode: Reject if HTTP annotation is missing
                     if !self.fail_open && !http_annotation_found {
                         error!("[grpc_authz_filter] DENY: HTTP annotation missing in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                        self.send_http_response(
-                            501,
-                            vec![
-                                ("grpc-status", "12"),
-                                (
-                                    "grpc-message",
-                                    "Not implemented: HTTP annotation missing in descriptor",
-                                ),
-                            ],
-                            Some(b"Not implemented: HTTP annotation missing in descriptor\n"),
+                        self.send_grpc_status(
+                            "12",
+                            "Not implemented: HTTP annotation missing in descriptor",
                         );
                         return Action::Pause;
                     }
@@ -538,37 +512,35 @@ impl HttpContext for GrpcAuthzFilter {
             }
 
             // Body has at least 5 bytes (gRPC frame header + message). P5: move the
-            // accumulated body out of self instead of copying the payload — the
-            // local `body` is not `self`, so the message slice can coexist with the
-            // `&mut self` handler calls without the previous per-request `.to_vec()`.
-            // The request is at end-of-stream, so `request_body` is not reused
-            // (it's cleared on the next request's headers).
-            let body = std::mem::take(&mut self.request_body);
-            let message_bytes = &body[GRPC_FRAME_HEADER_SIZE..];
+            // accumulated body out of self so the message slice can coexist with the
+            // `&mut self` handler calls without a per-request copy. P6: the emptied
+            // buffer is returned to `self` below so its heap allocation is reused on
+            // the next request instead of being dropped.
+            let mut body = std::mem::take(&mut self.request_body);
 
-            // Dispatch to appropriate handler based on method type
-            return match &self.grpc_method_type {
-                // All known method types take the same buffered single-message path.
-                Some(_) => self.decode_and_authorize_request(message_bytes),
-                None => {
-                    // Unknown method type - use default authorization
-                    if let (Some(pool), Some(msg_type)) =
-                        (&self.descriptor_pool, &self.request_message_type)
-                    {
-                        if let Some(message_descriptor) = pool.get_message_by_name(msg_type) {
-                            if let Ok(dynamic_msg) = prost_reflect::DynamicMessage::decode(
-                                message_descriptor,
-                                message_bytes,
-                            ) {
-                                if self.authz_enabled {
-                                    return self.call_authz(&dynamic_msg);
-                                }
-                            }
-                        }
+            // Honor the gRPC frame length: inspect exactly the first frame's
+            // declared payload (not `body[GRPC_FRAME_HEADER_SIZE..]`), so the bytes
+            // the filter inspects are the bytes the backend will decode. A frame
+            // whose declared length exceeds the bytes received is truncated/malformed
+            // and cannot be faithfully inspected — fail-safe (deny_uninspectable).
+            let action = match crate::utils::grpc_frame_payload_range(&body, 0) {
+                None => self.deny_uninspectable("request frame incomplete"),
+                Some((payload_start, frame_end)) => {
+                    let message_bytes = &body[payload_start..frame_end];
+                    match &self.grpc_method_type {
+                        // All known method types take the buffered single-message path.
+                        Some(_) => self.decode_and_authorize_request(message_bytes),
+                        // Unknown method type — defensive fallback (a resolved gRPC
+                        // request always has a method type).
+                        None => self.authorize_unknown_method_request(message_bytes),
                     }
-                    Action::Continue
                 }
             };
+
+            // Reuse the buffer allocation on the next request.
+            body.clear();
+            self.request_body = body;
+            return action;
         }
 
         Action::Continue
@@ -844,28 +816,13 @@ impl GrpcAuthzFilter {
                     "[grpc_authz_filter] Request body too large: {} bytes (max {})",
                     body_size, MAX_BODY_SIZE
                 );
-                self.send_http_response(
-                    413,
-                    vec![
-                        ("grpc-status", "8"),
-                        ("grpc-message", "Request entity too large"),
-                    ],
-                    Some(b"Request entity too large\n"),
-                );
+                self.send_grpc_status("8", "Request entity too large");
             } else {
                 error!(
                     "[grpc_authz_filter] Response body too large: {} bytes (max {})",
                     body_size, MAX_BODY_SIZE
                 );
-                self.send_http_response(
-                    200,
-                    vec![
-                        ("content-type", "application/grpc"),
-                        ("grpc-status", "8"),
-                        ("grpc-message", "Resource exhausted: response too large"),
-                    ],
-                    None,
-                );
+                self.send_grpc_status("8", "Resource exhausted: response too large");
             }
             return Some(Action::Pause);
         }
@@ -1024,33 +981,8 @@ impl GrpcAuthzFilter {
                 self.verdicts_mut(is_response_authz).denied += 1;
                 crate::metrics::denied(proto);
 
-                // Send denial response
-                if is_response_authz {
-                    self.send_http_response(
-                        200,
-                        vec![
-                            ("content-type", "application/grpc"),
-                            ("grpc-status", "7"),
-                            (
-                                "grpc-message",
-                                "Permission denied: authz response too large",
-                            ),
-                        ],
-                        None,
-                    );
-                } else {
-                    self.send_http_response(
-                        403,
-                        vec![
-                            ("grpc-status", "7"),
-                            (
-                                "grpc-message",
-                                "Permission denied: authz response too large",
-                            ),
-                        ],
-                        Some(b"Permission denied: authz response too large\n"),
-                    );
-                }
+                // Send denial response (gRPC trailers-only, both directions).
+                self.send_authz_deny("Permission denied: authz response too large");
             }
             return;
         }
@@ -1075,24 +1007,8 @@ impl GrpcAuthzFilter {
                         self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(proto);
 
-                        // Send denial response immediately
-                        if is_response_authz {
-                            self.send_http_response(
-                                200,
-                                vec![
-                                    ("content-type", "application/grpc"),
-                                    ("grpc-status", "7"),
-                                    ("grpc-message", reason.as_str()),
-                                ],
-                                None,
-                            );
-                        } else {
-                            self.send_http_response(
-                                403,
-                                vec![("content-type", "application/json")],
-                                Some(b"{\"error\":\"Forbidden\"}"),
-                            );
-                        }
+                        // Send denial response immediately (gRPC trailers-only).
+                        self.send_authz_deny(&reason);
                     }
                 }
                 Err(e) => {
@@ -1112,27 +1028,7 @@ impl GrpcAuthzFilter {
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(proto);
-
-                        if is_response_authz {
-                            self.send_http_response(
-                                200,
-                                vec![
-                                    ("content-type", "application/grpc"),
-                                    ("grpc-status", "7"),
-                                    ("grpc-message", "Permission denied: authz service error"),
-                                ],
-                                None,
-                            );
-                        } else {
-                            self.send_http_response(
-                                403,
-                                vec![
-                                    ("grpc-status", "7"),
-                                    ("grpc-message", "Permission denied: authz service error"),
-                                ],
-                                Some(b"Permission denied: authz service error\n"),
-                            );
-                        }
+                        self.send_authz_deny("Permission denied: authz service error");
                     }
                 }
             }
@@ -1154,27 +1050,7 @@ impl GrpcAuthzFilter {
                 );
                 self.verdicts_mut(is_response_authz).denied += 1;
                 crate::metrics::denied(proto);
-
-                if is_response_authz {
-                    self.send_http_response(
-                        200,
-                        vec![
-                            ("content-type", "application/grpc"),
-                            ("grpc-status", "14"),
-                            ("grpc-message", "Service unavailable: no authz response"),
-                        ],
-                        None,
-                    );
-                } else {
-                    self.send_http_response(
-                        503,
-                        vec![
-                            ("grpc-status", "14"),
-                            ("grpc-message", "Service unavailable: no authz response"),
-                        ],
-                        Some(b"Service unavailable: no authz response\n"),
-                    );
-                }
+                self.send_authz_unavailable("Service unavailable: no authz response");
             }
         }
 

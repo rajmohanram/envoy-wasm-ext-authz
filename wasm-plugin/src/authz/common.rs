@@ -488,25 +488,13 @@ impl GrpcAuthzFilter {
                 direction
             );
 
-            if is_response_authz {
-                // Response authorization errors use 200 OK with grpc-status trailer
-                self.send_http_response(
-                    200,
-                    vec![
-                        ("content-type", "application/grpc"),
-                        ("grpc-status", grpc_status),
-                        ("grpc-message", grpc_message),
-                    ],
-                    None,
-                );
-            } else {
-                // Request authorization errors use HTTP status codes
-                self.send_http_response(
-                    http_status,
-                    vec![("grpc-status", grpc_status), ("grpc-message", grpc_message)],
-                    Some(format!("{}\n", grpc_message).as_bytes()),
-                );
-            }
+            // gRPC trailers-only failure in both directions (request and response):
+            // HTTP 200 + grpc-status. `http_status` is retained in the signature for
+            // the callers but is intentionally unused — a gRPC stream must not carry
+            // a non-200 HTTP status with a text body. (handle_authz_error is only
+            // reached on gRPC paths.)
+            let _ = (is_response_authz, http_status);
+            self.send_grpc_status(grpc_status, grpc_message);
             Action::Pause
         }
     }
@@ -521,6 +509,57 @@ impl GrpcAuthzFilter {
             403,
             "Permission denied: request too large",
         )
+    }
+
+    /// Send a gRPC **trailers-only failure**: HTTP `200` + `grpc-status` /
+    /// `grpc-message`, no body. This is the standards-compliant way a gRPC call
+    /// reports a non-OK outcome — the HTTP status stays `200` and the result
+    /// travels in `grpc-status` (per the gRPC-over-HTTP/2 spec). It is valid in
+    /// both the request phase and the response phase (where `:status` is already
+    /// `200`). Every gRPC terminal denial/error goes through here so the filter
+    /// never emits a non-gRPC reply (a `403`/`503` with a JSON or text body) on a
+    /// gRPC stream.
+    pub(crate) fn send_grpc_status(&mut self, grpc_status: &str, grpc_message: &str) {
+        self.send_http_response(
+            200,
+            vec![
+                ("content-type", "application/grpc"),
+                ("grpc-status", grpc_status),
+                ("grpc-message", grpc_message),
+            ],
+            None,
+        );
+    }
+
+    /// Deny in the shape appropriate for the traffic class: a gRPC
+    /// `PERMISSION_DENIED` (grpc-status 7) trailers-only response for gRPC, or a
+    /// `403` JSON for REST / other. Used by both the single-call and parallel
+    /// verdict handlers so gRPC denials are always spec-compliant.
+    pub(crate) fn send_authz_deny(&mut self, grpc_message: &str) {
+        if self.grpc_method_type.is_some() {
+            self.send_grpc_status("7", grpc_message);
+        } else {
+            self.send_http_response(
+                403,
+                vec![("content-type", "application/json")],
+                Some(b"{\"error\":\"Forbidden\"}"),
+            );
+        }
+    }
+
+    /// Fail-closed "service unavailable" (no / unparseable WAF response): a gRPC
+    /// `UNAVAILABLE` (grpc-status 14) trailers-only response for gRPC, or a `503`
+    /// for REST / other.
+    pub(crate) fn send_authz_unavailable(&mut self, message: &str) {
+        if self.grpc_method_type.is_some() {
+            self.send_grpc_status("14", message);
+        } else {
+            self.send_http_response(
+                503,
+                vec![("content-type", "text/plain")],
+                Some(message.as_bytes()),
+            );
+        }
     }
 
     /// Decision for a message whose body cannot be inspected — decode failure,
@@ -545,17 +584,9 @@ impl GrpcAuthzFilter {
             reason
         );
         crate::metrics::uninspectable_denied();
-        self.send_http_response(
-            403,
-            vec![
-                ("grpc-status", "7"),
-                (
-                    "grpc-message",
-                    "Permission denied: message could not be inspected",
-                ),
-            ],
-            Some(b"Permission denied: message could not be inspected\n"),
-        );
+        // gRPC-compliant deny (trailers-only); valid in both request and response
+        // phases. deny_uninspectable is only reached on gRPC paths.
+        self.send_grpc_status("7", "Permission denied: message could not be inspected");
         Action::Pause
     }
 
