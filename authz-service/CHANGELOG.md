@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.1.0...authz-service-v4.2.0) (2026-06-11)
+
+
+### Features
+
+* **authz-service:** validate proto descriptor at startup, add JSON inspection endpoint ([#58](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/58)) ([d4a62f8](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/d4a62f85f4c394e19141a92539de5ea1b789181f))
+
 ## [4.1.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.0.0...authz-service-v4.1.0) (2026-06-11)
 
 
