@@ -1,5 +1,5 @@
 {
-  "title": "Envoy \u2014 gRPC (RED, per service/method)",
+  "title": "gRPC (RED)",
   "uid": "envoy-grpc-red",
   "tags": [
     "envoy",
