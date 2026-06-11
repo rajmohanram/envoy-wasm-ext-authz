@@ -1,12 +1,35 @@
 # Configuration Reference
 
-Two things are configured independently: the **Go authz-service** (environment
-variables) and the **Rust WASM filter** (JSON in the Envoy config).
+Two things are configured independently: the **Go authz-service** (a YAML config
+file and/or environment variables) and the **Rust WASM filter** (JSON in the
+Envoy config).
 
-## authz-service — environment variables
+## authz-service — config sources & precedence
 
-Loaded by `internal/config/config.go` (`Load()` never fails; missing/invalid
-values fall back to the defaults below).
+Resolved by `internal/config/config.go` (`Load(path)`) in three layers, lowest to
+highest priority:
+
+1. **Built-in defaults** (production-safe — the defaults in the table below).
+2. **YAML config file** at `CONFIG_FILE` (default `/app/config/authz-config.yaml`),
+   when it exists. Only the keys present in the file override the defaults; the
+   file is **optional**. See [`authz-service/authz-config.example.yaml`](../authz-service/authz-config.example.yaml)
+   for the full schema. Unknown keys, malformed YAML, or invalid values **fail
+   startup** (fail fast rather than run silently-wrong).
+3. **Environment variables** — any set variable overrides the file/default for
+   that key (12-factor overrides; full backward compatibility with env-only
+   deployments).
+
+**Why a file:** env vars are baked into a container at *create* time, so changing
+one needs `--force-recreate`. A mounted YAML file is read on startup, so a change
+is just an edit + `docker restart` — no recreate. In YAML, durations are Go
+duration strings (`10s`, `500ms`) or a bare number of seconds, and byte sizes are
+human-readable (`1MiB`, `4MiB`) or raw bytes; the env vars below accept the same
+forms (and bare-second ints like `WAF_TIMEOUT=5` still work).
+
+### authz-service — environment variables (override layer)
+
+The env-var names and semantics below are unchanged; each overrides the matching
+YAML key / default when set.
 
 | Variable              | Default                    | Description                                                                                   |
 | --------------------- | -------------------------- | --------------------------------------------------------------------------------------------- |

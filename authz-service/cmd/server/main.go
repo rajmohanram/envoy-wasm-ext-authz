@@ -27,11 +27,27 @@ import (
 var Version = "dev"
 
 func main() {
-	// Load configuration
-	cfg := config.Load()
+	// Load configuration: defaults < YAML file (CONFIG_FILE, optional) < env.
+	// Editing the mounted YAML + `docker restart` applies changes without a
+	// container recreate (which env-var changes require).
+	configPath := os.Getenv("CONFIG_FILE")
+	if configPath == "" {
+		configPath = "/app/config/authz-config.yaml"
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fatal: load config: %v\n", err)
+		os.Exit(1)
+	}
 
 	// Initialize logger
-	log := logger.New(cfg.LogLevel)
+	log := logger.New(logger.Options{
+		Level:          cfg.LogLevel,
+		Format:         cfg.LogFormat,
+		Async:          cfg.LogAsync,
+		BufferSize:     cfg.LogBufferSize,
+		DropOnOverflow: cfg.LogDropOnOverflow,
+	})
 	defer func() {
 		if err := log.Close(); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to close logger: %v\n", err)
@@ -65,7 +81,7 @@ func main() {
 	// Optional pprof endpoint for performance profiling. Disabled unless
 	// PPROF_ADDR is set; bind to localhost (e.g. "127.0.0.1:6060") since the
 	// profiler exposes internal details and must not be publicly reachable.
-	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+	if pprofAddr := cfg.PprofAddr; pprofAddr != "" {
 		go func() {
 			log.Info("pprof profiling endpoint listening on %s", pprofAddr)
 			//nolint:gosec // pprof listener: operator-controlled, intended for localhost
@@ -88,16 +104,16 @@ func main() {
 	if cfg.WAFEnabled {
 		wafClient = waf.NewClient(waf.Config{
 			URL:            cfg.WAFURL,
-			Timeout:        time.Duration(cfg.WAFTimeout) * time.Second,
+			Timeout:        cfg.WAFTimeout,
 			SkipVerify:     cfg.WAFTLSSkipVerify,
 			MaxConcurrency: cfg.WAFMaxConcurrency,
 			Breaker: waf.BreakerConfig{
 				Enabled:     cfg.WAFBreakerEnabled,
 				MaxFailures: cfg.WAFBreakerFailures,
-				OpenTimeout: time.Duration(cfg.WAFBreakerOpenSecs) * time.Second,
+				OpenTimeout: cfg.WAFBreakerOpenTimeout,
 			},
 		}, log)
-		log.Info("WAF integration enabled: %s (timeout: %ds)", cfg.WAFURL, cfg.WAFTimeout)
+		log.Info("WAF integration enabled: %s (timeout: %s)", cfg.WAFURL, cfg.WAFTimeout)
 		// Expose live WAF gauges (in-flight calls, breaker state) via /metrics.
 		m.BindWAF(wafClient)
 	} else {
@@ -108,10 +124,9 @@ func main() {
 	descriptorStore := descriptors.NewStore(log)
 
 	// Load descriptor from file (MANDATORY)
-	descriptorFile := os.Getenv("DESCRIPTOR_FILE")
+	descriptorFile := cfg.DescriptorFile
 	if descriptorFile == "" {
-		log.Error("DESCRIPTOR_FILE environment variable is required but not set")
-		log.Error("Please set DESCRIPTOR_FILE to the path of your proto descriptor file")
+		log.Error("descriptor file is required but not set (config descriptor.file or DESCRIPTOR_FILE)")
 		os.Exit(1)
 	}
 
@@ -263,7 +278,7 @@ func main() {
 	}
 
 	// Graceful shutdown with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownTimeout)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
 	// Shutdown servers
@@ -296,9 +311,9 @@ func createHTTPServer(addr string, handler http.Handler, cfg *config.Config) *ht
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
-		ReadTimeout:       time.Duration(cfg.ReadTimeout) * time.Second,
-		ReadHeaderTimeout: time.Duration(cfg.ReadTimeout) * time.Second,
-		WriteTimeout:      time.Duration(cfg.WriteTimeout) * time.Second,
+		ReadTimeout:       cfg.ReadTimeout,
+		ReadHeaderTimeout: cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    cfg.MaxHeaderBytes,
 	}

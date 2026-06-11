@@ -1,105 +1,369 @@
-// Package config provides configuration management for the authorization service.
-// Configuration is loaded from environment variables with sensible production defaults.
+// Package config loads the authorization service configuration from three
+// layers, lowest to highest priority:
 //
-// Environment Variables:
-//   - PORT: Main authorization server port - default: "8443" with TLS, "8080" without
-//   - TLS_CERT_FILE: TLS certificate path; TLS is enabled only when both cert and key are set
-//   - TLS_KEY_FILE: TLS private key path
-//   - LOG_LEVEL: Logging level (debug, info, warn, error) - default: "info"
-//   - READ_TIMEOUT: HTTP read timeout in seconds - default: 10
-//   - WRITE_TIMEOUT: HTTP write timeout in seconds - default: 10
-//   - SHUTDOWN_TIMEOUT: Graceful shutdown timeout in seconds - default: 15
-//   - ENABLE_METRICS: Enable the /metrics endpoint on its own plain-HTTP listener - default: true
-//   - METRICS_PORT: Dedicated plain-HTTP Prometheus metrics port (only used when ENABLE_METRICS) - default: "9090"
-//   - FAIL_OPEN: Allow all requests when true, forward to WAF when false - default: true
-//   - WAF_ENABLED: Enable WAF integration - default: false
-//   - WAF_URL: WAF service URL - default: "https://waf-service:8443"
-//   - WAF_TIMEOUT: WAF request timeout in seconds - default: 5
-//   - WAF_TLS_SKIP_VERIFY: Skip TLS verification (insecure, use only in dev) - default: false
-//   - ACCESS_LOG: Which decisions to log: "deny" (default), "all", or "off"
-//   - MAX_HEADER_BYTES: Max request header size in bytes - default: 1048576 (1 MiB)
-//   - MAX_REQUEST_BODY_BYTES: Max request body size in bytes (0 = unlimited) - default: 4194304 (4 MiB)
-//   - WAF_MAX_CONCURRENCY: Max in-flight WAF calls (0 = unbounded) - default: 0
-//   - WAF_BREAKER_ENABLED: Enable the WAF circuit breaker - default: true
-//   - WAF_BREAKER_FAILURES: Consecutive failures before the breaker opens - default: 5
-//   - WAF_BREAKER_OPEN_SECS: Seconds the breaker stays open before probing - default: 5
+//  1. Built-in defaults (production-safe; see defaults()).
+//  2. A YAML config file, when CONFIG_FILE points at one that exists. Only the
+//     keys present in the file override the defaults; the file is optional.
+//  3. Environment variables — any set var overrides the file/default for that
+//     key, preserving 12-factor overrides and full backward compatibility with
+//     the original env-only deployments.
+//
+// Mounting the YAML file means a config change is an edit + `docker restart`
+// (the process re-reads on startup) instead of a container recreate, which env
+// changes require.
+//
+// Durations accept Go duration strings ("10s", "500ms") or a bare number of
+// seconds. Byte sizes accept human-readable units ("1MiB", "4MiB") or a raw
+// byte count. See config.example.yaml for the full schema.
 package config
 
 import (
-	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/utils"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"strings"
+	"time"
+
+	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/utils"
+	"gopkg.in/yaml.v3"
 )
 
-// Config holds all service configuration settings.
-// All fields are loaded from environment variables with sensible defaults.
+// Config holds all service configuration, resolved from defaults + file + env.
 type Config struct {
-	Port            string // Main authorization server port (default: "8443" with TLS, "8080" without)
-	TLSCertFile     string // TLS certificate path; empty disables TLS
-	TLSKeyFile      string // TLS private key path; empty disables TLS
-	LogLevel        string // Logging level: debug, info, warn, error
-	ReadTimeout     int    // HTTP server read timeout in seconds
-	WriteTimeout    int    // HTTP server write timeout in seconds
-	ShutdownTimeout int    // Graceful shutdown timeout in seconds
-	EnableMetrics   bool   // Enable the /metrics endpoint for performance monitoring
-	MetricsPort     string // Dedicated plain-HTTP Prometheus metrics port (default: "9090")
-	FailOpen        bool   // Authorization mode: true=allow all, false=check with WAF
-	AccessLog       string // Which decisions to log: "deny" (default), "all", "off"
-	// Inbound request limits (DoS hardening)
-	MaxHeaderBytes      int   // Max request header size in bytes
-	MaxRequestBodyBytes int64 // Max request body size in bytes (0 = unlimited)
-	// WAF Integration Settings
-	WAFEnabled       bool   // Enable Web Application Firewall integration
-	WAFURL           string // WAF service base URL
-	WAFTimeout       int    // WAF request timeout in seconds
-	WAFTLSSkipVerify bool   // Skip TLS certificate verification (insecure, dev only)
-	// WAF Resilience Settings
-	WAFMaxConcurrency  int64  // Max in-flight WAF calls (0 = unbounded)
-	WAFBreakerEnabled  bool   // Enable the WAF circuit breaker
-	WAFBreakerFailures uint32 // Consecutive failures before the breaker opens
-	WAFBreakerOpenSecs int    // Seconds the breaker stays open before probing
+	// Server
+	Port                string        // Main authorization port ("" → derived from TLS: 8443 w/ TLS, else 8080)
+	TLSCertFile         string        // TLS certificate path; empty disables TLS
+	TLSKeyFile          string        // TLS private key path; empty disables TLS
+	ReadTimeout         time.Duration // HTTP server read timeout
+	WriteTimeout        time.Duration // HTTP server write timeout
+	ShutdownTimeout     time.Duration // Graceful shutdown timeout
+	MaxHeaderBytes      int           // Max request header size in bytes
+	MaxRequestBodyBytes int64         // Max request body size in bytes (0 = unlimited)
+	// Descriptor
+	DescriptorFile string // Proto descriptor set path (required)
+	// Authorization
+	FailOpen bool // true = allow all; false = delegate to WAF
+	// Logging
+	LogLevel          string // debug | info | warn | error
+	LogFormat         string // json | console
+	AccessLog         string // deny | all | off
+	LogAsync          bool   // async (non-blocking) logging
+	LogBufferSize     int    // async ring-buffer size
+	LogDropOnOverflow bool   // drop logs instead of blocking when the buffer is full
+	// Metrics
+	EnableMetrics bool   // Enable the /metrics endpoint
+	MetricsPort   string // Dedicated plain-HTTP Prometheus metrics port
+	// Profiling
+	PprofAddr string // net/http/pprof listen address; empty disables
+	// WAF integration
+	WAFEnabled       bool          // Enable WAF integration
+	WAFURL           string        // WAF service base URL
+	WAFTimeout       time.Duration // Per-call WAF timeout
+	WAFTLSSkipVerify bool          // Skip WAF TLS verification (dev only)
+	// WAF resilience
+	WAFMaxConcurrency     int64         // Max in-flight WAF calls (0 = unbounded)
+	WAFBreakerEnabled     bool          // Enable the WAF circuit breaker
+	WAFBreakerFailures    uint32        // Consecutive failures before the breaker opens
+	WAFBreakerOpenTimeout time.Duration // How long the breaker stays open before probing
 }
 
-// Load reads configuration from environment variables and returns a Config instance
-// with production-safe defaults.
-//
-// This function never fails - invalid or missing environment variables fall back to
-// sensible defaults to ensure the service can always start.
-func Load() *Config {
-	certFile := utils.GetString("TLS_CERT_FILE", "")
-	keyFile := utils.GetString("TLS_KEY_FILE", "")
-
-	// Port default tracks the serving mode so 8443 keeps its "TLS port"
-	// meaning: 8443 for TLS, 8080 for plaintext h2c. Explicit PORT wins.
-	defaultPort := "8080"
-	if certFile != "" && keyFile != "" {
-		defaultPort = "8443"
-	}
-
+// defaults returns the built-in, production-safe configuration. Port is left
+// empty here and derived from the TLS settings after all layers are applied.
+func defaults() *Config {
 	return &Config{
-		Port:            utils.GetString("PORT", defaultPort), // Main authorization port
-		TLSCertFile:     certFile,
-		TLSKeyFile:      keyFile,
-		LogLevel:        strings.ToLower(utils.GetString("LOG_LEVEL", "info")),
-		ReadTimeout:     utils.GetInt("READ_TIMEOUT", 10),     // 10 seconds
-		WriteTimeout:    utils.GetInt("WRITE_TIMEOUT", 10),    // 10 seconds
-		ShutdownTimeout: utils.GetInt("SHUTDOWN_TIMEOUT", 15), // 15 seconds
-		EnableMetrics:   utils.GetBool("ENABLE_METRICS", true),
-		MetricsPort:     utils.GetString("METRICS_PORT", "9090"), // Dedicated plain-HTTP metrics port
-		FailOpen:        utils.GetBool("FAIL_OPEN", true),        // Default: true (allow-all mode)
-		AccessLog:       utils.GetString("ACCESS_LOG", "deny"),   // Default: log denials only
-		// Inbound request limits (DoS hardening). Body default (4MiB) is far above
-		// the WASM plugin's 256KiB authz-request cap, so real traffic is unaffected.
-		MaxHeaderBytes:      utils.GetInt("MAX_HEADER_BYTES", 1<<20),              // 1 MiB
-		MaxRequestBodyBytes: int64(utils.GetInt("MAX_REQUEST_BODY_BYTES", 4<<20)), // 4 MiB
-		// WAF Integration
-		WAFEnabled:       utils.GetBool("WAF_ENABLED", false), // Default: false (disabled)
-		WAFURL:           utils.GetString("WAF_URL", "https://waf-service:8443"),
-		WAFTimeout:       utils.GetInt("WAF_TIMEOUT", 5),
-		WAFTLSSkipVerify: utils.GetBool("WAF_TLS_SKIP_VERIFY", false), // Default: false (secure by default)
-		// WAF Resilience
-		WAFMaxConcurrency:  int64(utils.GetInt("WAF_MAX_CONCURRENCY", 0)), // Default: 0 (unbounded)
-		WAFBreakerEnabled:  utils.GetBool("WAF_BREAKER_ENABLED", true),    // Default: enabled
-		WAFBreakerFailures: utils.GetUint32("WAF_BREAKER_FAILURES", 5),
-		WAFBreakerOpenSecs: utils.GetInt("WAF_BREAKER_OPEN_SECS", 5),
+		ReadTimeout:           10 * time.Second,
+		WriteTimeout:          10 * time.Second,
+		ShutdownTimeout:       15 * time.Second,
+		MaxHeaderBytes:        1 << 20, // 1 MiB
+		MaxRequestBodyBytes:   4 << 20, // 4 MiB
+		FailOpen:              true,
+		LogLevel:              "info",
+		LogFormat:             "json",
+		AccessLog:             "deny",
+		LogAsync:              true,
+		LogBufferSize:         5000,
+		LogDropOnOverflow:     true,
+		EnableMetrics:         true,
+		MetricsPort:           "9090",
+		WAFEnabled:            false,
+		WAFURL:                "https://waf-service:8443",
+		WAFTimeout:            5 * time.Second,
+		WAFTLSSkipVerify:      false,
+		WAFMaxConcurrency:     0,
+		WAFBreakerEnabled:     true,
+		WAFBreakerFailures:    5,
+		WAFBreakerOpenTimeout: 5 * time.Second,
 	}
+}
+
+// Load resolves the configuration: defaults, then the YAML file at path (if it
+// exists), then environment overrides. It returns an error on a malformed/
+// unreadable file or an invalid value — the service should fail fast rather than
+// run with silently-wrong config. An empty path, or a path that does not exist,
+// is not an error (the service runs on defaults + env, exactly as before).
+func Load(path string) (*Config, error) {
+	cfg := defaults()
+
+	if path != "" {
+		data, err := os.ReadFile(path)
+		switch {
+		case err == nil:
+			if err := applyYAML(cfg, data); err != nil {
+				return nil, fmt.Errorf("config file %s: %w", path, err)
+			}
+		case errors.Is(err, fs.ErrNotExist):
+			// Optional file absent → defaults + env only.
+		default:
+			return nil, fmt.Errorf("config file %s: %w", path, err)
+		}
+	}
+
+	applyEnvOverrides(cfg)
+
+	// Port default tracks the serving mode so 8443 keeps its "TLS port" meaning.
+	if cfg.Port == "" {
+		cfg.Port = "8080"
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			cfg.Port = "8443"
+		}
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// yamlConfig mirrors the on-disk YAML schema. Strings are empty-means-absent;
+// duration/size fields are strings parsed after unmarshal; bool/number fields
+// are pointers so an explicit false/0 is distinguishable from "absent".
+type yamlConfig struct {
+	Server struct {
+		Port                string `yaml:"port"`
+		ReadTimeout         string `yaml:"read_timeout"`
+		WriteTimeout        string `yaml:"write_timeout"`
+		ShutdownTimeout     string `yaml:"shutdown_timeout"`
+		MaxHeaderBytes      string `yaml:"max_header_bytes"`
+		MaxRequestBodyBytes string `yaml:"max_request_body_bytes"`
+		TLS                 struct {
+			CertFile string `yaml:"cert_file"`
+			KeyFile  string `yaml:"key_file"`
+		} `yaml:"tls"`
+	} `yaml:"server"`
+	Descriptor struct {
+		File string `yaml:"file"`
+	} `yaml:"descriptor"`
+	Authorization struct {
+		FailOpen *bool `yaml:"fail_open"`
+	} `yaml:"authorization"`
+	Logging struct {
+		Level          string `yaml:"level"`
+		Format         string `yaml:"format"`
+		AccessLog      string `yaml:"access_log"`
+		Async          *bool  `yaml:"async"`
+		BufferSize     *int   `yaml:"buffer_size"`
+		DropOnOverflow *bool  `yaml:"drop_on_overflow"`
+	} `yaml:"logging"`
+	Metrics struct {
+		Enabled *bool  `yaml:"enabled"`
+		Port    string `yaml:"port"`
+	} `yaml:"metrics"`
+	Profiling struct {
+		PprofAddr string `yaml:"pprof_addr"`
+	} `yaml:"profiling"`
+	WAF struct {
+		Enabled        *bool  `yaml:"enabled"`
+		URL            string `yaml:"url"`
+		Timeout        string `yaml:"timeout"`
+		TLSSkipVerify  *bool  `yaml:"tls_skip_verify"`
+		MaxConcurrency *int64 `yaml:"max_concurrency"`
+		Breaker        struct {
+			Enabled     *bool   `yaml:"enabled"`
+			Failures    *uint32 `yaml:"failures"`
+			OpenTimeout string  `yaml:"open_timeout"`
+		} `yaml:"breaker"`
+	} `yaml:"waf"`
+}
+
+// applyYAML overlays the keys present in the YAML document onto cfg. Strict
+// unmarshal rejects unknown keys so a typo'd setting fails fast instead of being
+// silently ignored.
+func applyYAML(cfg *Config, data []byte) error {
+	var y yamlConfig
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&y); err != nil {
+		return err
+	}
+
+	setStr(&cfg.Port, y.Server.Port)
+	setStr(&cfg.TLSCertFile, y.Server.TLS.CertFile)
+	setStr(&cfg.TLSKeyFile, y.Server.TLS.KeyFile)
+	if err := setDur(&cfg.ReadTimeout, y.Server.ReadTimeout); err != nil {
+		return err
+	}
+	if err := setDur(&cfg.WriteTimeout, y.Server.WriteTimeout); err != nil {
+		return err
+	}
+	if err := setDur(&cfg.ShutdownTimeout, y.Server.ShutdownTimeout); err != nil {
+		return err
+	}
+	if err := setBytesInt(&cfg.MaxHeaderBytes, y.Server.MaxHeaderBytes); err != nil {
+		return err
+	}
+	if err := setBytesInt64(&cfg.MaxRequestBodyBytes, y.Server.MaxRequestBodyBytes); err != nil {
+		return err
+	}
+
+	setStr(&cfg.DescriptorFile, y.Descriptor.File)
+	setBool(&cfg.FailOpen, y.Authorization.FailOpen)
+
+	setStr(&cfg.LogLevel, y.Logging.Level)
+	setStr(&cfg.LogFormat, y.Logging.Format)
+	setStr(&cfg.AccessLog, y.Logging.AccessLog)
+	setBool(&cfg.LogAsync, y.Logging.Async)
+	setInt(&cfg.LogBufferSize, y.Logging.BufferSize)
+	setBool(&cfg.LogDropOnOverflow, y.Logging.DropOnOverflow)
+
+	setBool(&cfg.EnableMetrics, y.Metrics.Enabled)
+	setStr(&cfg.MetricsPort, y.Metrics.Port)
+
+	setStr(&cfg.PprofAddr, y.Profiling.PprofAddr)
+
+	setBool(&cfg.WAFEnabled, y.WAF.Enabled)
+	setStr(&cfg.WAFURL, y.WAF.URL)
+	if err := setDur(&cfg.WAFTimeout, y.WAF.Timeout); err != nil {
+		return err
+	}
+	setBool(&cfg.WAFTLSSkipVerify, y.WAF.TLSSkipVerify)
+	if y.WAF.MaxConcurrency != nil {
+		cfg.WAFMaxConcurrency = *y.WAF.MaxConcurrency
+	}
+	setBool(&cfg.WAFBreakerEnabled, y.WAF.Breaker.Enabled)
+	if y.WAF.Breaker.Failures != nil {
+		cfg.WAFBreakerFailures = *y.WAF.Breaker.Failures
+	}
+	return setDur(&cfg.WAFBreakerOpenTimeout, y.WAF.Breaker.OpenTimeout)
+}
+
+// applyEnvOverrides lets any set environment variable win over the file/default
+// value by passing the current value as the fallback. Env var names and
+// semantics are unchanged from the original env-only loader.
+func applyEnvOverrides(cfg *Config) {
+	cfg.Port = utils.GetString("PORT", cfg.Port)
+	cfg.TLSCertFile = utils.GetString("TLS_CERT_FILE", cfg.TLSCertFile)
+	cfg.TLSKeyFile = utils.GetString("TLS_KEY_FILE", cfg.TLSKeyFile)
+	cfg.ReadTimeout = utils.GetDuration("READ_TIMEOUT", cfg.ReadTimeout)
+	cfg.WriteTimeout = utils.GetDuration("WRITE_TIMEOUT", cfg.WriteTimeout)
+	cfg.ShutdownTimeout = utils.GetDuration("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout)
+	cfg.MaxHeaderBytes = int(utils.GetBytes("MAX_HEADER_BYTES", int64(cfg.MaxHeaderBytes)))
+	cfg.MaxRequestBodyBytes = utils.GetBytes("MAX_REQUEST_BODY_BYTES", cfg.MaxRequestBodyBytes)
+
+	cfg.DescriptorFile = utils.GetString("DESCRIPTOR_FILE", cfg.DescriptorFile)
+	cfg.FailOpen = utils.GetBool("FAIL_OPEN", cfg.FailOpen)
+
+	cfg.LogLevel = utils.GetString("LOG_LEVEL", cfg.LogLevel)
+	cfg.LogFormat = utils.GetString("LOG_FORMAT", cfg.LogFormat)
+	cfg.AccessLog = utils.GetString("ACCESS_LOG", cfg.AccessLog)
+	cfg.LogAsync = utils.GetBool("LOG_ASYNC", cfg.LogAsync)
+	cfg.LogBufferSize = utils.GetInt("LOG_BUFFER_SIZE", cfg.LogBufferSize)
+	cfg.LogDropOnOverflow = utils.GetBool("LOG_DROP_ON_OVERFLOW", cfg.LogDropOnOverflow)
+
+	cfg.EnableMetrics = utils.GetBool("ENABLE_METRICS", cfg.EnableMetrics)
+	cfg.MetricsPort = utils.GetString("METRICS_PORT", cfg.MetricsPort)
+
+	cfg.PprofAddr = utils.GetString("PPROF_ADDR", cfg.PprofAddr)
+
+	cfg.WAFEnabled = utils.GetBool("WAF_ENABLED", cfg.WAFEnabled)
+	cfg.WAFURL = utils.GetString("WAF_URL", cfg.WAFURL)
+	cfg.WAFTimeout = utils.GetDuration("WAF_TIMEOUT", cfg.WAFTimeout)
+	cfg.WAFTLSSkipVerify = utils.GetBool("WAF_TLS_SKIP_VERIFY", cfg.WAFTLSSkipVerify)
+	cfg.WAFMaxConcurrency = int64(utils.GetInt("WAF_MAX_CONCURRENCY", int(cfg.WAFMaxConcurrency)))
+	cfg.WAFBreakerEnabled = utils.GetBool("WAF_BREAKER_ENABLED", cfg.WAFBreakerEnabled)
+	cfg.WAFBreakerFailures = utils.GetUint32("WAF_BREAKER_FAILURES", cfg.WAFBreakerFailures)
+	cfg.WAFBreakerOpenTimeout = utils.GetDuration("WAF_BREAKER_OPEN_SECS", cfg.WAFBreakerOpenTimeout)
+}
+
+// validate normalizes case-insensitive enums and rejects invalid values.
+func (c *Config) validate() error {
+	c.LogLevel = strings.ToLower(c.LogLevel)
+	c.LogFormat = strings.ToLower(c.LogFormat)
+	c.AccessLog = strings.ToLower(c.AccessLog)
+
+	if !oneOf(c.LogLevel, "debug", "info", "warn", "error") {
+		return fmt.Errorf("invalid logging.level %q (want debug|info|warn|error)", c.LogLevel)
+	}
+	if !oneOf(c.LogFormat, "json", "console") {
+		return fmt.Errorf("invalid logging.format %q (want json|console)", c.LogFormat)
+	}
+	if !oneOf(c.AccessLog, "deny", "all", "off") {
+		return fmt.Errorf("invalid logging.access_log %q (want deny|all|off)", c.AccessLog)
+	}
+	return nil
+}
+
+// --- small overlay helpers (empty string / nil pointer == "not set") ---
+
+func setStr(dst *string, v string) {
+	if v != "" {
+		*dst = v
+	}
+}
+
+func setBool(dst *bool, v *bool) {
+	if v != nil {
+		*dst = *v
+	}
+}
+
+func setInt(dst *int, v *int) {
+	if v != nil {
+		*dst = *v
+	}
+}
+
+func setDur(dst *time.Duration, v string) error {
+	if v == "" {
+		return nil
+	}
+	d, err := utils.ParseDuration(v)
+	if err != nil {
+		return err
+	}
+	*dst = d
+	return nil
+}
+
+func setBytesInt(dst *int, v string) error {
+	if v == "" {
+		return nil
+	}
+	b, err := utils.ParseBytes(v)
+	if err != nil {
+		return err
+	}
+	*dst = int(b)
+	return nil
+}
+
+func setBytesInt64(dst *int64, v string) error {
+	if v == "" {
+		return nil
+	}
+	b, err := utils.ParseBytes(v)
+	if err != nil {
+		return err
+	}
+	*dst = b
+	return nil
+}
+
+func oneOf(v string, allowed ...string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
 }

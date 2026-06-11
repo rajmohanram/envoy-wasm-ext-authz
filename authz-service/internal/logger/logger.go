@@ -25,7 +25,6 @@ package logger
 
 import (
 	"fmt"
-	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/utils"
 	"io"
 	"os"
 	"strings"
@@ -60,24 +59,33 @@ type Logger struct {
 // Valid level strings: "debug", "info", "warn", "warning", "error" (case-insensitive)
 // Invalid levels default to "info".
 //
-// The logger reads async configuration from environment variables:
-//   - LOG_ASYNC: Enable async mode (default: true)
-//   - LOG_BUFFER_SIZE: Ring buffer size 100-10000 (default: 5000, clamped to bounds)
-//   - LOG_DROP_ON_OVERFLOW: Drop oldest vs block on full buffer (default: true for non-blocking)
-//
 // Always defer Close() after creating a logger to ensure buffered logs are flushed:
 //
-//	log := logger.New("info")
+//	log := logger.New(logger.Options{Level: "info"})
 //	defer log.Close()
-func New(levelStr string) *Logger {
-	level := parseLevel(levelStr)
 
-	// Parse async configuration from environment
-	asyncEnabled := utils.GetBool("LOG_ASYNC", true)
-	bufferSize := utils.GetInt("LOG_BUFFER_SIZE", 5000)
-	dropOnOverflow := utils.GetBool("LOG_DROP_ON_OVERFLOW", true)
+// Options configures the logger. Sourced from the service config (which layers
+// defaults < YAML file < env); tests typically pass only Level (sync mode).
+type Options struct {
+	Level          string // debug | info | warn | error (case-insensitive)
+	Format         string // json (default) | console
+	Async          bool   // async (non-blocking) logging via a lock-free ring buffer
+	BufferSize     int    // ring-buffer size, clamped to [100, 10000] (<=0 → 5000)
+	DropOnOverflow bool   // drop oldest vs block when the async buffer is full
+}
 
-	// Clamp buffer size to reasonable bounds
+// New creates a logger from opts.
+func New(opts Options) *Logger {
+	level := parseLevel(opts.Level)
+
+	asyncEnabled := opts.Async
+	bufferSize := opts.BufferSize
+	dropOnOverflow := opts.DropOnOverflow
+
+	// Clamp buffer size to reasonable bounds (0/unset → 5000 default).
+	if bufferSize <= 0 {
+		bufferSize = 5000
+	}
 	if bufferSize < 100 {
 		bufferSize = 100
 	}
@@ -86,8 +94,11 @@ func New(levelStr string) *Logger {
 	}
 
 	// Output format: "json" (default) for structured machine-parseable logs,
-	// "console" for human-readable text (set LOG_FORMAT=console for local dev).
-	format := strings.ToLower(utils.GetString("LOG_FORMAT", "json"))
+	// "console" for human-readable text.
+	format := strings.ToLower(opts.Format)
+	if format == "" {
+		format = "json"
+	}
 
 	// dest is where formatted log events are written. In json mode zerolog emits
 	// JSON directly to stdout; in console mode it is reformatted to text first.

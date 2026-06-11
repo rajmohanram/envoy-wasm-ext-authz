@@ -19,7 +19,7 @@ It runs as a **reverse proxy**: it accepts authorization requests on _any_ path
 | Path                            | Responsibility                                                                                                                                  |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cmd/server/main.go`            | Entry point. Loads config, logger, metrics, WAF client, descriptor store; wires routes; starts **two** HTTP servers; handles graceful shutdown. |
-| `internal/config/config.go`     | `Config` struct + `Load()` from environment variables (never fails; falls back to defaults).                                                    |
+| `internal/config/config.go`     | `Config` struct + `Load(path)`: defaults < YAML file (`CONFIG_FILE`, optional) < env overrides. Fails fast on a malformed file or invalid value. See [configuration.md](./configuration.md).                                                    |
 | `internal/handlers/handlers.go` | `AuthzHandler`, `HealthHandler`, `MetricsHandler`, `DescriptorHandler` wiring.                                               |
 | `internal/waf/client.go`        | HTTP client to the WAF; streaming reverse-proxy of requests; `IsAllowed(status)` decision mapping.                                              |
 | `internal/descriptors/store.go` | Thread-safe in-memory descriptor store (`sync.RWMutex`), loaded from a file at startup.                                                         |

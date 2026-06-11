@@ -8,10 +8,7 @@ import (
 )
 
 func TestStructuredEntryJSON(t *testing.T) {
-	t.Setenv("LOG_FORMAT", "json")
-	t.Setenv("LOG_ASYNC", "false")
-
-	l := New("info")
+	l := New(Options{Level: "info", Format: "json"})
 	if !l.IsStructured() {
 		t.Fatal("expected structured (json) mode")
 	}
@@ -51,8 +48,7 @@ func TestStructuredEntryJSON(t *testing.T) {
 }
 
 func TestConsoleModeNotStructured(t *testing.T) {
-	t.Setenv("LOG_FORMAT", "console")
-	l := New("info")
+	l := New(Options{Level: "info", Format: "console"})
 	if l.IsStructured() {
 		t.Error("console mode should not be structured")
 	}

@@ -13,7 +13,7 @@ import (
 
 // TestAuthzHandlerFailOpen verifies fail-open mode
 func TestAuthzHandlerFailOpen(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true, no WAF
 
@@ -41,7 +41,7 @@ func TestAuthzHandlerFailOpen(t *testing.T) {
 
 // TestAuthzHandlerFailClosed verifies fail-closed mode
 func TestAuthzHandlerFailClosed(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, false, nil, false, "all") // fail_open=false, no WAF
 
@@ -71,7 +71,7 @@ func TestAuthzHandlerFailClosed(t *testing.T) {
 // NOTE: Body is now streamed to WAF without reading in authz-service,
 // so body size validation happens downstream (in WAF or backend)
 func TestAuthzHandlerMaxBodySize(t *testing.T) {
-	log := logger.New("debug")
+	log := logger.New(logger.Options{Level: "debug"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all") // fail_open=true
 
@@ -101,7 +101,7 @@ func TestAuthzHandlerMaxBodySize(t *testing.T) {
 
 // TestAuthzHandlerMetrics verifies metrics tracking
 func TestAuthzHandlerMetrics(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -125,7 +125,7 @@ func TestAuthzHandlerMetrics(t *testing.T) {
 
 // TestHealthHandler verifies health check
 func TestHealthHandler(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	handler := NewHealthHandler(log, "v0.1.0-test")
 
 	req := httptest.NewRequest("GET", "/health", nil)
@@ -157,7 +157,7 @@ func TestHealthHandler(t *testing.T) {
 
 // TestAuthzHandlerDifferentMethods verifies multiple HTTP methods
 func TestAuthzHandlerDifferentMethods(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -179,7 +179,7 @@ func TestAuthzHandlerDifferentMethods(t *testing.T) {
 
 // TestAuthzHandlerEmptyBody verifies empty body handling
 func TestAuthzHandlerEmptyBody(t *testing.T) {
-	log := logger.New("debug")
+	log := logger.New(logger.Options{Level: "debug"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -196,7 +196,7 @@ func TestAuthzHandlerEmptyBody(t *testing.T) {
 
 // BenchmarkAuthzHandler measures handler performance
 func BenchmarkAuthzHandler(b *testing.B) {
-	log := logger.New("error") // Minimal logging
+	log := logger.New(logger.Options{Level: "error"}) // Minimal logging
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 
@@ -211,7 +211,7 @@ func BenchmarkAuthzHandler(b *testing.B) {
 
 // BenchmarkAuthzHandlerWithBody measures handler with body
 func BenchmarkAuthzHandlerWithBody(b *testing.B) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	handler := NewAuthzHandler(log, m, true, nil, false, "all")
 

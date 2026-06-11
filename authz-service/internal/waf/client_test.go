@@ -16,7 +16,7 @@ func newReq() *http.Request {
 }
 
 func TestDecideAllowAndDeny(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	for _, tc := range []struct {
 		status      int
 		wantAllowed bool
@@ -41,7 +41,7 @@ func TestDecideAllowAndDeny(t *testing.T) {
 }
 
 func TestSemaphoreShedsWhenSaturated(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 
 	// The WAF handler signals when a call is in flight, then blocks on release —
 	// so the single permit is provably held while we test the second call.
@@ -85,7 +85,7 @@ func TestSemaphoreShedsWhenSaturated(t *testing.T) {
 }
 
 func TestCircuitBreakerOpensAndShortCircuits(t *testing.T) {
-	log := logger.New("error")
+	log := logger.New(logger.Options{Level: "error"})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
