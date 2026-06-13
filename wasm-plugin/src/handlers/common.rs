@@ -42,6 +42,7 @@
 //! - **Fail-open**: Logs warning and allows traffic (resilience priority)
 //! - **Fail-closed**: Logs error and denies traffic (security priority)
 
+use crate::authz::DenyReason;
 use crate::constants::LOG_SAMPLE_EVERY;
 use crate::types::GrpcAuthzFilter;
 use crate::{error_sampled, warn_sampled};
@@ -93,25 +94,89 @@ impl GrpcAuthzFilter {
         None
     }
 
-    // Common utility: Decode and authorize request message
-    // Used by all gRPC method types for request authorization
-    pub fn decode_and_authorize_request(&mut self, message_bytes: &[u8]) -> Action {
+    /// The negotiated per-message compression codec for this direction, from the
+    /// `grpc-encoding` header (`gzip` / `deflate` / `identity`), or `None`.
+    fn grpc_encoding(&self, is_response: bool) -> Option<&str> {
+        let headers = if is_response {
+            &self.response_headers
+        } else {
+            &self.request_headers
+        };
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("grpc-encoding"))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The bytes the backend will actually decode for a frame: the raw payload,
+    /// or — when the frame's compression flag is set — the decompressed payload
+    /// (per the direction's `grpc-encoding`). The original, possibly-compressed
+    /// bytes are forwarded to the backend untouched; this is inspection-only.
+    /// `Err(reason)` means the frame could not be made inspectable (unknown
+    /// codec, corrupt, or over the size cap) and the caller must deny it — a WAF
+    /// neither forwards a message it could not read nor lets one DoS it. The
+    /// `DenyReason` distinguishes an unsupported codec (surfaces real demand) from
+    /// a decompression failure, for the metric breakdown and client message.
+    fn inspectable_bytes<'a>(
+        &self,
+        payload: &'a [u8],
+        compressed: bool,
+        is_response: bool,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, DenyReason> {
+        if !compressed {
+            return Ok(std::borrow::Cow::Borrowed(payload));
+        }
+        let encoding = self.grpc_encoding(is_response);
+        let out = crate::utils::decompress(payload, encoding, crate::constants::MAX_BODY_SIZE);
+        match &out {
+            Ok(plain) => debug!(
+                "[grpc_authz_filter] decompressed {} frame: {} -> {} bytes (encoding={:?})",
+                if is_response { "response" } else { "request" },
+                payload.len(),
+                plain.len(),
+                encoding,
+            ),
+            Err(reason) => debug!(
+                "[grpc_authz_filter] decompress failed ({}): {} bytes, encoding={:?}",
+                reason,
+                payload.len(),
+                encoding,
+            ),
+        }
+        match out {
+            Ok(plain) => Ok(std::borrow::Cow::Owned(plain)),
+            // Unsupported codec vs a real decompression failure — different metric
+            // buckets and different client messages.
+            Err(why) if why == crate::utils::ERR_UNSUPPORTED_ENCODING => {
+                Err(DenyReason::UnknownCodec(encoding.unwrap_or("").to_string()))
+            }
+            Err(why) => Err(DenyReason::DecompressFailed(why)),
+        }
+    }
+
+    // Common utility: Decode and authorize request message (unary single-call).
+    // `compressed` is the frame's gRPC compression flag.
+    pub fn decode_and_authorize_request(&mut self, payload: &[u8], compressed: bool) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let bytes = match self.inspectable_bytes(payload, compressed, false) {
+            Ok(b) => b,
+            Err(reason) => return self.deny_uninspectable(reason),
+        };
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
-                match DynamicMessage::decode(message_descriptor.as_ref().clone(), message_bytes) {
+                match DynamicMessage::decode(message_descriptor.as_ref().clone(), bytes.as_ref()) {
                     Ok(dynamic_msg) => return self.call_authz(&dynamic_msg),
                     Err(e) => {
                         debug!("[grpc_authz_filter] Failed to decode request: {}", e);
-                        return self.deny_uninspectable("request decode failed");
+                        return self.deny_uninspectable(DenyReason::DecodeFailed);
                     }
                 }
             }
         }
         // No resolvable request message type/descriptor → body cannot be inspected.
-        self.deny_uninspectable("request message type/descriptor unavailable")
+        self.deny_uninspectable(DenyReason::DescriptorUnavailable)
     }
 
     /// Fallback request authorization used when the gRPC method type did not
@@ -119,13 +184,19 @@ impl GrpcAuthzFilter {
     /// request message type if one is available, otherwise passes through. This is
     /// defensive: a normally-resolved gRPC request always has a method type, so
     /// this path is rarely taken.
-    pub fn authorize_unknown_method_request(&mut self, message_bytes: &[u8]) -> Action {
+    pub fn authorize_unknown_method_request(&mut self, payload: &[u8], compressed: bool) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let bytes = match self.inspectable_bytes(payload, compressed, false) {
+            Ok(b) => b,
+            // Defensive pass-through path (no resolved method); mirror its
+            // existing "decode failed → Continue" behavior.
+            Err(_) => return Action::Continue,
+        };
         if let (Some(pool), Some(msg_type)) = (&self.descriptor_pool, &self.request_message_type) {
             if let Some(descriptor) = pool.get_message_by_name(msg_type) {
-                if let Ok(dynamic_msg) = DynamicMessage::decode(descriptor, message_bytes) {
+                if let Ok(dynamic_msg) = DynamicMessage::decode(descriptor, bytes.as_ref()) {
                     return self.call_authz(&dynamic_msg);
                 }
             }
@@ -154,22 +225,25 @@ impl GrpcAuthzFilter {
     /// - `Action::Continue` if authorization is disabled or failed to dispatch
     pub fn decode_and_authorize_request_parallel(
         &mut self,
-        message_bytes: &[u8],
-        buffer_offset: usize,
+        frame: crate::utils::GrpcFrame,
     ) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, false) {
+            Ok(b) => b,
+            Err(reason) => return self.deny_uninspectable(reason),
+        };
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
                     message_descriptor.as_ref().clone(),
-                    message_bytes,
+                    bytes.as_ref(),
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
-                            "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz (buffer_offset: {})",
-                            self.message_count, buffer_offset
+                            "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz",
+                            self.message_count
                         );
                         return self.authorize_request_message_parallel(&dynamic_msg);
                     }
@@ -178,13 +252,13 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Failed to decode request msg #{}: {}",
                             self.message_count, e
                         );
-                        return self.deny_uninspectable("request decode failed");
+                        return self.deny_uninspectable(DenyReason::DecodeFailed);
                     }
                 }
             }
         }
         // No resolvable request message type/descriptor → body cannot be inspected.
-        self.deny_uninspectable("request message type/descriptor unavailable")
+        self.deny_uninspectable(DenyReason::DescriptorUnavailable)
     }
 
     /// Authorize streaming request message in parallel mode
@@ -294,23 +368,27 @@ impl GrpcAuthzFilter {
     /// - `Action::Continue` if authorization is disabled or failed to dispatch
     pub fn decode_and_authorize_response_parallel(
         &mut self,
-        message_bytes: &[u8],
-        buffer_offset: usize,
+        frame: crate::utils::GrpcFrame,
     ) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
 
         debug!(
-            "[grpc_authz_filter] decode_and_authorize_response_parallel: msg #{}, bytes len={}, buffer_offset={}",
-            self.message_count, message_bytes.len(), buffer_offset
+            "[grpc_authz_filter] decode_and_authorize_response_parallel: msg #{}, bytes len={}",
+            self.message_count,
+            frame.payload.len()
         );
 
+        let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, true) {
+            Ok(b) => b,
+            Err(reason) => return self.deny_uninspectable(reason),
+        };
         if let Some(msg_type) = &self.response_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_response_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
                     message_descriptor.as_ref().clone(),
-                    message_bytes,
+                    bytes.as_ref(),
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
@@ -325,13 +403,13 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Failed to decode response msg #{}: {}",
                             self.message_count, e
                         );
-                        return self.deny_uninspectable("response decode failed");
+                        return self.deny_uninspectable(DenyReason::DecodeFailed);
                     }
                 }
             }
         }
         // No resolvable response message type/descriptor → body cannot be inspected.
-        self.deny_uninspectable("response message type/descriptor unavailable")
+        self.deny_uninspectable(DenyReason::DescriptorUnavailable)
     }
 
     /// Authorize streaming response message in parallel mode
@@ -460,5 +538,77 @@ impl GrpcAuthzFilter {
                 AuthzDispatchError::TooLarge => Status::BadArgument,
                 AuthzDispatchError::Dispatch(s) => s,
             })
+    }
+}
+
+#[cfg(test)]
+mod inspectable_tests {
+    //! `inspectable_bytes` is host-free (reads stored headers + pure decompress),
+    //! so it locks the gzip-inspection wiring and the `DenyReason` classification
+    //! that the metric breakdown and actionable client message depend on. The
+    //! end-to-end "inspected exactly once" guarantee is covered in the harness
+    //! (the streaming paths need the Envoy buffer host calls, which the host test
+    //! target cannot link).
+    use crate::authz::DenyReason;
+    use crate::types::GrpcAuthzFilter;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn with_request_encoding(enc: Option<&str>) -> GrpcAuthzFilter {
+        let mut f = GrpcAuthzFilter::test_default();
+        if let Some(e) = enc {
+            f.request_headers
+                .push(("grpc-encoding".to_string(), e.to_string()));
+        }
+        f
+    }
+
+    #[test]
+    fn uncompressed_frame_borrows_payload_unchanged() {
+        let f = GrpcAuthzFilter::test_default();
+        let payload = b"raw protobuf bytes";
+        let got = f
+            .inspectable_bytes(payload, false, false)
+            .expect("identity");
+        assert_eq!(got.as_ref(), payload);
+        assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "no copy");
+    }
+
+    #[test]
+    fn gzip_frame_is_inflated_for_inspection() {
+        let original = b"the quick brown protobuf jumps over the lazy WAF".repeat(32);
+        let compressed = gzip(&original);
+        let f = with_request_encoding(Some("gzip"));
+        let got = f
+            .inspectable_bytes(&compressed, true, false)
+            .expect("gzip inflates");
+        assert_eq!(got.as_ref(), original.as_slice());
+    }
+
+    #[test]
+    fn unknown_codec_classifies_with_the_offending_value() {
+        // A client using an unsupported codec must produce UnknownCodec carrying
+        // the encoding (drives the metric bucket + actionable client message).
+        let f = with_request_encoding(Some("snappy"));
+        let err = f.inspectable_bytes(b"\x00\x01\x02\x03", true, false).err();
+        assert!(
+            matches!(&err, Some(DenyReason::UnknownCodec(enc)) if enc == "snappy"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_gzip_classifies_as_decompress_failed() {
+        let f = with_request_encoding(Some("gzip"));
+        assert!(matches!(
+            f.inspectable_bytes(b"not a gzip stream", true, false),
+            Err(DenyReason::DecompressFailed(_))
+        ));
     }
 }

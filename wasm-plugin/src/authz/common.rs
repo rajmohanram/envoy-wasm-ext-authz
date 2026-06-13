@@ -6,7 +6,7 @@
 //! - JSON validation
 //! - Size validation
 
-use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_REQUEST_SIZE};
+use crate::constants::LOG_SAMPLE_EVERY;
 use crate::metrics::Proto;
 use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::{error_sampled, warn_sampled};
@@ -23,10 +23,61 @@ use proxy_wasm::types::*;
 pub(crate) enum AuthzDispatchError {
     /// Authorization is disabled (`authz_enabled == false`).
     Disabled,
-    /// The body exceeds `MAX_AUTHZ_REQUEST_SIZE` (DoS guard).
+    /// The body exceeds the per-message authz cap `max_authz_request_size` (DoS guard).
     TooLarge,
     /// `dispatch_http_call` to the WAF cluster failed.
     Dispatch(Status),
+}
+
+/// Why a gRPC message could not be inspected. Drives both the operator-facing
+/// metric breakdown (`metrics::UninspectableReason`) and the actionable
+/// client-facing grpc-message — it carries the specific detail (the offending
+/// codec, the decompression error) so a denied client learns *what* to change,
+/// not just "could not inspect".
+#[derive(Debug)]
+pub(crate) enum DenyReason {
+    /// The declared frame length exceeds the bytes received (truncated/malformed).
+    FrameIncomplete,
+    /// Protobuf decode against the descriptor failed (typically proto drift).
+    DecodeFailed,
+    /// No resolved message type / descriptor for this method.
+    DescriptorUnavailable,
+    /// `grpc-encoding` named a codec the filter does not support (only identity,
+    /// gzip, deflate). Carries the offending value for the log/message.
+    UnknownCodec(String),
+    /// A supported codec's payload could not be inflated (corrupt, or over the
+    /// inspection size limit). Carries the underlying reason.
+    DecompressFailed(&'static str),
+}
+
+impl DenyReason {
+    /// Human-readable detail for the log line and the client grpc-message.
+    fn label(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        match self {
+            DenyReason::FrameIncomplete => Cow::Borrowed("frame incomplete"),
+            DenyReason::DecodeFailed => Cow::Borrowed("decode failed"),
+            DenyReason::DescriptorUnavailable => {
+                Cow::Borrowed("message type/descriptor unavailable")
+            }
+            DenyReason::UnknownCodec(enc) => {
+                Cow::Owned(format!("unsupported grpc-encoding '{enc}'"))
+            }
+            DenyReason::DecompressFailed(why) => Cow::Owned(format!("decompression failed: {why}")),
+        }
+    }
+
+    /// The metric bucket for this reason.
+    fn metric(&self) -> crate::metrics::UninspectableReason {
+        use crate::metrics::UninspectableReason as R;
+        match self {
+            DenyReason::FrameIncomplete => R::FrameIncomplete,
+            DenyReason::DecodeFailed => R::DecodeFailed,
+            DenyReason::DescriptorUnavailable => R::DescriptorUnavailable,
+            DenyReason::UnknownCodec(_) => R::UnknownCodec,
+            DenyReason::DecompressFailed(_) => R::DecompressFailed,
+        }
+    }
 }
 
 impl GrpcAuthzFilter {
@@ -343,7 +394,7 @@ impl GrpcAuthzFilter {
     /// - `body_bytes`: The authorization request body (JSON message or empty object)
     /// - `direction`: "request" or "response" for proper header building
     /// - `is_response_authz`: true for response authorization (affects error responses)
-    /// - `validate_size`: true to check body size against MAX_AUTHZ_REQUEST_SIZE
+    /// - `validate_size`: true to check body size against `max_authz_request_size`
     ///
     /// # Returns
     ///
@@ -410,7 +461,7 @@ impl GrpcAuthzFilter {
         );
 
         // Security: Validate request size to prevent DOS
-        if validate_size && body_bytes.len() > MAX_AUTHZ_REQUEST_SIZE {
+        if validate_size && body_bytes.len() > self.max_authz_request_size {
             return Err(AuthzDispatchError::TooLarge);
         }
 
@@ -520,7 +571,7 @@ impl GrpcAuthzFilter {
     /// never emits a non-gRPC reply (a `403`/`503` with a JSON or text body) on a
     /// gRPC stream.
     pub(crate) fn send_grpc_status(&mut self, grpc_status: &str, grpc_message: &str) {
-        self.send_http_response(
+        self.respond_once(
             200,
             vec![
                 ("content-type", "application/grpc"),
@@ -531,6 +582,31 @@ impl GrpcAuthzFilter {
         );
     }
 
+    /// Send a terminal local response, but at most once per stream. Every gRPC
+    /// (`send_grpc_status`) and REST denial routes through here, so a streaming
+    /// batch with several denied messages — each callback trying to reply — emits
+    /// exactly one local response; the rest are suppressed (proxy-wasm permits
+    /// only one, and a second `send_http_response` on a replied stream is
+    /// undefined). The first denial wins.
+    fn respond_once(&mut self, status: u32, headers: Vec<(&str, &str)>, body: Option<&[u8]>) {
+        if !self.begin_response() {
+            return;
+        }
+        // Once the response headers (`:status`) are committed downstream, a fresh
+        // local reply is no longer valid. Terminating the denied response with a
+        // trailers-only `200` (or `403`) there would either be dropped — leaving
+        // the paused stream to hang — or reset by the host non-deterministically.
+        // Reset the stream ourselves instead: the client sees a clean stream
+        // error and the denied message is never forwarded. (Request-phase denials
+        // run before any response headers, so they still emit the proper
+        // grpc-status / 403 local reply below.)
+        if self.response_started {
+            self.reset_http_response();
+            return;
+        }
+        self.send_http_response(status, headers, body);
+    }
+
     /// Deny in the shape appropriate for the traffic class: a gRPC
     /// `PERMISSION_DENIED` (grpc-status 7) trailers-only response for gRPC, or a
     /// `403` JSON for REST / other. Used by both the single-call and parallel
@@ -539,7 +615,7 @@ impl GrpcAuthzFilter {
         if self.grpc_method_type.is_some() {
             self.send_grpc_status("7", grpc_message);
         } else {
-            self.send_http_response(
+            self.respond_once(
                 403,
                 vec![("content-type", "application/json")],
                 Some(b"{\"error\":\"Forbidden\"}"),
@@ -554,7 +630,7 @@ impl GrpcAuthzFilter {
         if self.grpc_method_type.is_some() {
             self.send_grpc_status("14", message);
         } else {
-            self.send_http_response(
+            self.respond_once(
                 503,
                 vec![("content-type", "text/plain")],
                 Some(message.as_bytes()),
@@ -562,31 +638,35 @@ impl GrpcAuthzFilter {
         }
     }
 
-    /// Decision for a message whose body cannot be inspected — decode failure,
-    /// an unresolved message type/descriptor, or a compressed frame (compression
-    /// is not used in this deployment, so compressed bytes fail to decode here).
+    /// Decision for a message whose body cannot be inspected — a truncated frame,
+    /// a protobuf decode failure, an unresolved message type/descriptor, an
+    /// unsupported `grpc-encoding`, or a payload that could not be decompressed.
     ///
     /// Denies only when `deny_on_uninspectable` is set (the default) and the
     /// filter is in fail-closed mode; otherwise the message is allowed through
     /// with a warning. `deny_on_uninspectable=false` lets operators opt into
-    /// pass-through for un-inspectable messages.
-    pub(crate) fn deny_uninspectable(&mut self, reason: &str) -> Action {
+    /// pass-through for un-inspectable messages. The `reason` drives both the
+    /// per-reason metric breakdown and an actionable client-facing grpc-message.
+    pub(crate) fn deny_uninspectable(&mut self, reason: DenyReason) -> Action {
+        let label = reason.label();
         if !self.deny_on_uninspectable || self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] Allowing uninspectable message ({}) — deny_on_uninspectable={}, fail_open={}",
-                reason, self.deny_on_uninspectable, self.fail_open
+                label, self.deny_on_uninspectable, self.fail_open
             );
             return Action::Continue;
         }
         error!(
             "[grpc_authz_filter] Denying uninspectable message ({}) — fail-closed",
-            reason
+            label
         );
-        crate::metrics::uninspectable_denied();
-        // gRPC-compliant deny (trailers-only); valid in both request and response
-        // phases. deny_uninspectable is only reached on gRPC paths.
-        self.send_grpc_status("7", "Permission denied: message could not be inspected");
+        crate::metrics::uninspectable_denied(reason.metric());
+        // Actionable deny: name the specific reason (codec/decode/descriptor/…) so
+        // the client learns what to change. gRPC-compliant trailers-only status;
+        // valid in both request and response phases (gRPC paths only).
+        let message = format!("Permission denied: message could not be inspected ({label})");
+        self.send_grpc_status("7", &message);
         Action::Pause
     }
 
@@ -602,12 +682,12 @@ impl GrpcAuthzFilter {
     /// Returns `Some(Action::Pause)` after sending a 403 when the body exceeds the
     /// limit, or `None` when it is within bounds and dispatch should proceed.
     pub(crate) fn enforce_authz_body_size(&mut self, len: usize) -> Option<Action> {
-        if len <= MAX_AUTHZ_REQUEST_SIZE {
+        if len <= self.max_authz_request_size {
             return None;
         }
         error!(
             "[grpc_authz_filter] Authz body too large ({} > {} bytes); denying (cannot inspect)",
-            len, MAX_AUTHZ_REQUEST_SIZE
+            len, self.max_authz_request_size
         );
         self.send_http_response(
             403,
@@ -845,4 +925,10 @@ mod authz_subrequest_tests {
 
         assert_eq!(produced, expected);
     }
+
+    // The configurable per-message authz cap (`max_authz_request_size`) is validated
+    // end-to-end in the harness (a body under the cap is inspected; one over it is
+    // denied fail-closed). It can't be unit-tested here: `dispatch_authz_core`
+    // transitively references the `proxy_http_call` host import, which is undefined
+    // on the host test target, so any test that calls it fails to link.
 }

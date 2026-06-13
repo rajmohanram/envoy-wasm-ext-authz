@@ -30,7 +30,7 @@
 //! - **Fail-open**: Parse/dispatch errors allow traffic (degraded security)
 //! - **Fail-closed**: Parse/dispatch errors deny traffic (fail-safe)
 
-use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_REQUEST_SIZE};
+use crate::constants::LOG_SAMPLE_EVERY;
 use crate::types::{AuthzContext, GrpcAuthzFilter, WsReassembly};
 use crate::websocket::{
     parse_websocket_frames_with_config, ParserConfig, WebSocketFrame, WebSocketOpCode,
@@ -40,17 +40,16 @@ use log::{debug, error};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::Action;
 
-/// Cap reassembly one byte over the authz size limit: bounds memory per direction
-/// while still letting an oversized reassembled message fail the dispatch-time
-/// size guard (`enforce_authz_body_size`), which denies it.
-const WS_REASSEMBLY_CAP: usize = MAX_AUTHZ_REQUEST_SIZE + 1;
-
-/// Append payload to the reassembly buffer, bounded by WS_REASSEMBLY_CAP.
-fn ws_append_capped(state: &mut WsReassembly, payload: &[u8]) {
-    if state.buf.len() >= WS_REASSEMBLY_CAP {
+/// Append payload to the reassembly buffer, bounded by `cap` (one byte over the
+/// per-message authz size limit). This bounds memory per direction while still
+/// letting an oversized reassembled message fail the dispatch-time size guard
+/// (`enforce_authz_body_size`), which denies it. `cap` tracks the configurable
+/// `max_authz_request_size` so WS matches the gRPC/REST inspection limit.
+fn ws_append_capped(state: &mut WsReassembly, payload: &[u8], cap: usize) {
+    if state.buf.len() >= cap {
         return;
     }
-    let room = WS_REASSEMBLY_CAP - state.buf.len();
+    let room = cap - state.buf.len();
     let take = room.min(payload.len());
     state.buf.extend_from_slice(&payload[..take]);
 }
@@ -64,9 +63,14 @@ fn ws_append_capped(state: &mut WsReassembly, payload: &[u8]) {
 ///   until the final fragment, then emit as one message with the original opcode.
 ///
 /// A reassembled message is only emitted once complete, so a fragmented payload
-/// cannot bypass inspection. An orphan Continuation (no message in progress) is
-/// ignored rather than panicking.
-fn reassemble_messages(state: &mut WsReassembly, frames: &[WebSocketFrame]) -> Vec<WebSocketFrame> {
+/// cannot bypass inspection. An orphan Continuation (no message in progress) is an
+/// RFC 6455 violation and returns `Err` so the caller denies it (fail-closed)
+/// rather than forwarding its payload uninspected.
+fn reassemble_messages(
+    state: &mut WsReassembly,
+    frames: &[WebSocketFrame],
+    cap: usize,
+) -> Result<Vec<WebSocketFrame>, &'static str> {
     let mut complete = Vec::new();
     for frame in frames {
         if frame.is_control_frame() {
@@ -80,15 +84,16 @@ fn reassemble_messages(state: &mut WsReassembly, frames: &[WebSocketFrame]) -> V
                     // Start of a new fragmented message.
                     state.buf.clear();
                     state.opcode = frame.opcode as u8;
-                    ws_append_capped(state, &frame.payload);
+                    ws_append_capped(state, &frame.payload, cap);
                 }
             }
             WebSocketOpCode::Continuation => {
                 if state.opcode == 0 {
-                    debug!("[grpc_authz_filter] [WebSocket] Orphan continuation frame ignored");
-                    continue;
+                    // Continuation with no message in progress — its bytes would
+                    // otherwise be forwarded without ever being authorized.
+                    return Err("orphan continuation frame (RFC 6455 violation)");
                 }
-                ws_append_capped(state, &frame.payload);
+                ws_append_capped(state, &frame.payload, cap);
                 if frame.fin {
                     let opcode =
                         WebSocketOpCode::from_u8(state.opcode).unwrap_or(WebSocketOpCode::Binary);
@@ -103,7 +108,7 @@ fn reassemble_messages(state: &mut WsReassembly, frames: &[WebSocketFrame]) -> V
             _ => {}
         }
     }
-    complete
+    Ok(complete)
 }
 
 impl GrpcAuthzFilter {
@@ -248,7 +253,25 @@ impl GrpcAuthzFilter {
 
         // Reassemble fragmented messages and collect complete data frames to
         // authorize (control frames pass through; fragments are held until final).
-        let frames_to_authorize = reassemble_messages(self.ws_reassembly_mut(is_request), &frames);
+        // The cap tracks the configurable per-message authz size limit (+1 so an
+        // oversized message trips the dispatch-time size guard → deny).
+        let cap = self.max_authz_request_size.saturating_add(1);
+        let frames_to_authorize =
+            match reassemble_messages(self.ws_reassembly_mut(is_request), &frames, cap) {
+                Ok(f) => f,
+                Err(reason) => {
+                    error_sampled!(
+                        LOG_SAMPLE_EVERY,
+                        "[grpc_authz_filter] [WebSocket] {}",
+                        reason
+                    );
+                    return self.handle_authz_failure(
+                        "Protocol error",
+                        400,
+                        b"Invalid WebSocket frame\n",
+                    );
+                }
+            };
 
         // Dispatch authorization for all complete data messages in parallel
         let any_paused = self.dispatch_frame_authorizations(&frames_to_authorize, is_request);
@@ -323,10 +346,17 @@ impl GrpcAuthzFilter {
         frames: &[WebSocketFrame],
         is_request: bool,
     ) -> bool {
-        frames
-            .iter()
-            .map(|frame| self.dispatch_single_frame_authz(frame, is_request))
-            .any(|action| action == Action::Pause)
+        // Dispatch EVERY frame — must not short-circuit. `.map().any()` would stop
+        // at the first `Action::Pause`, so when several frames arrive in one body
+        // callback (a batch, common under load) only the first would be sent to the
+        // WAF and the rest forwarded uninspected. Fold so each frame is authorized.
+        let mut any_paused = false;
+        for frame in frames {
+            if self.dispatch_single_frame_authz(frame, is_request) == Action::Pause {
+                any_paused = true;
+            }
+        }
+        any_paused
     }
 
     /// Dispatch authorization for a single WebSocket frame
@@ -702,10 +732,13 @@ mod reassembly_tests {
         }
     }
 
+    // Generous cap for the non-size tests (matches the 1 MiB default + 1).
+    const CAP: usize = (1 << 20) + 1;
+
     #[test]
     fn unfragmented_message_passes_through() {
         let mut st = WsReassembly::default();
-        let out = reassemble_messages(&mut st, &[frame(Text, true, b"hi")]);
+        let out = reassemble_messages(&mut st, &[frame(Text, true, b"hi")], CAP).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].payload, b"hi");
         assert_eq!(out[0].opcode, Text);
@@ -714,7 +747,12 @@ mod reassembly_tests {
     #[test]
     fn control_frames_are_not_authorized() {
         let mut st = WsReassembly::default();
-        let out = reassemble_messages(&mut st, &[frame(Ping, true, b"p"), frame(Close, true, b"")]);
+        let out = reassemble_messages(
+            &mut st,
+            &[frame(Ping, true, b"p"), frame(Close, true, b"")],
+            CAP,
+        )
+        .unwrap();
         assert!(out.is_empty());
     }
 
@@ -725,7 +763,7 @@ mod reassembly_tests {
             frame(Text, false, b"Hello, "),
             frame(Continuation, true, b"World"),
         ];
-        let out = reassemble_messages(&mut st, &frames);
+        let out = reassemble_messages(&mut st, &frames, CAP).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].opcode, Text);
         assert_eq!(out[0].payload, b"Hello, World");
@@ -741,7 +779,7 @@ mod reassembly_tests {
             frame(Continuation, false, b"BB"),
             frame(Continuation, true, b"CC"),
         ];
-        let out = reassemble_messages(&mut st, &frames);
+        let out = reassemble_messages(&mut st, &frames, CAP).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].payload, b"AABBCC");
         assert_eq!(out[0].opcode, Binary);
@@ -755,29 +793,32 @@ mod reassembly_tests {
             frame(Ping, true, b"ping"), // control between fragments (RFC 6455 §5.4)
             frame(Continuation, true, b"CD"),
         ];
-        let out = reassemble_messages(&mut st, &frames);
+        let out = reassemble_messages(&mut st, &frames, CAP).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].payload, b"ABCD");
     }
 
     #[test]
-    fn orphan_continuation_is_ignored() {
+    fn orphan_continuation_is_rejected() {
+        // An orphan Continuation (no message in progress) is an RFC 6455 violation
+        // and must be denied, not silently dropped + forwarded uninspected.
         let mut st = WsReassembly::default();
-        let out = reassemble_messages(&mut st, &[frame(Continuation, true, b"orphan")]);
-        assert!(out.is_empty());
+        let out = reassemble_messages(&mut st, &[frame(Continuation, true, b"orphan")], CAP);
+        assert!(out.is_err());
     }
 
     #[test]
     fn oversized_reassembly_is_capped_to_trigger_deny() {
+        // With a small cap, a reassembled message that exceeds it is truncated to
+        // exactly the cap (one byte over the authz limit), so the dispatch-time
+        // size guard denies it and memory stays bounded.
+        let cap = 8usize;
         let mut st = WsReassembly::default();
-        let big = vec![b'x'; MAX_AUTHZ_REQUEST_SIZE];
+        let big = vec![b'x'; 16];
         let frames = [frame(Binary, false, &big), frame(Continuation, true, &big)];
-        let out = reassemble_messages(&mut st, &frames);
+        let out = reassemble_messages(&mut st, &frames, cap).unwrap();
         assert_eq!(out.len(), 1);
-        // Length exceeds the authz size limit, so dispatch's size guard denies it,
-        // and memory stays bounded at the cap.
-        assert_eq!(out[0].payload.len(), WS_REASSEMBLY_CAP);
-        assert!(out[0].payload.len() > MAX_AUTHZ_REQUEST_SIZE);
+        assert_eq!(out[0].payload.len(), cap);
     }
 }
 

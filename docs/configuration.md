@@ -95,7 +95,11 @@ parsed into `PluginConfig` (`wasm-plugin/src/config.rs`).
 | `response_message_type`   | auto-detect     | Override the response message type.                                                                                                                 |
 | `authz_enabled`           | `false`         | Whether authorization runs. Must be consistent with `fail_open` (see below).                                                                        |
 | `fail_open`               | `true`          | `true` = pass-through (no authz, no descriptor); `false` = strict authorization.                                                                    |
-| `deny_on_uninspectable`   | `true`          | When a message can't be inspected (decode failure, unresolved descriptor, compressed frame): `true` denies it (fail-closed), `false` allows it through. |
+| `deny_on_uninspectable`   | `true`          | When a message can't be inspected (truncated frame, decode failure, unresolved descriptor, unsupported `grpc-encoding`, or a payload that won't decompress): `true` denies it (fail-closed), `false` allows it through. `gzip`/`deflate` frames **are** inspected (decompressed first); only unsupported codecs are uninspectable. |
+| `max_authz_request_bytes` | `1048576` (1 MiB) | Per-message inspection cap. A message whose authz body exceeds this is denied (fail-closed) / allowed-uninspected (fail-open) — too large to inspect, never forwarded blind. `0` = default; hard-capped at the 16 MiB body limit. Raise for large streaming messages. |
+| `max_parallel_authz`      | `50`            | Max in-flight authz calls per stream (messages dispatched per body callback). `0` = default. Tune to the authz-service/WAF capacity.                |
+| `max_global_inflight_authz` | `128`         | Per-worker cap on total in-flight authz calls across all streams (soft cap; applies backpressure). `0` = default. Size so cap × worker count fits the authz cluster's circuit breakers. |
+| `authz_timeout_ms`        | `5000`          | Per-message authz HTTP call timeout (ms). `0` = default. Lower (250–1000) in production so a slow WAF verdict doesn't stall a stream.                |
 | `log_level`               | `info`          | `trace` \| `debug` \| `info` \| `warn`/`warning` \| `error` \| `critical`.                                                                          |
 
 ### Production logging

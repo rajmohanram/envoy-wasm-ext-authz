@@ -188,7 +188,8 @@ series):
 | `wasm_authz_allowed_total` | counter | all messages allowed (protocol-agnostic grand total) |
 | `wasm_authz_denied_total` | counter | all messages denied (protocol-agnostic grand total) |
 | `wasm_authz_dispatch_failed_total` | counter | WAF/authz unreachable |
-| `wasm_authz_uninspectable_denied_total` | counter | denied because the message couldn't be inspected |
+| `wasm_authz_uninspectable_denied_total` | counter | denied because the message couldn't be inspected (umbrella) |
+| `wasm_authz_uninspectable_<reason>_total` | counter | per-reason breakdown of the above: `frame_incomplete`, `decode_failed`, `descriptor_unavailable`, `unknown_codec`, `decompress_failed`. Use it to tell a stale descriptor (operator fix) from a client on an unsupported codec (real demand) or proto drift |
 | `wasm_authz_latency_ms` | histogram | per-message authz round-trip (dispatch → verdict) |
 | `wasm_authz_inflight` | gauge | in-flight authz calls in this worker's VM |
 | `wasm_authz_throttled_total` | counter | per-callback batches shrunk by the global in-flight budget (`max_global_inflight_authz`) — the authz path is saturated and backpressure is active |
@@ -212,6 +213,9 @@ WAF-call latencies.
   all requests until a successful load (logged as CRITICAL).
 - **authz call fails / times out** → counted as `wasm_authz_dispatch_failed_total`
   and governed by the context's `fail_open` flag.
-- **Message can't be inspected** (decode failure, missing descriptor, oversized) →
+- **Message can't be inspected** (truncated frame, decode failure, missing
+  descriptor, unsupported codec, or a payload that won't decompress) →
   `deny_on_uninspectable` decides (default deny); counted as
-  `wasm_authz_uninspectable_denied_total`.
+  `wasm_authz_uninspectable_denied_total` and broken down by
+  `wasm_authz_uninspectable_<reason>_total` (see the metrics table). The deny's
+  gRPC message names the specific reason so the client can act on it.

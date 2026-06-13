@@ -11,9 +11,13 @@
 /// Enforced at context.rs for all incoming request/response bodies
 pub const MAX_BODY_SIZE: usize = 16_777_216;
 
-/// Maximum authorization request size to prevent DOS (256KB)
-/// Enforced at authz.rs before sending to authorization service
-pub const MAX_AUTHZ_REQUEST_SIZE: usize = 262_144;
+/// Default per-message authz inspection cap for gRPC/REST/WebSocket traffic (1 MiB),
+/// used
+/// when `max_authz_request_bytes` is unset or 0. Covers the vast majority of real
+/// streaming messages while staying well under `MAX_BODY_SIZE`. A configured value
+/// is hard-capped at `MAX_BODY_SIZE` — a body too large to forward cannot be
+/// inspected, so it is denied (inspect-every-message requirement).
+pub const DEFAULT_MAX_AUTHZ_REQUEST_SIZE: usize = 1_048_576;
 
 /// Maximum authorization response size to prevent DOS (64KB)
 /// Enforced at authz.rs when receiving authorization decisions

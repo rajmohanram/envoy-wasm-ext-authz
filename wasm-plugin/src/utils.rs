@@ -708,6 +708,85 @@ pub fn parse_grpc_frames(buf: &[u8], max: usize) -> (Vec<(Vec<u8>, usize)>, usiz
     (messages, offset)
 }
 
+/// One complete gRPC frame extracted from a streaming buffer: the message
+/// payload (the bytes after the 5-byte header) and whether the frame's
+/// compression flag (header byte 0) is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcFrame {
+    pub payload: Vec<u8>,
+    pub compressed: bool,
+}
+
+/// Append `new_bytes` to the persistent streaming buffer `buf`, extract up to
+/// `max` complete gRPC frames, and **retain any trailing partial frame** in
+/// `buf` for the next body callback.
+///
+/// This is the streaming counterpart to [`parse_grpc_frames`]; its defining
+/// property is partial-frame retention. A gRPC message whose bytes span two
+/// Envoy body callbacks must stay intact: re-reading each callback from offset 0
+/// (clear-and-replace) desyncs the framing on a split message, after which the
+/// remainder of the stream is mis-parsed and forwarded **uninspected** — an
+/// authorization bypass. Here the consumed prefix is drained and the trailing
+/// partial frame is kept, so the next chunk is appended and the split message is
+/// reassembled before it is authorized.
+pub fn append_and_drain_frames(buf: &mut Vec<u8>, new_bytes: &[u8], max: usize) -> Vec<GrpcFrame> {
+    buf.extend_from_slice(new_bytes);
+    let (raw, consumed) = parse_grpc_frames(buf, max);
+    let frames = raw
+        .into_iter()
+        .map(|(payload, frame_start)| GrpcFrame {
+            // Header byte 0 is the gRPC compression flag (1 = compressed).
+            compressed: buf[frame_start] != 0,
+            payload,
+        })
+        .collect();
+    buf.drain(0..consumed);
+    frames
+}
+
+/// Decompress a gRPC message payload whose per-message compression flag is set,
+/// using `encoding` (the `grpc-encoding` header). `gzip` is the gRPC-mandated
+/// codec and the only one in wide use; `deflate` (zlib-wrapped) is also
+/// accepted; `identity`/absent passes through.
+///
+/// Output is capped at `max_out` bytes to defuse a decompression bomb — a tiny
+/// compressed frame that expands to gigabytes would otherwise exhaust the
+/// worker. A payload that cannot be decompressed within the cap returns `Err`,
+/// so the caller denies it: a WAF must never forward a message it could not
+/// read, but it also must not be DoS-able by one.
+/// Sentinel `decompress` error: `grpc-encoding` named a codec we don't support.
+/// Callers match on this (vs a decompression failure) to classify the denial —
+/// see `inspectable_bytes` / `DenyReason::UnknownCodec`.
+pub const ERR_UNSUPPORTED_ENCODING: &str = "unsupported grpc-encoding";
+
+pub fn decompress(
+    payload: &[u8],
+    encoding: Option<&str>,
+    max_out: usize,
+) -> Result<Vec<u8>, &'static str> {
+    use flate2::read::{GzDecoder, ZlibDecoder};
+    use std::io::Read;
+
+    let reader: Box<dyn Read> = match encoding {
+        Some("gzip") | None => Box::new(GzDecoder::new(payload)),
+        Some("deflate") => Box::new(ZlibDecoder::new(payload)),
+        Some("identity") => return Ok(payload.to_vec()),
+        Some(_) => return Err(ERR_UNSUPPORTED_ENCODING),
+    };
+
+    // Read one byte past the cap so an over-limit payload is detected rather than
+    // silently truncated (which would let an attacker hide content past the cap).
+    let mut out = Vec::new();
+    reader
+        .take((max_out as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| "decompress failed (corrupt or wrong codec)")?;
+    if out.len() > max_out {
+        return Err("decompressed payload exceeds inspection limit");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod json_oracle_tests {
     //! P4 byte-identity lock: the streaming serializer
@@ -1000,6 +1079,123 @@ mod grpc_frame_tests {
         let (msgs, consumed) = parse_grpc_frames(&buf, 3);
         assert_eq!(msgs.len(), 3); // capped
         assert_eq!(consumed, 3 * frame(0, b"x").len()); // only 3 frames consumed
+    }
+
+    // ---- append_and_drain_frames: partial-frame retention (the #1 fix) ----
+
+    #[test]
+    fn append_and_drain_reassembles_a_frame_split_across_callbacks() {
+        // The bug this guards: a single message split across two body callbacks
+        // must NOT desync the parser (which would forward the rest uninspected).
+        let mut buf = Vec::new();
+        let payload = b"a-protobuf-message-larger-than-one-chunk".as_slice();
+        let whole = frame(0, payload);
+        let split = whole.len() / 2;
+
+        let got = append_and_drain_frames(&mut buf, &whole[..split], 16);
+        assert!(got.is_empty(), "incomplete frame yields no message yet");
+        assert!(
+            !buf.is_empty(),
+            "the partial frame is retained for the next chunk"
+        );
+
+        let got = append_and_drain_frames(&mut buf, &whole[split..], 16);
+        assert_eq!(got.len(), 1, "frame reassembled once the tail arrives");
+        assert_eq!(got[0].payload, payload);
+        assert!(!got[0].compressed);
+        assert!(buf.is_empty(), "fully consumed, nothing retained");
+    }
+
+    #[test]
+    fn append_and_drain_extracts_complete_frames_and_keeps_a_trailing_partial() {
+        let mut buf = Vec::new();
+        let f1 = frame(0, b"one");
+        let f2 = frame(0, b"two");
+        let f3 = frame(1, b"third-compressed"); // compression flag set
+
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&f1);
+        chunk.extend_from_slice(&f2);
+        chunk.extend_from_slice(&f3[..3]); // f3 only partially present
+
+        let got = append_and_drain_frames(&mut buf, &chunk, 16);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].payload, b"one");
+        assert_eq!(got[1].payload, b"two");
+
+        // f3 completes on the next chunk; its compression flag surfaces.
+        let got = append_and_drain_frames(&mut buf, &f3[3..], 16);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].compressed, "compression flag carried through");
+        assert_eq!(got[0].payload, b"third-compressed");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn append_and_drain_honors_the_batch_cap_and_buffers_the_remainder() {
+        let mut buf = Vec::new();
+        let mut chunk = Vec::new();
+        for p in [b"a".as_slice(), b"b", b"c"] {
+            chunk.extend_from_slice(&frame(0, p));
+        }
+        let got = append_and_drain_frames(&mut buf, &chunk, 2);
+        assert_eq!(got.len(), 2, "capped at max per callback");
+
+        let got = append_and_drain_frames(&mut buf, &[], 2);
+        assert_eq!(
+            got.len(),
+            1,
+            "the third frame comes out on the next callback"
+        );
+        assert_eq!(got[0].payload, b"c");
+    }
+
+    // ---- decompress: gzip support + bomb cap (the #4 feature) ----
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn decompress_roundtrips_gzip() {
+        let original = b"the quick brown protobuf jumps over the lazy WAF".repeat(64);
+        let out = decompress(&gzip(&original), Some("gzip"), 1 << 20).expect("gzip roundtrip");
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn decompress_assumes_gzip_when_encoding_header_is_absent() {
+        let original = b"compressed but no grpc-encoding header";
+        let out = decompress(&gzip(original), None, 1 << 20).expect("defaults to gzip");
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn decompress_rejects_a_bomb_over_the_cap() {
+        // 100 KB of zeros compresses tiny but expands well past a 1 KB cap.
+        let bomb = gzip(&vec![0u8; 100_000]);
+        assert!(
+            decompress(&bomb, Some("gzip"), 1024).is_err(),
+            "over-cap output must be denied, not truncated"
+        );
+    }
+
+    #[test]
+    fn decompress_rejects_unknown_encoding_and_passes_identity_through() {
+        assert!(decompress(b"x", Some("snappy"), 1 << 20).is_err());
+        assert_eq!(
+            decompress(b"raw", Some("identity"), 1 << 20).unwrap(),
+            b"raw"
+        );
+    }
+
+    #[test]
+    fn decompress_rejects_corrupt_gzip() {
+        assert!(decompress(b"not actually gzip", Some("gzip"), 1 << 20).is_err());
     }
 }
 

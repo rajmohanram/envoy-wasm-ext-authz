@@ -215,7 +215,17 @@ impl AuthzContext {
 pub struct GrpcAuthzFilter {
     pub request_body: Vec<u8>,
     pub request_body_offset: usize, // Track bytes already read from Envoy (requests only)
+    /// Bytes of the *current* Envoy request-buffer epoch already fed to the frame
+    /// extractor on the streaming path. While the filter is paused for authz
+    /// (StopIterationAndBuffer), Envoy retains the buffer and re-presents it on the
+    /// next callback (e.g. the EOS half-close); reading from offset 0 would
+    /// re-extract and re-authorize the same message. We read only `[consumed,
+    /// body_size)`, set this to `body_size` while paused, and reset to 0 once the
+    /// buffer drains (a Continue, or a resume after authz completes).
+    pub request_stream_consumed: usize,
     pub response_buffer: Vec<u8>,
+    /// Response-direction analogue of `request_stream_consumed` (streaming responses).
+    pub response_stream_consumed: usize,
     pub message_count: usize,
     /// Descriptor pool wrapped in Arc to avoid cloning on every HTTP context creation
     /// This significantly reduces memory allocation overhead per request
@@ -254,12 +264,33 @@ pub struct GrpcAuthzFilter {
     /// single message's stream is stalled waiting on the WAF verdict.
     pub authz_timeout_ms: u64,
 
+    /// Per-message authz inspection cap, in bytes. A message whose authz body
+    /// exceeds this is denied (fail-closed) / allowed-uninspected (fail-open) —
+    /// a body too large to inspect is not forwarded blind. Configurable via
+    /// `max_authz_request_bytes` (default `DEFAULT_MAX_AUTHZ_REQUEST_SIZE`,
+    /// hard-capped at `MAX_BODY_SIZE`).
+    pub max_authz_request_size: usize,
+
     // Failure mode handling
     pub fail_open: bool,
     /// When true (default), deny messages that cannot be inspected (decode
     /// failure, unresolved descriptor, compressed); when false, allow them.
     pub deny_on_uninspectable: bool,
     pub descriptor_load_failed: bool,
+
+    /// True once this stream has emitted a terminal local response (deny /
+    /// status). proxy-wasm permits a single local reply per stream; in a
+    /// streaming batch several denied-message callbacks can each try to respond,
+    /// so the first wins and the rest are suppressed. Per-stream; never reset.
+    pub responded: bool,
+
+    /// True once the upstream response headers have been forwarded downstream
+    /// (we returned `Continue` from `on_http_response_headers`). After that a
+    /// fresh local reply is invalid — the `:status` is already committed — so a
+    /// denial must instead **reset** the stream. Covers any denial in the
+    /// response phase, including a bidi request-message denial that lands after
+    /// the server has begun responding.
+    pub response_started: bool,
 
     // Envoy cluster configuration
     pub ext_authz_cluster: String,
@@ -340,6 +371,17 @@ impl GrpcAuthzFilter {
             &mut self.request_verdicts
         }
     }
+
+    /// Claim the single permitted terminal local response for this stream.
+    /// Returns `true` exactly once (the first caller); every later caller gets
+    /// `false` so it can suppress a duplicate `send_http_response`.
+    pub(crate) fn begin_response(&mut self) -> bool {
+        if self.responded {
+            return false;
+        }
+        self.responded = true;
+        true
+    }
 }
 
 /// In-progress reassembly of a fragmented WebSocket message (RFC 6455 §5.4),
@@ -363,7 +405,9 @@ impl GrpcAuthzFilter {
         GrpcAuthzFilter {
             request_body: Vec::new(),
             request_body_offset: 0,
+            request_stream_consumed: 0,
             response_buffer: Vec::new(),
+            response_stream_consumed: 0,
             message_count: 0,
             descriptor_pool: None,
             routes: None,
@@ -377,9 +421,12 @@ impl GrpcAuthzFilter {
             response_verdicts: BatchVerdicts::default(),
             max_parallel_authz: crate::constants::MAX_PARALLEL_AUTHZ,
             authz_timeout_ms: crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS,
+            max_authz_request_size: crate::constants::DEFAULT_MAX_AUTHZ_REQUEST_SIZE,
             fail_open: false,
             deny_on_uninspectable: true,
             descriptor_load_failed: false,
+            responded: false,
+            response_started: false,
             ext_authz_cluster: String::new(),
             cached_request_descriptor: None,
             cached_response_descriptor: None,
@@ -398,5 +445,26 @@ impl GrpcAuthzFilter {
             ws_req_reassembly: WsReassembly::default(),
             ws_resp_reassembly: WsReassembly::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GrpcAuthzFilter;
+
+    #[test]
+    fn begin_response_grants_the_terminal_reply_exactly_once() {
+        let mut f = GrpcAuthzFilter::test_default();
+        assert!(!f.responded);
+        assert!(f.begin_response(), "first terminal response is permitted");
+        assert!(f.responded);
+        assert!(
+            !f.begin_response(),
+            "a second response in the same stream is suppressed"
+        );
+        assert!(
+            !f.begin_response(),
+            "and stays suppressed for every later denied-message callback"
+        );
     }
 }
