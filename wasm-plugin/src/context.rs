@@ -537,7 +537,7 @@ impl HttpContext for GrpcAuthzFilter {
             // whose declared length exceeds the bytes received is truncated/malformed
             // and cannot be faithfully inspected — fail-safe (deny_uninspectable).
             let action = match crate::utils::grpc_frame_payload_range(&body, 0) {
-                None => self.deny_uninspectable("request frame incomplete"),
+                None => self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete),
                 Some((payload_start, frame_end)) => {
                     let message_bytes = &body[payload_start..frame_end];
                     // Frame header byte 0 is the gRPC compression flag.

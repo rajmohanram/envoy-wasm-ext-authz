@@ -19,6 +19,9 @@
 //!   wasm_authz_denied_total                          all denied (sum over protocols)
 //!   wasm_authz_dispatch_failed_total                 WAF/authz unreachable
 //!   wasm_authz_uninspectable_denied_total            denied (could not inspect) by policy
+//!   wasm_authz_uninspectable_{frame_incomplete,decode_failed,descriptor_unavailable,
+//!                             unknown_codec,decompress_failed}_total
+//!                                                    why a message was uninspectable
 //!   wasm_authz_latency_ms (histogram)                per-message authz round-trip
 //!   wasm_authz_inflight (gauge)                      in-flight authz calls (per worker)
 //!   wasm_authz_throttled_total                       batches shrunk by the global in-flight budget
@@ -48,6 +51,20 @@ pub enum Proto {
     Others = 6,
 }
 
+/// Why a message could not be inspected, breaking down the `uninspectable_denied`
+/// umbrella so a dashboard can tell a stale descriptor (operator action) apart
+/// from an unsupported codec (a client using e.g. snappy — surfaces real demand
+/// we'd otherwise be blind to) or a decode failure (proto drift). Order matches
+/// the `uninspectable_reason` counter array.
+#[derive(Clone, Copy)]
+pub enum UninspectableReason {
+    FrameIncomplete = 0,
+    DecodeFailed = 1,
+    DescriptorUnavailable = 2,
+    UnknownCodec = 3,
+    DecompressFailed = 4,
+}
+
 #[derive(Clone, Copy)]
 struct Ids {
     allowed: [u32; 7],
@@ -59,6 +76,8 @@ struct Ids {
     denied_total: u32,
     dispatch_failed: u32,
     uninspectable_denied: u32,
+    // Per-reason breakdown of `uninspectable_denied`; order = `UninspectableReason`.
+    uninspectable_reason: [u32; 5],
     latency_ms: u32,
     // Only read via `inflight()`, which host-side unit tests compile out.
     #[cfg_attr(test, allow(dead_code))]
@@ -113,6 +132,14 @@ fn ids() -> Ids {
             denied_total: counter("wasm_authz_denied_total"),
             dispatch_failed: counter("wasm_authz_dispatch_failed_total"),
             uninspectable_denied: counter("wasm_authz_uninspectable_denied_total"),
+            // Order matches `UninspectableReason as usize`.
+            uninspectable_reason: [
+                counter("wasm_authz_uninspectable_frame_incomplete_total"),
+                counter("wasm_authz_uninspectable_decode_failed_total"),
+                counter("wasm_authz_uninspectable_descriptor_unavailable_total"),
+                counter("wasm_authz_uninspectable_unknown_codec_total"),
+                counter("wasm_authz_uninspectable_decompress_failed_total"),
+            ],
             latency_ms: histogram("wasm_authz_latency_ms"),
             inflight: gauge("wasm_authz_inflight"),
             throttled: counter("wasm_authz_throttled_total"),
@@ -153,11 +180,14 @@ pub fn dispatch_failed() {
     inc(ids().dispatch_failed);
 }
 
-/// A message could not be inspected (decode failure / unresolved descriptor /
-/// oversized) and was denied under the deny-on-uninspectable policy.
+/// A message could not be inspected and was denied under the deny-on-uninspectable
+/// policy. Increments the umbrella counter plus the per-reason series so dashboards
+/// can see *why* (stale descriptor vs unsupported codec vs decode failure, …).
 #[inline]
-pub fn uninspectable_denied() {
-    inc(ids().uninspectable_denied);
+pub fn uninspectable_denied(reason: UninspectableReason) {
+    let ids = ids();
+    inc(ids.uninspectable_denied);
+    inc(ids.uninspectable_reason[reason as usize]);
 }
 
 /// Record one message's authz round-trip latency (dispatch → verdict), in ms.

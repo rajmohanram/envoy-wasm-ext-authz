@@ -29,6 +29,55 @@ pub(crate) enum AuthzDispatchError {
     Dispatch(Status),
 }
 
+/// Why a gRPC message could not be inspected. Drives both the operator-facing
+/// metric breakdown (`metrics::UninspectableReason`) and the actionable
+/// client-facing grpc-message — it carries the specific detail (the offending
+/// codec, the decompression error) so a denied client learns *what* to change,
+/// not just "could not inspect".
+#[derive(Debug)]
+pub(crate) enum DenyReason {
+    /// The declared frame length exceeds the bytes received (truncated/malformed).
+    FrameIncomplete,
+    /// Protobuf decode against the descriptor failed (typically proto drift).
+    DecodeFailed,
+    /// No resolved message type / descriptor for this method.
+    DescriptorUnavailable,
+    /// `grpc-encoding` named a codec the filter does not support (only identity,
+    /// gzip, deflate). Carries the offending value for the log/message.
+    UnknownCodec(String),
+    /// A supported codec's payload could not be inflated (corrupt, or over the
+    /// inspection size limit). Carries the underlying reason.
+    DecompressFailed(&'static str),
+}
+
+impl DenyReason {
+    /// Human-readable detail for the log line and the client grpc-message.
+    fn label(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        match self {
+            DenyReason::FrameIncomplete => Cow::Borrowed("frame incomplete"),
+            DenyReason::DecodeFailed => Cow::Borrowed("decode failed"),
+            DenyReason::DescriptorUnavailable => {
+                Cow::Borrowed("message type/descriptor unavailable")
+            }
+            DenyReason::UnknownCodec(enc) => Cow::Owned(format!("unsupported grpc-encoding '{enc}'")),
+            DenyReason::DecompressFailed(why) => Cow::Owned(format!("decompression failed: {why}")),
+        }
+    }
+
+    /// The metric bucket for this reason.
+    fn metric(&self) -> crate::metrics::UninspectableReason {
+        use crate::metrics::UninspectableReason as R;
+        match self {
+            DenyReason::FrameIncomplete => R::FrameIncomplete,
+            DenyReason::DecodeFailed => R::DecodeFailed,
+            DenyReason::DescriptorUnavailable => R::DescriptorUnavailable,
+            DenyReason::UnknownCodec(_) => R::UnknownCodec,
+            DenyReason::DecompressFailed(_) => R::DecompressFailed,
+        }
+    }
+}
+
 impl GrpcAuthzFilter {
     /// Track a dispatched authz call: acquire one unit of the VM-wide in-flight
     /// budget and record the pending context. The budget unit is released in
@@ -587,31 +636,35 @@ impl GrpcAuthzFilter {
         }
     }
 
-    /// Decision for a message whose body cannot be inspected — decode failure,
-    /// an unresolved message type/descriptor, or a compressed frame (compression
-    /// is not used in this deployment, so compressed bytes fail to decode here).
+    /// Decision for a message whose body cannot be inspected — a truncated frame,
+    /// a protobuf decode failure, an unresolved message type/descriptor, an
+    /// unsupported `grpc-encoding`, or a payload that could not be decompressed.
     ///
     /// Denies only when `deny_on_uninspectable` is set (the default) and the
     /// filter is in fail-closed mode; otherwise the message is allowed through
     /// with a warning. `deny_on_uninspectable=false` lets operators opt into
-    /// pass-through for un-inspectable messages.
-    pub(crate) fn deny_uninspectable(&mut self, reason: &str) -> Action {
+    /// pass-through for un-inspectable messages. The `reason` drives both the
+    /// per-reason metric breakdown and an actionable client-facing grpc-message.
+    pub(crate) fn deny_uninspectable(&mut self, reason: DenyReason) -> Action {
+        let label = reason.label();
         if !self.deny_on_uninspectable || self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
                 "[grpc_authz_filter] Allowing uninspectable message ({}) — deny_on_uninspectable={}, fail_open={}",
-                reason, self.deny_on_uninspectable, self.fail_open
+                label, self.deny_on_uninspectable, self.fail_open
             );
             return Action::Continue;
         }
         error!(
             "[grpc_authz_filter] Denying uninspectable message ({}) — fail-closed",
-            reason
+            label
         );
-        crate::metrics::uninspectable_denied();
-        // gRPC-compliant deny (trailers-only); valid in both request and response
-        // phases. deny_uninspectable is only reached on gRPC paths.
-        self.send_grpc_status("7", "Permission denied: message could not be inspected");
+        crate::metrics::uninspectable_denied(reason.metric());
+        // Actionable deny: name the specific reason (codec/decode/descriptor/…) so
+        // the client learns what to change. gRPC-compliant trailers-only status;
+        // valid in both request and response phases (gRPC paths only).
+        let message = format!("Permission denied: message could not be inspected ({label})");
+        self.send_grpc_status("7", &message);
         Action::Pause
     }
 

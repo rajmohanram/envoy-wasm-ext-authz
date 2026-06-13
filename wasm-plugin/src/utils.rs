@@ -754,6 +754,11 @@ pub fn append_and_drain_frames(buf: &mut Vec<u8>, new_bytes: &[u8], max: usize) 
 /// worker. A payload that cannot be decompressed within the cap returns `Err`,
 /// so the caller denies it: a WAF must never forward a message it could not
 /// read, but it also must not be DoS-able by one.
+/// Sentinel `decompress` error: `grpc-encoding` named a codec we don't support.
+/// Callers match on this (vs a decompression failure) to classify the denial —
+/// see `inspectable_bytes` / `DenyReason::UnknownCodec`.
+pub const ERR_UNSUPPORTED_ENCODING: &str = "unsupported grpc-encoding";
+
 pub fn decompress(
     payload: &[u8],
     encoding: Option<&str>,
@@ -766,7 +771,7 @@ pub fn decompress(
         Some("gzip") | None => Box::new(GzDecoder::new(payload)),
         Some("deflate") => Box::new(ZlibDecoder::new(payload)),
         Some("identity") => return Ok(payload.to_vec()),
-        Some(_) => return Err("unsupported grpc-encoding"),
+        Some(_) => return Err(ERR_UNSUPPORTED_ENCODING),
     };
 
     // Read one byte past the cap so an over-limit payload is detected rather than
