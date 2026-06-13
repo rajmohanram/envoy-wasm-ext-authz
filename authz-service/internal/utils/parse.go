@@ -79,24 +79,32 @@ func ParseBytes(s string) (int64, error) {
 }
 
 // GetDuration reads a duration env var (Go duration string) with a default
-// fallback. An unset or unparseable value returns the default — used as the
-// env-override layer, where the default is the current (post-file) value.
-func GetDuration(key string, defaultVal time.Duration) time.Duration {
-	if val := os.Getenv(key); val != "" {
-		if d, err := ParseDuration(val); err == nil {
-			return d
-		}
+// fallback. An unset variable returns the default with no error; a variable that
+// is SET but unparseable (or negative) returns an error so the misconfiguration
+// fails startup rather than being silently ignored.
+func GetDuration(key string, defaultVal time.Duration) (time.Duration, error) {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal, nil
 	}
-	return defaultVal
+	d, err := ParseDuration(val)
+	if err != nil {
+		return defaultVal, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return d, nil
 }
 
 // GetBytes reads a byte-size env var (human-readable or raw) with a default
-// fallback. An unset or unparseable value returns the default.
-func GetBytes(key string, defaultVal int64) int64 {
-	if val := os.Getenv(key); val != "" {
-		if b, err := ParseBytes(val); err == nil {
-			return b
-		}
+// fallback. An unset variable returns the default with no error; a variable that
+// is SET but unparseable returns an error so the misconfiguration fails startup.
+func GetBytes(key string, defaultVal int64) (int64, error) {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal, nil
 	}
-	return defaultVal
+	b, err := ParseBytes(val)
+	if err != nil {
+		return defaultVal, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return b, nil
 }

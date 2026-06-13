@@ -121,7 +121,9 @@ func Load(path string) (*Config, error) {
 		}
 	}
 
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
 
 	// Port default tracks the serving mode so 8443 keeps its "TLS port" meaning.
 	if cfg.Port == "" {
@@ -249,42 +251,64 @@ func applyYAML(cfg *Config, data []byte) error {
 	return setDur(&cfg.WAFBreakerOpenTimeout, y.WAF.Breaker.OpenTimeout)
 }
 
+// envOverlay applies env-var overrides, recording the FIRST parse error. A
+// variable that is SET but invalid (bad duration/int/bool/bytes) fails startup —
+// consistent with the YAML path — instead of being silently ignored. Each method
+// unwraps a util getter's (value, error) result so the call sites stay flat.
+type envOverlay struct{ err error }
+
+func (e *envOverlay) rec(err error) {
+	if err != nil && e.err == nil {
+		e.err = err
+	}
+}
+func (e *envOverlay) boolean(v bool, err error) bool { e.rec(err); return v }
+func (e *envOverlay) integer(v int, err error) int   { e.rec(err); return v }
+func (e *envOverlay) uint32(v uint32, err error) uint32 {
+	e.rec(err)
+	return v
+}
+func (e *envOverlay) duration(v time.Duration, err error) time.Duration { e.rec(err); return v }
+func (e *envOverlay) bytes(v int64, err error) int64                    { e.rec(err); return v }
+
 // applyEnvOverrides lets any set environment variable win over the file/default
-// value by passing the current value as the fallback. Env var names and
-// semantics are unchanged from the original env-only loader.
-func applyEnvOverrides(cfg *Config) {
+// value by passing the current value as the fallback. A set-but-invalid variable
+// returns an error (startup fails) rather than being silently dropped.
+func applyEnvOverrides(cfg *Config) error {
+	e := &envOverlay{}
 	cfg.Port = utils.GetString("PORT", cfg.Port)
 	cfg.TLSCertFile = utils.GetString("TLS_CERT_FILE", cfg.TLSCertFile)
 	cfg.TLSKeyFile = utils.GetString("TLS_KEY_FILE", cfg.TLSKeyFile)
-	cfg.ReadTimeout = utils.GetDuration("READ_TIMEOUT", cfg.ReadTimeout)
-	cfg.WriteTimeout = utils.GetDuration("WRITE_TIMEOUT", cfg.WriteTimeout)
-	cfg.ShutdownTimeout = utils.GetDuration("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout)
-	cfg.MaxHeaderBytes = int64ToInt(utils.GetBytes("MAX_HEADER_BYTES", int64(cfg.MaxHeaderBytes)))
-	cfg.MaxRequestBodyBytes = utils.GetBytes("MAX_REQUEST_BODY_BYTES", cfg.MaxRequestBodyBytes)
+	cfg.ReadTimeout = e.duration(utils.GetDuration("READ_TIMEOUT", cfg.ReadTimeout))
+	cfg.WriteTimeout = e.duration(utils.GetDuration("WRITE_TIMEOUT", cfg.WriteTimeout))
+	cfg.ShutdownTimeout = e.duration(utils.GetDuration("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout))
+	cfg.MaxHeaderBytes = int64ToInt(e.bytes(utils.GetBytes("MAX_HEADER_BYTES", int64(cfg.MaxHeaderBytes))))
+	cfg.MaxRequestBodyBytes = e.bytes(utils.GetBytes("MAX_REQUEST_BODY_BYTES", cfg.MaxRequestBodyBytes))
 
 	cfg.DescriptorFile = utils.GetString("DESCRIPTOR_FILE", cfg.DescriptorFile)
-	cfg.FailOpen = utils.GetBool("FAIL_OPEN", cfg.FailOpen)
+	cfg.FailOpen = e.boolean(utils.GetBool("FAIL_OPEN", cfg.FailOpen))
 
 	cfg.LogLevel = utils.GetString("LOG_LEVEL", cfg.LogLevel)
 	cfg.LogFormat = utils.GetString("LOG_FORMAT", cfg.LogFormat)
 	cfg.AccessLog = utils.GetString("ACCESS_LOG", cfg.AccessLog)
-	cfg.LogAsync = utils.GetBool("LOG_ASYNC", cfg.LogAsync)
-	cfg.LogBufferSize = utils.GetInt("LOG_BUFFER_SIZE", cfg.LogBufferSize)
-	cfg.LogDropOnOverflow = utils.GetBool("LOG_DROP_ON_OVERFLOW", cfg.LogDropOnOverflow)
+	cfg.LogAsync = e.boolean(utils.GetBool("LOG_ASYNC", cfg.LogAsync))
+	cfg.LogBufferSize = e.integer(utils.GetInt("LOG_BUFFER_SIZE", cfg.LogBufferSize))
+	cfg.LogDropOnOverflow = e.boolean(utils.GetBool("LOG_DROP_ON_OVERFLOW", cfg.LogDropOnOverflow))
 
-	cfg.EnableMetrics = utils.GetBool("ENABLE_METRICS", cfg.EnableMetrics)
+	cfg.EnableMetrics = e.boolean(utils.GetBool("ENABLE_METRICS", cfg.EnableMetrics))
 	cfg.MetricsPort = utils.GetString("METRICS_PORT", cfg.MetricsPort)
 
 	cfg.PprofAddr = utils.GetString("PPROF_ADDR", cfg.PprofAddr)
 
-	cfg.WAFEnabled = utils.GetBool("WAF_ENABLED", cfg.WAFEnabled)
+	cfg.WAFEnabled = e.boolean(utils.GetBool("WAF_ENABLED", cfg.WAFEnabled))
 	cfg.WAFURL = utils.GetString("WAF_URL", cfg.WAFURL)
-	cfg.WAFTimeout = utils.GetDuration("WAF_TIMEOUT", cfg.WAFTimeout)
-	cfg.WAFTLSSkipVerify = utils.GetBool("WAF_TLS_SKIP_VERIFY", cfg.WAFTLSSkipVerify)
-	cfg.WAFMaxConcurrency = int64(utils.GetInt("WAF_MAX_CONCURRENCY", int(cfg.WAFMaxConcurrency)))
-	cfg.WAFBreakerEnabled = utils.GetBool("WAF_BREAKER_ENABLED", cfg.WAFBreakerEnabled)
-	cfg.WAFBreakerFailures = utils.GetUint32("WAF_BREAKER_FAILURES", cfg.WAFBreakerFailures)
-	cfg.WAFBreakerOpenTimeout = utils.GetDuration("WAF_BREAKER_OPEN_SECS", cfg.WAFBreakerOpenTimeout)
+	cfg.WAFTimeout = e.duration(utils.GetDuration("WAF_TIMEOUT", cfg.WAFTimeout))
+	cfg.WAFTLSSkipVerify = e.boolean(utils.GetBool("WAF_TLS_SKIP_VERIFY", cfg.WAFTLSSkipVerify))
+	cfg.WAFMaxConcurrency = int64(e.integer(utils.GetInt("WAF_MAX_CONCURRENCY", int(cfg.WAFMaxConcurrency))))
+	cfg.WAFBreakerEnabled = e.boolean(utils.GetBool("WAF_BREAKER_ENABLED", cfg.WAFBreakerEnabled))
+	cfg.WAFBreakerFailures = e.uint32(utils.GetUint32("WAF_BREAKER_FAILURES", cfg.WAFBreakerFailures))
+	cfg.WAFBreakerOpenTimeout = e.duration(utils.GetDuration("WAF_BREAKER_OPEN_SECS", cfg.WAFBreakerOpenTimeout))
+	return e.err
 }
 
 // validate normalizes case-insensitive enums and rejects invalid values.
