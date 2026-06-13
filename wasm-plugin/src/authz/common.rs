@@ -6,7 +6,7 @@
 //! - JSON validation
 //! - Size validation
 
-use crate::constants::{LOG_SAMPLE_EVERY, MAX_AUTHZ_REQUEST_SIZE};
+use crate::constants::LOG_SAMPLE_EVERY;
 use crate::metrics::Proto;
 use crate::types::{AuthzContext, GrpcAuthzFilter, GrpcMethodType};
 use crate::{error_sampled, warn_sampled};
@@ -23,7 +23,7 @@ use proxy_wasm::types::*;
 pub(crate) enum AuthzDispatchError {
     /// Authorization is disabled (`authz_enabled == false`).
     Disabled,
-    /// The body exceeds `MAX_AUTHZ_REQUEST_SIZE` (DoS guard).
+    /// The body exceeds the per-message authz cap `max_authz_request_size` (DoS guard).
     TooLarge,
     /// `dispatch_http_call` to the WAF cluster failed.
     Dispatch(Status),
@@ -343,7 +343,7 @@ impl GrpcAuthzFilter {
     /// - `body_bytes`: The authorization request body (JSON message or empty object)
     /// - `direction`: "request" or "response" for proper header building
     /// - `is_response_authz`: true for response authorization (affects error responses)
-    /// - `validate_size`: true to check body size against MAX_AUTHZ_REQUEST_SIZE
+    /// - `validate_size`: true to check body size against `max_authz_request_size`
     ///
     /// # Returns
     ///
@@ -410,7 +410,7 @@ impl GrpcAuthzFilter {
         );
 
         // Security: Validate request size to prevent DOS
-        if validate_size && body_bytes.len() > MAX_AUTHZ_REQUEST_SIZE {
+        if validate_size && body_bytes.len() > self.max_authz_request_size {
             return Err(AuthzDispatchError::TooLarge);
         }
 
@@ -627,12 +627,12 @@ impl GrpcAuthzFilter {
     /// Returns `Some(Action::Pause)` after sending a 403 when the body exceeds the
     /// limit, or `None` when it is within bounds and dispatch should proceed.
     pub(crate) fn enforce_authz_body_size(&mut self, len: usize) -> Option<Action> {
-        if len <= MAX_AUTHZ_REQUEST_SIZE {
+        if len <= self.max_authz_request_size {
             return None;
         }
         error!(
             "[grpc_authz_filter] Authz body too large ({} > {} bytes); denying (cannot inspect)",
-            len, MAX_AUTHZ_REQUEST_SIZE
+            len, self.max_authz_request_size
         );
         self.send_http_response(
             403,
@@ -870,4 +870,10 @@ mod authz_subrequest_tests {
 
         assert_eq!(produced, expected);
     }
+
+    // The configurable per-message authz cap (`max_authz_request_size`) is validated
+    // end-to-end in the harness (a body under the cap is inspected; one over it is
+    // denied fail-closed). It can't be unit-tested here: `dispatch_authz_core`
+    // transitively references the `proxy_http_call` host import, which is undefined
+    // on the host test target, so any test that calls it fails to link.
 }

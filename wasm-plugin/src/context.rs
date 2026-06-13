@@ -157,9 +157,14 @@ impl Context for GrpcAuthzFilter {
                             ws, dir, verdicts.allowed, verdicts.denied
                         );
                         if verdicts.denied == 0 {
+                            // Resuming drains the retained buffer, so the next body
+                            // callback starts a fresh epoch at offset 0 (see the
+                            // streaming paths' `*_stream_consumed` tracking).
                             if kind.is_response {
+                                self.response_stream_consumed = 0;
                                 self.resume_http_response();
                             } else {
+                                self.request_stream_consumed = 0;
                                 self.resume_http_request();
                             }
                         }
@@ -209,6 +214,7 @@ impl HttpContext for GrpcAuthzFilter {
         // Reset request state for new HTTP request
         self.request_body.clear();
         self.request_body_offset = 0;
+        self.request_stream_consumed = 0;
         // P3: invalidate the cached request-direction authz header template.
         self.authz_headers_request = None;
 
@@ -447,15 +453,29 @@ impl HttpContext for GrpcAuthzFilter {
                 return action;
             }
 
-            // Read this callback's new chunk; the streaming processor appends it
-            // to any retained partial frame (a message split across callbacks
-            // stays intact) before extracting complete frames.
-            let new_chunk = if body_size > 0 {
-                self.get_http_request_body(0, body_size).unwrap_or_default()
+            // Read only this callback's *genuinely new* bytes. While paused for
+            // authz, Envoy retains the buffer and re-presents it (with the same
+            // `[0, body_size)` content) on the next callback — typically the EOS
+            // half-close — so reading from 0 would re-extract and re-authorize a
+            // message we already handled. `request_stream_consumed` is the high-water
+            // mark into the current buffer epoch; we read past it and update it below.
+            let already = self.request_stream_consumed;
+            let new_chunk = if body_size > already {
+                self.get_http_request_body(already, body_size - already)
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
-            return self.process_streaming_request_messages(&new_chunk, end_of_stream);
+            let action = self.process_streaming_request_messages(&new_chunk, end_of_stream);
+            // Paused → buffer is retained, so remember how far we've consumed.
+            // Continue → buffer drains and the next epoch starts at 0. (A resume
+            // after authz completes also drains; that reset lives in on_http_call_response.)
+            self.request_stream_consumed = if matches!(action, Action::Pause) {
+                body_size
+            } else {
+                0
+            };
+            return action;
         }
 
         // For non-streaming requests, body_size IS cumulative - only read new bytes
@@ -544,6 +564,7 @@ impl HttpContext for GrpcAuthzFilter {
     fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
         // Reset response state for new HTTP response
         self.response_buffer.clear();
+        self.response_stream_consumed = 0;
         self.message_count = 0;
         // P3: invalidate the cached response-direction authz header template.
         self.authz_headers_response = None;
@@ -623,13 +644,22 @@ impl HttpContext for GrpcAuthzFilter {
             return action;
         }
 
-        // Streaming responses: Envoy hands us each chunk separately. Append the
-        // new chunk to any retained partial frame and extract complete frames;
-        // the consumed prefix is drained inside the helper and a trailing partial
-        // frame (a message split across callbacks) is kept so it is reassembled
-        // and inspected next chunk — never forwarded uninspected.
-        // gRPC frame: [1 byte compression flag][4 bytes BE length][N bytes payload].
-        let new_chunk = self.get_http_response_body(0, body_size).unwrap_or_default();
+        // Streaming responses: read only this callback's *genuinely new* bytes.
+        // Like the request path, while paused for authz Envoy retains the buffer and
+        // re-presents it on the next callback; reading from 0 would re-extract and
+        // re-authorize an already-handled message. `response_stream_consumed` is the
+        // high-water mark into the current buffer epoch. The processor appends the
+        // new chunk to any retained partial frame and extracts complete frames; the
+        // consumed prefix is drained inside the helper and a trailing partial frame
+        // is kept so it is reassembled and inspected next chunk — never forwarded
+        // uninspected. gRPC frame: [1B compression flag][4B BE length][N payload].
+        let already = self.response_stream_consumed;
+        let new_chunk = if body_size > already {
+            self.get_http_response_body(already, body_size - already)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let max_parallel = crate::budget::effective_batch(self.max_parallel_authz);
         let frames = crate::utils::append_and_drain_frames(
             &mut self.response_buffer,
@@ -642,25 +672,27 @@ impl HttpContext for GrpcAuthzFilter {
             crate::metrics::throttled();
         }
 
-        // Dispatch authorization for each complete message in parallel.
-        let mut any_paused = false;
+        // Dispatch authorization for each complete message in parallel. All known
+        // method types authorize responses the same way; an unresolved method type
+        // never reaches the streaming response path.
         for frame in frames {
-            let action = match &self.grpc_method_type {
-                // All known method types authorize responses the same way.
-                Some(_) => self.decode_and_authorize_response_parallel(frame),
-                None => Action::Continue,
-            };
-            if matches!(action, Action::Pause) {
-                any_paused = true;
+            if self.grpc_method_type.is_some() {
+                self.decode_and_authorize_response_parallel(frame);
             }
         }
 
-        // If any authz was dispatched, pause until every response verdict lands.
+        // Pause while any response authz is in flight — including authz dispatched on
+        // an earlier callback (a re-presented buffer can carry no new frames yet a
+        // prior verdict is still pending). Gate on the pending set, not on whether
+        // this callback dispatched anything; otherwise the message forwards unverified.
         let has_pending_responses = self
             .pending_authz
             .values()
             .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }));
-        if any_paused && has_pending_responses {
+        if has_pending_responses {
+            // Paused → buffer retained, remember the high-water mark (reset to 0 when
+            // the buffer drains on resume, in on_http_call_response).
+            self.response_stream_consumed = body_size;
             // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
                 "[grpc_authz_filter] Pausing response stream, waiting for {} parallel authz responses",
@@ -671,6 +703,9 @@ impl HttpContext for GrpcAuthzFilter {
             );
             return Action::Pause;
         }
+
+        // Not pausing → Envoy drains this buffer; the next epoch starts at 0.
+        self.response_stream_consumed = 0;
 
         if end_of_stream && self.message_count > 0 {
             let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
@@ -827,17 +862,12 @@ impl GrpcAuthzFilter {
         }
 
         // Dispatch authorization for each complete message in parallel.
-        let mut any_paused = false;
         for frame in frames {
-            let action = match &self.grpc_method_type {
-                Some(GrpcMethodType::ClientStreaming)
-                | Some(GrpcMethodType::BidirectionalStreaming) => {
-                    self.decode_and_authorize_request_parallel(frame)
-                }
-                _ => Action::Continue,
-            };
-            if matches!(action, Action::Pause) {
-                any_paused = true;
+            if matches!(
+                self.grpc_method_type,
+                Some(GrpcMethodType::ClientStreaming | GrpcMethodType::BidirectionalStreaming)
+            ) {
+                self.decode_and_authorize_request_parallel(frame);
             }
         }
 
@@ -850,13 +880,16 @@ impl GrpcAuthzFilter {
             );
         }
 
-        // Phase 3: If any authz was dispatched, pause and wait for all responses
-        // Check if we have pending request authorizations
+        // Phase 3: pause while any request authz is in flight — including authz
+        // dispatched on an *earlier* callback. A re-presented buffer (paused) can
+        // arrive carrying no new frames yet the prior message's verdict is still
+        // pending; returning Continue there would forward it unverified. Gate on the
+        // pending set, not on whether *this* callback dispatched anything.
         let has_pending_requests = self
             .pending_authz
             .values()
             .any(|c| matches!(c, AuthzContext::GrpcRequest { .. }));
-        if any_paused && has_pending_requests {
+        if has_pending_requests {
             // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
                 "[grpc_authz_filter] Pausing request stream, waiting for {} parallel authz responses",

@@ -124,8 +124,23 @@ impl GrpcAuthzFilter {
             return Ok(std::borrow::Cow::Borrowed(payload));
         }
         let encoding = self.grpc_encoding(is_response);
-        crate::utils::decompress(payload, encoding, crate::constants::MAX_BODY_SIZE)
-            .map(std::borrow::Cow::Owned)
+        let out = crate::utils::decompress(payload, encoding, crate::constants::MAX_BODY_SIZE);
+        match &out {
+            Ok(plain) => debug!(
+                "[grpc_authz_filter] decompressed {} frame: {} -> {} bytes (encoding={:?})",
+                if is_response { "response" } else { "request" },
+                payload.len(),
+                plain.len(),
+                encoding,
+            ),
+            Err(reason) => debug!(
+                "[grpc_authz_filter] decompress failed ({}): {} bytes, encoding={:?}",
+                reason,
+                payload.len(),
+                encoding,
+            ),
+        }
+        out.map(std::borrow::Cow::Owned)
     }
 
     // Common utility: Decode and authorize request message (unary single-call).

@@ -215,7 +215,17 @@ impl AuthzContext {
 pub struct GrpcAuthzFilter {
     pub request_body: Vec<u8>,
     pub request_body_offset: usize, // Track bytes already read from Envoy (requests only)
+    /// Bytes of the *current* Envoy request-buffer epoch already fed to the frame
+    /// extractor on the streaming path. While the filter is paused for authz
+    /// (StopIterationAndBuffer), Envoy retains the buffer and re-presents it on the
+    /// next callback (e.g. the EOS half-close); reading from offset 0 would
+    /// re-extract and re-authorize the same message. We read only `[consumed,
+    /// body_size)`, set this to `body_size` while paused, and reset to 0 once the
+    /// buffer drains (a Continue, or a resume after authz completes).
+    pub request_stream_consumed: usize,
     pub response_buffer: Vec<u8>,
+    /// Response-direction analogue of `request_stream_consumed` (streaming responses).
+    pub response_stream_consumed: usize,
     pub message_count: usize,
     /// Descriptor pool wrapped in Arc to avoid cloning on every HTTP context creation
     /// This significantly reduces memory allocation overhead per request
@@ -253,6 +263,13 @@ pub struct GrpcAuthzFilter {
     /// `authz_timeout_ms` (default `DEFAULT_AUTHZ_TIMEOUT_MS`). Bounds how long a
     /// single message's stream is stalled waiting on the WAF verdict.
     pub authz_timeout_ms: u64,
+
+    /// Per-message authz inspection cap, in bytes. A message whose authz body
+    /// exceeds this is denied (fail-closed) / allowed-uninspected (fail-open) —
+    /// a body too large to inspect is not forwarded blind. Configurable via
+    /// `max_authz_request_bytes` (default `DEFAULT_MAX_AUTHZ_REQUEST_SIZE`,
+    /// hard-capped at `MAX_BODY_SIZE`).
+    pub max_authz_request_size: usize,
 
     // Failure mode handling
     pub fail_open: bool,
@@ -388,7 +405,9 @@ impl GrpcAuthzFilter {
         GrpcAuthzFilter {
             request_body: Vec::new(),
             request_body_offset: 0,
+            request_stream_consumed: 0,
             response_buffer: Vec::new(),
+            response_stream_consumed: 0,
             message_count: 0,
             descriptor_pool: None,
             routes: None,
@@ -402,6 +421,7 @@ impl GrpcAuthzFilter {
             response_verdicts: BatchVerdicts::default(),
             max_parallel_authz: crate::constants::MAX_PARALLEL_AUTHZ,
             authz_timeout_ms: crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS,
+            max_authz_request_size: crate::constants::DEFAULT_MAX_AUTHZ_REQUEST_SIZE,
             fail_open: false,
             deny_on_uninspectable: true,
             descriptor_load_failed: false,

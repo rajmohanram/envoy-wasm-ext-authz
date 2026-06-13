@@ -48,6 +48,7 @@ pub struct PluginConfig {
     pub max_parallel_authz: Option<usize>, // Max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
     pub max_global_inflight_authz: Option<usize>, // Per-worker cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
     pub authz_timeout_ms: Option<u64>, // Per-message authz HTTP call timeout in ms (default: DEFAULT_AUTHZ_TIMEOUT_MS = 5000). Lower (e.g. 250–1000) in production so a slow WAF verdict doesn't stall a stream.
+    pub max_authz_request_bytes: Option<usize>, // Per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
     pub log_level: Option<String>,
 }
 
@@ -66,6 +67,7 @@ pub struct GrpcAuthzRoot {
     pub deny_on_uninspectable: bool,     // Default true: deny messages that can't be inspected
     pub max_parallel_authz: usize, // Max in-flight authz calls per stream (0 = use MAX_PARALLEL_AUTHZ default)
     pub authz_timeout_ms: u64, // Per-message authz call timeout in ms (0 = use DEFAULT_AUTHZ_TIMEOUT_MS)
+    pub max_authz_request_size: usize, // Per-message authz inspection cap in bytes (0 = use DEFAULT_MAX_AUTHZ_REQUEST_SIZE; hard-capped at MAX_BODY_SIZE)
     pub ext_authz_cluster: String, // Envoy cluster name for authz service
     pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
     // For async descriptor loading
@@ -308,6 +310,14 @@ impl RootContext for GrpcAuthzRoot {
                         .authz_timeout_ms
                         .filter(|&n| n > 0)
                         .unwrap_or(crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS);
+                    // Per-message authz inspection cap; a configured 0 falls back to
+                    // the default, and any value is hard-capped at MAX_BODY_SIZE (a
+                    // body too large to forward cannot be inspected).
+                    self.max_authz_request_size = config
+                        .max_authz_request_bytes
+                        .filter(|&n| n > 0)
+                        .map(|n| n.min(crate::constants::MAX_BODY_SIZE))
+                        .unwrap_or(crate::constants::DEFAULT_MAX_AUTHZ_REQUEST_SIZE);
                     let descriptor_path = config.descriptor_path;
                     let ext_authz_cluster = config
                         .ext_authz_cluster
@@ -432,7 +442,9 @@ impl RootContext for GrpcAuthzRoot {
         Some(Box::new(GrpcAuthzFilter {
             request_body: Vec::new(),
             request_body_offset: 0,
+            request_stream_consumed: 0,
             response_buffer: Vec::new(),
+            response_stream_consumed: 0,
             message_count: 0,
             // Clone Arc (cheap reference counting) instead of cloning entire DescriptorPool
             descriptor_pool: self.descriptor_pool.clone(),
@@ -462,6 +474,13 @@ impl RootContext for GrpcAuthzRoot {
                 crate::constants::DEFAULT_AUTHZ_TIMEOUT_MS
             } else {
                 self.authz_timeout_ms
+            },
+            // Guard against an unconfigured root (Default = 0): hand the filter a
+            // sane per-message authz inspection cap.
+            max_authz_request_size: if self.max_authz_request_size == 0 {
+                crate::constants::DEFAULT_MAX_AUTHZ_REQUEST_SIZE
+            } else {
+                self.max_authz_request_size
             },
             descriptor_load_failed: self.descriptor_load_failed,
             // No terminal local response sent yet for this stream.
