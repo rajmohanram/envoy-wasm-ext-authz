@@ -60,7 +60,9 @@ impl DenyReason {
             DenyReason::DescriptorUnavailable => {
                 Cow::Borrowed("message type/descriptor unavailable")
             }
-            DenyReason::UnknownCodec(enc) => Cow::Owned(format!("unsupported grpc-encoding '{enc}'")),
+            DenyReason::UnknownCodec(enc) => {
+                Cow::Owned(format!("unsupported grpc-encoding '{enc}'"))
+            }
             DenyReason::DecompressFailed(why) => Cow::Owned(format!("decompression failed: {why}")),
         }
     }

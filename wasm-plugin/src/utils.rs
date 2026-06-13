@@ -1094,7 +1094,10 @@ mod grpc_frame_tests {
 
         let got = append_and_drain_frames(&mut buf, &whole[..split], 16);
         assert!(got.is_empty(), "incomplete frame yields no message yet");
-        assert!(!buf.is_empty(), "the partial frame is retained for the next chunk");
+        assert!(
+            !buf.is_empty(),
+            "the partial frame is retained for the next chunk"
+        );
 
         let got = append_and_drain_frames(&mut buf, &whole[split..], 16);
         assert_eq!(got.len(), 1, "frame reassembled once the tail arrives");
@@ -1139,7 +1142,11 @@ mod grpc_frame_tests {
         assert_eq!(got.len(), 2, "capped at max per callback");
 
         let got = append_and_drain_frames(&mut buf, &[], 2);
-        assert_eq!(got.len(), 1, "the third frame comes out on the next callback");
+        assert_eq!(
+            got.len(),
+            1,
+            "the third frame comes out on the next callback"
+        );
         assert_eq!(got[0].payload, b"c");
     }
 
@@ -1180,7 +1187,10 @@ mod grpc_frame_tests {
     #[test]
     fn decompress_rejects_unknown_encoding_and_passes_identity_through() {
         assert!(decompress(b"x", Some("snappy"), 1 << 20).is_err());
-        assert_eq!(decompress(b"raw", Some("identity"), 1 << 20).unwrap(), b"raw");
+        assert_eq!(
+            decompress(b"raw", Some("identity"), 1 << 20).unwrap(),
+            b"raw"
+        );
     }
 
     #[test]

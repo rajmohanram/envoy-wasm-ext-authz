@@ -864,7 +864,11 @@ impl GrpcAuthzFilter {
     // - We must track offsets and drain processed frames to avoid reprocessing
     //
     // NEW: Parallel authorization - dispatches multiple authz calls before pausing
-    fn process_streaming_request_messages(&mut self, new_chunk: &[u8], end_of_stream: bool) -> Action {
+    fn process_streaming_request_messages(
+        &mut self,
+        new_chunk: &[u8],
+        end_of_stream: bool,
+    ) -> Action {
         let stream_type = match &self.grpc_method_type {
             Some(GrpcMethodType::ClientStreaming) => "Client streaming",
             Some(GrpcMethodType::BidirectionalStreaming) => "Bidirectional streaming",

@@ -747,8 +747,12 @@ mod reassembly_tests {
     #[test]
     fn control_frames_are_not_authorized() {
         let mut st = WsReassembly::default();
-        let out = reassemble_messages(&mut st, &[frame(Ping, true, b"p"), frame(Close, true, b"")], CAP)
-            .unwrap();
+        let out = reassemble_messages(
+            &mut st,
+            &[frame(Ping, true, b"p"), frame(Close, true, b"")],
+            CAP,
+        )
+        .unwrap();
         assert!(out.is_empty());
     }
 

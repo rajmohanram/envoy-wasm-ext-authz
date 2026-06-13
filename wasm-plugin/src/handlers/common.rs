@@ -223,7 +223,10 @@ impl GrpcAuthzFilter {
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
     /// - `Action::Continue` if authorization is disabled or failed to dispatch
-    pub fn decode_and_authorize_request_parallel(&mut self, frame: crate::utils::GrpcFrame) -> Action {
+    pub fn decode_and_authorize_request_parallel(
+        &mut self,
+        frame: crate::utils::GrpcFrame,
+    ) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
@@ -363,7 +366,10 @@ impl GrpcAuthzFilter {
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
     /// - `Action::Continue` if authorization is disabled or failed to dispatch
-    pub fn decode_and_authorize_response_parallel(&mut self, frame: crate::utils::GrpcFrame) -> Action {
+    pub fn decode_and_authorize_response_parallel(
+        &mut self,
+        frame: crate::utils::GrpcFrame,
+    ) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
@@ -567,7 +573,9 @@ mod inspectable_tests {
     fn uncompressed_frame_borrows_payload_unchanged() {
         let f = GrpcAuthzFilter::test_default();
         let payload = b"raw protobuf bytes";
-        let got = f.inspectable_bytes(payload, false, false).expect("identity");
+        let got = f
+            .inspectable_bytes(payload, false, false)
+            .expect("identity");
         assert_eq!(got.as_ref(), payload);
         assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "no copy");
     }

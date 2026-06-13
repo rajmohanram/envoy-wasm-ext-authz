@@ -68,7 +68,7 @@ pub struct GrpcAuthzRoot {
     pub max_parallel_authz: usize, // Max in-flight authz calls per stream (0 = use MAX_PARALLEL_AUTHZ default)
     pub authz_timeout_ms: u64, // Per-message authz call timeout in ms (0 = use DEFAULT_AUTHZ_TIMEOUT_MS)
     pub max_authz_request_size: usize, // Per-message authz inspection cap in bytes (0 = use DEFAULT_MAX_AUTHZ_REQUEST_SIZE; hard-capped at MAX_BODY_SIZE)
-    pub ext_authz_cluster: String, // Envoy cluster name for authz service
+    pub ext_authz_cluster: String,     // Envoy cluster name for authz service
     pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
     // For async descriptor loading
     pub descriptor_path: Option<String>, // Path component only (e.g., "/descriptors/file.pb")
