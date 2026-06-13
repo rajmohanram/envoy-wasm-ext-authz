@@ -122,6 +122,12 @@ impl GrpcAuthzFilter {
                 && !name.eq_ignore_ascii_case("accept")
                 && !name.eq_ignore_ascii_case("upgrade")
                 && !name.eq_ignore_ascii_case("connection")
+                // Hop-by-hop: stripped to match the gRPC path. Forwarding
+                // transfer-encoding alongside the content-length body we actually
+                // send to the WAF would be a conflicting/smuggling-shaped subrequest
+                // that a strict WAF rejects or mis-parses.
+                && !name.eq_ignore_ascii_case("transfer-encoding")
+                && !name.eq_ignore_ascii_case("keep-alive")
                 && !is_sec_websocket
             {
                 self.authz_header_storage

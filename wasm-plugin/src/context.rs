@@ -387,15 +387,31 @@ impl HttpContext for GrpcAuthzFilter {
     fn on_http_request_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
         // Handle WebSocket frames after upgrade (frame-level authorization)
         if self.is_websocket_connection {
-            if body_size > 0 {
-                // Replace buffer with Envoy's current state (non-cumulative like streaming)
-                if let Some(body_bytes) = self.get_http_request_body(0, body_size) {
-                    self.request_body.clear();
-                    self.request_body.extend_from_slice(&body_bytes);
+            // Read only genuinely-new bytes and append to the frame buffer. While
+            // paused for authz, Envoy retains its buffer and re-presents it on the
+            // next callback; reading from offset 0 (the old clear()+refill) would
+            // re-parse and re-authorize already-inspected frames whenever a frame
+            // arrives before the prior verdict lands (high-throughput WS).
+            // `request_stream_consumed` is the Envoy-buffer high-water mark — reused
+            // from the gRPC streaming path (a connection is either gRPC or WebSocket,
+            // never both). The frame processor drains consumed bytes and keeps any
+            // trailing partial frame across callbacks.
+            let already = self.request_stream_consumed;
+            if body_size > already {
+                if let Some(new_bytes) = self.get_http_request_body(already, body_size - already) {
+                    self.request_body.extend_from_slice(&new_bytes);
                 }
             }
-
-            return self.authorize_websocket_request_frames();
+            let action = self.authorize_websocket_request_frames();
+            // Paused → buffer retained, remember the high-water mark. Continue →
+            // buffer drains, next epoch starts at 0. A resume after authz completes
+            // also resets it to 0 (in on_http_call_response).
+            self.request_stream_consumed = if matches!(action, Action::Pause) {
+                body_size
+            } else {
+                0
+            };
+            return action;
         }
 
         // Handle non-gRPC traffic (HTML, CSS, JSON REST, etc.)
@@ -603,17 +619,25 @@ impl HttpContext for GrpcAuthzFilter {
             body_size, end_of_stream
         );
 
-        // Handle WebSocket frames after upgrade (frame-level authorization)
+        // Handle WebSocket frames after upgrade (frame-level authorization). Reads
+        // only genuinely-new bytes via `response_stream_consumed` (the Envoy-buffer
+        // high-water mark) and appends to the frame buffer — see the request-side
+        // note in on_http_request_body. Reading from offset 0 would re-authorize
+        // already-inspected frames once the stream pauses for authz.
         if self.is_websocket_connection {
-            if body_size > 0 {
-                // Replace buffer with Envoy's current state (non-cumulative)
-                if let Some(body_bytes) = self.get_http_response_body(0, body_size) {
-                    self.response_buffer.clear();
-                    self.response_buffer.extend_from_slice(&body_bytes);
+            let already = self.response_stream_consumed;
+            if body_size > already {
+                if let Some(new_bytes) = self.get_http_response_body(already, body_size - already) {
+                    self.response_buffer.extend_from_slice(&new_bytes);
                 }
             }
-
-            return self.authorize_websocket_response_frames();
+            let action = self.authorize_websocket_response_frames();
+            self.response_stream_consumed = if matches!(action, Action::Pause) {
+                body_size
+            } else {
+                0
+            };
+            return action;
         }
 
         // Handle non-gRPC traffic (HTML, CSS, JSON REST, etc.)
