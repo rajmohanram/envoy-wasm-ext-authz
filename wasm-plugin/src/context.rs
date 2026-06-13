@@ -520,12 +520,14 @@ impl HttpContext for GrpcAuthzFilter {
                 None => self.deny_uninspectable("request frame incomplete"),
                 Some((payload_start, frame_end)) => {
                     let message_bytes = &body[payload_start..frame_end];
+                    // Frame header byte 0 is the gRPC compression flag.
+                    let compressed = body[0] != 0;
                     match &self.grpc_method_type {
                         // All known method types take the buffered single-message path.
-                        Some(_) => self.decode_and_authorize_request(message_bytes),
+                        Some(_) => self.decode_and_authorize_request(message_bytes, compressed),
                         // Unknown method type — defensive fallback (a resolved gRPC
                         // request always has a method type).
-                        None => self.authorize_unknown_method_request(message_bytes),
+                        None => self.authorize_unknown_method_request(message_bytes, compressed),
                     }
                 }
             };

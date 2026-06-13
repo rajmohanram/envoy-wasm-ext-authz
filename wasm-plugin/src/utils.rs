@@ -744,6 +744,44 @@ pub fn append_and_drain_frames(buf: &mut Vec<u8>, new_bytes: &[u8], max: usize) 
     frames
 }
 
+/// Decompress a gRPC message payload whose per-message compression flag is set,
+/// using `encoding` (the `grpc-encoding` header). `gzip` is the gRPC-mandated
+/// codec and the only one in wide use; `deflate` (zlib-wrapped) is also
+/// accepted; `identity`/absent passes through.
+///
+/// Output is capped at `max_out` bytes to defuse a decompression bomb — a tiny
+/// compressed frame that expands to gigabytes would otherwise exhaust the
+/// worker. A payload that cannot be decompressed within the cap returns `Err`,
+/// so the caller denies it: a WAF must never forward a message it could not
+/// read, but it also must not be DoS-able by one.
+pub fn decompress(
+    payload: &[u8],
+    encoding: Option<&str>,
+    max_out: usize,
+) -> Result<Vec<u8>, &'static str> {
+    use flate2::read::{GzDecoder, ZlibDecoder};
+    use std::io::Read;
+
+    let reader: Box<dyn Read> = match encoding {
+        Some("gzip") | None => Box::new(GzDecoder::new(payload)),
+        Some("deflate") => Box::new(ZlibDecoder::new(payload)),
+        Some("identity") => return Ok(payload.to_vec()),
+        Some(_) => return Err("unsupported grpc-encoding"),
+    };
+
+    // Read one byte past the cap so an over-limit payload is detected rather than
+    // silently truncated (which would let an attacker hide content past the cap).
+    let mut out = Vec::new();
+    reader
+        .take((max_out as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| "decompress failed (corrupt or wrong codec)")?;
+    if out.len() > max_out {
+        return Err("decompressed payload exceeds inspection limit");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod json_oracle_tests {
     //! P4 byte-identity lock: the streaming serializer
@@ -1098,6 +1136,51 @@ mod grpc_frame_tests {
         let got = append_and_drain_frames(&mut buf, &[], 2);
         assert_eq!(got.len(), 1, "the third frame comes out on the next callback");
         assert_eq!(got[0].payload, b"c");
+    }
+
+    // ---- decompress: gzip support + bomb cap (the #4 feature) ----
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn decompress_roundtrips_gzip() {
+        let original = b"the quick brown protobuf jumps over the lazy WAF".repeat(64);
+        let out = decompress(&gzip(&original), Some("gzip"), 1 << 20).expect("gzip roundtrip");
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn decompress_assumes_gzip_when_encoding_header_is_absent() {
+        let original = b"compressed but no grpc-encoding header";
+        let out = decompress(&gzip(original), None, 1 << 20).expect("defaults to gzip");
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn decompress_rejects_a_bomb_over_the_cap() {
+        // 100 KB of zeros compresses tiny but expands well past a 1 KB cap.
+        let bomb = gzip(&vec![0u8; 100_000]);
+        assert!(
+            decompress(&bomb, Some("gzip"), 1024).is_err(),
+            "over-cap output must be denied, not truncated"
+        );
+    }
+
+    #[test]
+    fn decompress_rejects_unknown_encoding_and_passes_identity_through() {
+        assert!(decompress(b"x", Some("snappy"), 1 << 20).is_err());
+        assert_eq!(decompress(b"raw", Some("identity"), 1 << 20).unwrap(), b"raw");
+    }
+
+    #[test]
+    fn decompress_rejects_corrupt_gzip() {
+        assert!(decompress(b"not actually gzip", Some("gzip"), 1 << 20).is_err());
     }
 }
 

@@ -93,15 +93,54 @@ impl GrpcAuthzFilter {
         None
     }
 
-    // Common utility: Decode and authorize request message
-    // Used by all gRPC method types for request authorization
-    pub fn decode_and_authorize_request(&mut self, message_bytes: &[u8]) -> Action {
+    /// The negotiated per-message compression codec for this direction, from the
+    /// `grpc-encoding` header (`gzip` / `deflate` / `identity`), or `None`.
+    fn grpc_encoding(&self, is_response: bool) -> Option<&str> {
+        let headers = if is_response {
+            &self.response_headers
+        } else {
+            &self.request_headers
+        };
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("grpc-encoding"))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The bytes the backend will actually decode for a frame: the raw payload,
+    /// or — when the frame's compression flag is set — the decompressed payload
+    /// (per the direction's `grpc-encoding`). The original, possibly-compressed
+    /// bytes are forwarded to the backend untouched; this is inspection-only.
+    /// `Err(reason)` means the frame could not be made inspectable (unknown
+    /// codec, corrupt, or over the size cap) and the caller must deny it — a WAF
+    /// neither forwards a message it could not read nor lets one DoS it.
+    fn inspectable_bytes<'a>(
+        &self,
+        payload: &'a [u8],
+        compressed: bool,
+        is_response: bool,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, &'static str> {
+        if !compressed {
+            return Ok(std::borrow::Cow::Borrowed(payload));
+        }
+        let encoding = self.grpc_encoding(is_response);
+        crate::utils::decompress(payload, encoding, crate::constants::MAX_BODY_SIZE)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    // Common utility: Decode and authorize request message (unary single-call).
+    // `compressed` is the frame's gRPC compression flag.
+    pub fn decode_and_authorize_request(&mut self, payload: &[u8], compressed: bool) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let bytes = match self.inspectable_bytes(payload, compressed, false) {
+            Ok(b) => b,
+            Err(reason) => return self.deny_uninspectable(reason),
+        };
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
-                match DynamicMessage::decode(message_descriptor.as_ref().clone(), message_bytes) {
+                match DynamicMessage::decode(message_descriptor.as_ref().clone(), bytes.as_ref()) {
                     Ok(dynamic_msg) => return self.call_authz(&dynamic_msg),
                     Err(e) => {
                         debug!("[grpc_authz_filter] Failed to decode request: {}", e);
@@ -119,13 +158,19 @@ impl GrpcAuthzFilter {
     /// request message type if one is available, otherwise passes through. This is
     /// defensive: a normally-resolved gRPC request always has a method type, so
     /// this path is rarely taken.
-    pub fn authorize_unknown_method_request(&mut self, message_bytes: &[u8]) -> Action {
+    pub fn authorize_unknown_method_request(&mut self, payload: &[u8], compressed: bool) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let bytes = match self.inspectable_bytes(payload, compressed, false) {
+            Ok(b) => b,
+            // Defensive pass-through path (no resolved method); mirror its
+            // existing "decode failed → Continue" behavior.
+            Err(_) => return Action::Continue,
+        };
         if let (Some(pool), Some(msg_type)) = (&self.descriptor_pool, &self.request_message_type) {
             if let Some(descriptor) = pool.get_message_by_name(msg_type) {
-                if let Ok(dynamic_msg) = DynamicMessage::decode(descriptor, message_bytes) {
+                if let Ok(dynamic_msg) = DynamicMessage::decode(descriptor, bytes.as_ref()) {
                     return self.call_authz(&dynamic_msg);
                 }
             }
@@ -156,11 +201,15 @@ impl GrpcAuthzFilter {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, false) {
+            Ok(b) => b,
+            Err(reason) => return self.deny_uninspectable(reason),
+        };
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
                     message_descriptor.as_ref().clone(),
-                    frame.payload.as_slice(),
+                    bytes.as_ref(),
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
@@ -299,11 +348,15 @@ impl GrpcAuthzFilter {
             frame.payload.len()
         );
 
+        let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, true) {
+            Ok(b) => b,
+            Err(reason) => return self.deny_uninspectable(reason),
+        };
         if let Some(msg_type) = &self.response_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_response_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
                     message_descriptor.as_ref().clone(),
-                    frame.payload.as_slice(),
+                    bytes.as_ref(),
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
