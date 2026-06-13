@@ -819,7 +819,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(wasm_authz_uninspectable_denied_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "uninspectable denied (policy)",
+          "legendFormat": "uninspectable denied (total — see by-reason panel)",
           "range": true,
           "refId": "B"
         },
@@ -833,6 +833,113 @@
           "legendFormat": "throttled (in-flight budget)",
           "range": true,
           "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Uninspectable denials by reason (/s)",
+      "description": "Breakdown of wasm_authz_uninspectable_denied_total. Tells a stale/missing descriptor (operator fix) apart from a client on an unsupported codec (real demand — consider adding it) or proto drift (decode_failed). A truncated frame or a payload that won't decompress shows here too.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "lineWidth": 2,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(wasm_authz_uninspectable_unknown_codec_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "unknown codec (client demand)",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(wasm_authz_uninspectable_decode_failed_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "decode failed (proto drift)",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(wasm_authz_uninspectable_descriptor_unavailable_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "descriptor unavailable (operator)",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(wasm_authz_uninspectable_decompress_failed_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "decompress failed (corrupt/oversize)",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(wasm_authz_uninspectable_frame_incomplete_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "frame incomplete (truncated)",
+          "range": true,
+          "refId": "E"
         }
       ]
     }
