@@ -464,6 +464,8 @@ impl RootContext for GrpcAuthzRoot {
                 self.authz_timeout_ms
             },
             descriptor_load_failed: self.descriptor_load_failed,
+            // No terminal local response sent yet for this stream.
+            responded: false,
             // Envoy cluster configuration
             ext_authz_cluster: self.ext_authz_cluster.clone(),
             // Performance optimization caches

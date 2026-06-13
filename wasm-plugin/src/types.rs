@@ -261,6 +261,12 @@ pub struct GrpcAuthzFilter {
     pub deny_on_uninspectable: bool,
     pub descriptor_load_failed: bool,
 
+    /// True once this stream has emitted a terminal local response (deny /
+    /// status). proxy-wasm permits a single local reply per stream; in a
+    /// streaming batch several denied-message callbacks can each try to respond,
+    /// so the first wins and the rest are suppressed. Per-stream; never reset.
+    pub responded: bool,
+
     // Envoy cluster configuration
     pub ext_authz_cluster: String,
 
@@ -340,6 +346,17 @@ impl GrpcAuthzFilter {
             &mut self.request_verdicts
         }
     }
+
+    /// Claim the single permitted terminal local response for this stream.
+    /// Returns `true` exactly once (the first caller); every later caller gets
+    /// `false` so it can suppress a duplicate `send_http_response`.
+    pub(crate) fn begin_response(&mut self) -> bool {
+        if self.responded {
+            return false;
+        }
+        self.responded = true;
+        true
+    }
 }
 
 /// In-progress reassembly of a fragmented WebSocket message (RFC 6455 §5.4),
@@ -380,6 +397,7 @@ impl GrpcAuthzFilter {
             fail_open: false,
             deny_on_uninspectable: true,
             descriptor_load_failed: false,
+            responded: false,
             ext_authz_cluster: String::new(),
             cached_request_descriptor: None,
             cached_response_descriptor: None,
@@ -398,5 +416,26 @@ impl GrpcAuthzFilter {
             ws_req_reassembly: WsReassembly::default(),
             ws_resp_reassembly: WsReassembly::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GrpcAuthzFilter;
+
+    #[test]
+    fn begin_response_grants_the_terminal_reply_exactly_once() {
+        let mut f = GrpcAuthzFilter::test_default();
+        assert!(!f.responded);
+        assert!(f.begin_response(), "first terminal response is permitted");
+        assert!(f.responded);
+        assert!(
+            !f.begin_response(),
+            "a second response in the same stream is suppressed"
+        );
+        assert!(
+            !f.begin_response(),
+            "and stays suppressed for every later denied-message callback"
+        );
     }
 }

@@ -520,7 +520,7 @@ impl GrpcAuthzFilter {
     /// never emits a non-gRPC reply (a `403`/`503` with a JSON or text body) on a
     /// gRPC stream.
     pub(crate) fn send_grpc_status(&mut self, grpc_status: &str, grpc_message: &str) {
-        self.send_http_response(
+        self.respond_once(
             200,
             vec![
                 ("content-type", "application/grpc"),
@@ -531,6 +531,19 @@ impl GrpcAuthzFilter {
         );
     }
 
+    /// Send a terminal local response, but at most once per stream. Every gRPC
+    /// (`send_grpc_status`) and REST denial routes through here, so a streaming
+    /// batch with several denied messages — each callback trying to reply — emits
+    /// exactly one local response; the rest are suppressed (proxy-wasm permits
+    /// only one, and a second `send_http_response` on a replied stream is
+    /// undefined). The first denial wins.
+    fn respond_once(&mut self, status: u32, headers: Vec<(&str, &str)>, body: Option<&[u8]>) {
+        if !self.begin_response() {
+            return;
+        }
+        self.send_http_response(status, headers, body);
+    }
+
     /// Deny in the shape appropriate for the traffic class: a gRPC
     /// `PERMISSION_DENIED` (grpc-status 7) trailers-only response for gRPC, or a
     /// `403` JSON for REST / other. Used by both the single-call and parallel
@@ -539,7 +552,7 @@ impl GrpcAuthzFilter {
         if self.grpc_method_type.is_some() {
             self.send_grpc_status("7", grpc_message);
         } else {
-            self.send_http_response(
+            self.respond_once(
                 403,
                 vec![("content-type", "application/json")],
                 Some(b"{\"error\":\"Forbidden\"}"),
@@ -554,7 +567,7 @@ impl GrpcAuthzFilter {
         if self.grpc_method_type.is_some() {
             self.send_grpc_status("14", message);
         } else {
-            self.send_http_response(
+            self.respond_once(
                 503,
                 vec![("content-type", "text/plain")],
                 Some(message.as_bytes()),
