@@ -135,4 +135,16 @@ func TestLoadErrors(t *testing.T) {
 			t.Errorf("absent file should fall back to defaults, got %v", err)
 		}
 	})
+	t.Run("set-but-invalid env var fails loud (not silently defaulted)", func(t *testing.T) {
+		t.Setenv("WAF_TIMEOUT", "10furlongs")
+		if _, err := Load(filepath.Join(t.TempDir(), "absent.yaml")); err == nil {
+			t.Error("expected error for a set-but-invalid env override")
+		}
+	})
+	t.Run("unset env var is not an error", func(t *testing.T) {
+		// Sanity: the strict env layer must not reject an absent variable.
+		if _, err := Load(filepath.Join(t.TempDir(), "absent.yaml")); err != nil {
+			t.Errorf("unset env should fall back to defaults, got %v", err)
+		}
+	})
 }

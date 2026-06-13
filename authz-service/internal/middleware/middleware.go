@@ -14,10 +14,13 @@
 package middleware
 
 import (
+	"fmt"
+	"net/http"
+	"os"
+	"runtime/debug"
+
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/logger"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/metrics"
-	"net/http"
-	"runtime/debug"
 )
 
 // PanicRecovery returns a middleware handler that recovers from panics in HTTP handlers.
@@ -38,9 +41,16 @@ func PanicRecovery(log *logger.Logger, m *metrics.Metrics) func(http.Handler) ht
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if err := recover(); err != nil {
-					// Log the panic with stack trace
+					stack := debug.Stack()
+
+					// Write directly to stderr FIRST so the trace is never lost: the
+					// async logger drops on buffer overflow, and a panic under load is
+					// exactly when the buffer is full and the trace matters most.
+					fmt.Fprintf(os.Stderr, "PANIC RECOVERED: %v\n%s\n", err, stack)
+
+					// Also emit via the structured logger for normal log pipelines.
 					log.Error("PANIC RECOVERED: %v", err)
-					log.Error("Stack trace:\n%s", string(debug.Stack()))
+					log.Error("Stack trace:\n%s", string(stack))
 
 					// Count the recovered panic
 					m.IncPanic()

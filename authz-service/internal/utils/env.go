@@ -4,6 +4,7 @@
 package utils
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 )
@@ -22,54 +23,58 @@ func GetString(key, defaultVal string) string {
 }
 
 // GetInt reads an integer environment variable with a default fallback value.
-// Returns the parsed integer if the environment variable is set and valid,
-// otherwise returns the default value.
-//
-// Invalid integers (non-numeric strings) are treated as unset and return the default.
+// An unset (empty) variable returns the default with no error; a variable that is
+// SET but unparseable returns an error so the misconfiguration fails startup
+// rather than being silently ignored.
 //
 // Example:
 //
-//	timeout := utils.GetInt("TIMEOUT", 30)  // Returns 30 if TIMEOUT not set or invalid
-func GetInt(key string, defaultVal int) int {
-	if val := os.Getenv(key); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			return i
-		}
+//	timeout, err := utils.GetInt("TIMEOUT", 30)  // 30 if unset; error if set to junk
+func GetInt(key string, defaultVal int) (int, error) {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal, nil
 	}
-	return defaultVal
+	i, err := strconv.Atoi(val)
+	if err != nil {
+		return defaultVal, fmt.Errorf("invalid %s=%q: want an integer", key, val)
+	}
+	return i, nil
 }
 
 // GetUint32 reads a uint32 environment variable with a default fallback value.
-// Returns the parsed uint32 if the environment variable is set and valid,
-// otherwise returns the default value.
-//
-// Invalid integers (including negative values, overflow, non-numeric strings)
-// are treated as unset and return the default. Parsing into uint32 directly
-// avoids an unchecked int->uint32 narrowing conversion at the call site.
-func GetUint32(key string, defaultVal uint32) uint32 {
-	if val := os.Getenv(key); val != "" {
-		if i, err := strconv.ParseUint(val, 10, 32); err == nil {
-			return uint32(i)
-		}
+// An unset variable returns the default with no error; a variable that is SET but
+// invalid (negative, overflow, non-numeric) returns an error so the
+// misconfiguration fails startup. Parsing into uint32 directly avoids an
+// unchecked int->uint32 narrowing conversion at the call site.
+func GetUint32(key string, defaultVal uint32) (uint32, error) {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal, nil
 	}
-	return defaultVal
+	i, err := strconv.ParseUint(val, 10, 32)
+	if err != nil {
+		return defaultVal, fmt.Errorf("invalid %s=%q: want a non-negative integer (uint32)", key, val)
+	}
+	return uint32(i), nil
 }
 
 // GetBool reads a boolean environment variable with a default fallback value.
-// Returns the parsed boolean if the environment variable is set and valid,
-// otherwise returns the default value.
-//
-// Valid boolean strings: "1", "t", "T", "true", "TRUE", "True", "0", "f", "F", "false", "FALSE", "False"
-// Invalid values are treated as unset and return the default.
+// An unset variable returns the default with no error; a variable that is SET but
+// not a valid boolean ("1", "t", "true", "0", "f", "false", … per strconv.ParseBool)
+// returns an error so the misconfiguration fails startup.
 //
 // Example:
 //
-//	debug := utils.GetBool("DEBUG", false)  // Returns false if DEBUG not set or invalid
-func GetBool(key string, defaultVal bool) bool {
-	if val := os.Getenv(key); val != "" {
-		if b, err := strconv.ParseBool(val); err == nil {
-			return b
-		}
+//	debug, err := utils.GetBool("DEBUG", false)  // false if unset; error if set to junk
+func GetBool(key string, defaultVal bool) (bool, error) {
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultVal, nil
 	}
-	return defaultVal
+	b, err := strconv.ParseBool(val)
+	if err != nil {
+		return defaultVal, fmt.Errorf("invalid %s=%q: want a boolean (true/false/1/0)", key, val)
+	}
+	return b, nil
 }

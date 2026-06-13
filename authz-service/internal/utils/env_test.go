@@ -65,6 +65,7 @@ func TestGetInt(t *testing.T) {
 		envVal     string
 		setEnv     bool
 		want       int
+		wantErr    bool
 	}{
 		{
 			name:       "returns default when env var not set",
@@ -82,12 +83,13 @@ func TestGetInt(t *testing.T) {
 			want:       100,
 		},
 		{
-			name:       "returns default when env var is invalid int",
+			name:       "errors when set to an invalid int (no silent default)",
 			key:        "TEST_INT",
 			defaultVal: 42,
 			envVal:     "not-a-number",
 			setEnv:     true,
-			want:       42,
+			want:       42, // returned value on error is the default
+			wantErr:    true,
 		},
 		{
 			name:       "handles negative numbers",
@@ -109,7 +111,10 @@ func TestGetInt(t *testing.T) {
 				_ = os.Setenv(tt.key, tt.envVal)
 			}
 
-			got := GetInt(tt.key, tt.defaultVal)
+			got, err := GetInt(tt.key, tt.defaultVal)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("GetInt() error = %v, wantErr %v", err, tt.wantErr)
+			}
 			if got != tt.want {
 				t.Errorf("GetInt() = %v, want %v", got, tt.want)
 			}
@@ -125,6 +130,7 @@ func TestGetBool(t *testing.T) {
 		envVal     string
 		setEnv     bool
 		want       bool
+		wantErr    bool
 	}{
 		{
 			name:       "returns default when env var not set",
@@ -166,12 +172,13 @@ func TestGetBool(t *testing.T) {
 			want:       false,
 		},
 		{
-			name:       "returns default when env var is invalid",
+			name:       "errors when env var is invalid (no silent default)",
 			key:        "TEST_BOOL",
 			defaultVal: true,
 			envVal:     "not-a-bool",
 			setEnv:     true,
-			want:       true,
+			want:       true, // returned value on error is the default
+			wantErr:    true,
 		},
 	}
 
@@ -185,7 +192,10 @@ func TestGetBool(t *testing.T) {
 				_ = os.Setenv(tt.key, tt.envVal)
 			}
 
-			got := GetBool(tt.key, tt.defaultVal)
+			got, err := GetBool(tt.key, tt.defaultVal)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("GetBool() error = %v, wantErr %v", err, tt.wantErr)
+			}
 			if got != tt.want {
 				t.Errorf("GetBool() = %v, want %v", got, tt.want)
 			}
