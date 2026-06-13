@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.5.1...wasm-plugin-v0.6.0) (2026-06-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **wasm-plugin:** streaming & WebSocket inspection hardening ([#61](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/61))
+
+### Features
+
+* **authz-service:** validate proto descriptor at startup, add JSON inspection endpoint ([#58](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/58)) ([d4a62f8](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/d4a62f85f4c394e19141a92539de5ea1b789181f))
+* **wasm-plugin:** streaming & WebSocket inspection hardening ([#61](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/61)) ([0919859](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/0919859db3a05abb01b1ee5aa2e54e13846ccf02))
+
 ## [0.5.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.5.0...wasm-plugin-v0.5.1) (2026-06-11)
 
 
