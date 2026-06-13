@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.0...authz-service-v4.2.1) (2026-06-13)
+
+
+### Bug Fixes
+
+* **authz-service:** guaranteed panic capture + fail-loud on invalid env config ([#62](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/62)) ([beff68b](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/beff68b339f3095e047d016503e37de95d9513b3))
+
 ## [4.2.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.1.0...authz-service-v4.2.0) (2026-06-11)
 
 
