@@ -152,11 +152,7 @@ impl GrpcAuthzFilter {
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
     /// - `Action::Continue` if authorization is disabled or failed to dispatch
-    pub fn decode_and_authorize_request_parallel(
-        &mut self,
-        message_bytes: &[u8],
-        buffer_offset: usize,
-    ) -> Action {
+    pub fn decode_and_authorize_request_parallel(&mut self, frame: crate::utils::GrpcFrame) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
@@ -164,12 +160,12 @@ impl GrpcAuthzFilter {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
                     message_descriptor.as_ref().clone(),
-                    message_bytes,
+                    frame.payload.as_slice(),
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
-                            "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz (buffer_offset: {})",
-                            self.message_count, buffer_offset
+                            "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz",
+                            self.message_count
                         );
                         return self.authorize_request_message_parallel(&dynamic_msg);
                     }
@@ -292,25 +288,22 @@ impl GrpcAuthzFilter {
     /// # Returns
     /// - `Action::Pause` if authorization was dispatched
     /// - `Action::Continue` if authorization is disabled or failed to dispatch
-    pub fn decode_and_authorize_response_parallel(
-        &mut self,
-        message_bytes: &[u8],
-        buffer_offset: usize,
-    ) -> Action {
+    pub fn decode_and_authorize_response_parallel(&mut self, frame: crate::utils::GrpcFrame) -> Action {
         if !self.authz_enabled {
             return Action::Continue;
         }
 
         debug!(
-            "[grpc_authz_filter] decode_and_authorize_response_parallel: msg #{}, bytes len={}, buffer_offset={}",
-            self.message_count, message_bytes.len(), buffer_offset
+            "[grpc_authz_filter] decode_and_authorize_response_parallel: msg #{}, bytes len={}",
+            self.message_count,
+            frame.payload.len()
         );
 
         if let Some(msg_type) = &self.response_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_response_descriptor(msg_type) {
                 match prost_reflect::DynamicMessage::decode(
                     message_descriptor.as_ref().clone(),
-                    message_bytes,
+                    frame.payload.as_slice(),
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(

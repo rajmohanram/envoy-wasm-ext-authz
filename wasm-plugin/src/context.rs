@@ -447,22 +447,15 @@ impl HttpContext for GrpcAuthzFilter {
                 return action;
             }
 
-            // Read Envoy's current buffer (includes any incomplete data + new data)
-            if body_size > 0 {
-                if let Some(body_bytes) = self.get_http_request_body(0, body_size) {
-                    debug!(
-                        "[grpc_authz_filter] Read {} bytes from Envoy, first 20: {:?}",
-                        body_bytes.len(),
-                        &body_bytes[..body_bytes.len().min(20)]
-                    );
-
-                    // For streaming, replace buffer with Envoy's current data (like response body)
-                    self.request_body.clear();
-                    self.request_body.extend_from_slice(&body_bytes);
-                }
-            }
-
-            return self.process_streaming_request_messages(end_of_stream);
+            // Read this callback's new chunk; the streaming processor appends it
+            // to any retained partial frame (a message split across callbacks
+            // stays intact) before extracting complete frames.
+            let new_chunk = if body_size > 0 {
+                self.get_http_request_body(0, body_size).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return self.process_streaming_request_messages(&new_chunk, end_of_stream);
         }
 
         // For non-streaming requests, body_size IS cumulative - only read new bytes
@@ -624,59 +617,39 @@ impl HttpContext for GrpcAuthzFilter {
             return action;
         }
 
-        // For streaming responses, Envoy gives us each chunk separately (body_size is NOT cumulative)
-        // Read the current buffer contents
-        if let Some(body_bytes) = self.get_http_response_body(0, body_size) {
-            debug!(
-                "[grpc_authz_filter] Read {} bytes from Envoy, first 20: {:?}",
-                body_bytes.len(),
-                &body_bytes[..body_bytes.len().min(20)]
-            );
-            // For streaming, replace the buffer with new data (don't accumulate)
-            self.response_buffer.clear();
-            self.response_buffer.extend_from_slice(&body_bytes);
-        } else {
-            debug!("[grpc_authz_filter] Failed to read response body bytes");
-        }
-
-        // gRPC Frame Format: [1 byte compression flag][4 bytes BE length][N bytes payload]
-        // Phase 1: Parse all complete frames (capped at the per-stream limit,
-        // shrunk to the VM-wide in-flight budget) into messages to authorize,
-        // plus the consumed bytes.
+        // Streaming responses: Envoy hands us each chunk separately. Append the
+        // new chunk to any retained partial frame and extract complete frames;
+        // the consumed prefix is drained inside the helper and a trailing partial
+        // frame (a message split across callbacks) is kept so it is reassembled
+        // and inspected next chunk — never forwarded uninspected.
+        // gRPC frame: [1 byte compression flag][4 bytes BE length][N bytes payload].
+        let new_chunk = self.get_http_response_body(0, body_size).unwrap_or_default();
         let max_parallel = crate::budget::effective_batch(self.max_parallel_authz);
-        let (messages_to_authorize, offset) =
-            crate::utils::parse_grpc_frames(&self.response_buffer, max_parallel);
-        self.message_count += messages_to_authorize.len();
-        if messages_to_authorize.len() >= max_parallel {
-            if max_parallel < self.max_parallel_authz {
-                // The global budget (not the per-stream cap) bounded this batch.
-                crate::metrics::throttled();
-            }
-            debug!(
-                "[grpc_authz_filter] Reached max parallel authz limit ({}), will process in batches",
-                max_parallel
-            );
+        let frames = crate::utils::append_and_drain_frames(
+            &mut self.response_buffer,
+            &new_chunk,
+            max_parallel,
+        );
+        self.message_count += frames.len();
+        if frames.len() >= max_parallel && max_parallel < self.max_parallel_authz {
+            // The global budget (not the per-stream cap) bounded this batch.
+            crate::metrics::throttled();
         }
 
-        // Phase 2: Dispatch authorization for all collected messages in parallel
+        // Dispatch authorization for each complete message in parallel.
         let mut any_paused = false;
-        for (message_bytes, buffer_offset) in messages_to_authorize {
-            // Dispatch to appropriate handler based on method type
+        for frame in frames {
             let action = match &self.grpc_method_type {
                 // All known method types authorize responses the same way.
-                Some(_) => {
-                    self.decode_and_authorize_response_parallel(&message_bytes, buffer_offset)
-                }
+                Some(_) => self.decode_and_authorize_response_parallel(frame),
                 None => Action::Continue,
             };
-
             if matches!(action, Action::Pause) {
                 any_paused = true;
             }
         }
 
-        // Phase 3: If any authz was dispatched, pause and wait for all responses
-        // Check if we have pending response authorizations
+        // If any authz was dispatched, pause until every response verdict lands.
         let has_pending_responses = self
             .pending_authz
             .values()
@@ -691,21 +664,6 @@ impl HttpContext for GrpcAuthzFilter {
                     .count()
             );
             return Action::Pause;
-        }
-
-        debug!(
-            "[grpc_authz_filter] Response buffer: {} bytes, offset processed: {}",
-            self.response_buffer.len(),
-            offset
-        );
-
-        if offset > 0 {
-            self.response_buffer.drain(0..offset);
-            debug!(
-                "[grpc_authz_filter] Drained {} bytes, buffer now: {} bytes",
-                offset,
-                self.response_buffer.len()
-            );
         }
 
         if end_of_stream && self.message_count > 0 {
@@ -841,58 +799,40 @@ impl GrpcAuthzFilter {
     // - We must track offsets and drain processed frames to avoid reprocessing
     //
     // NEW: Parallel authorization - dispatches multiple authz calls before pausing
-    fn process_streaming_request_messages(&mut self, end_of_stream: bool) -> Action {
+    fn process_streaming_request_messages(&mut self, new_chunk: &[u8], end_of_stream: bool) -> Action {
         let stream_type = match &self.grpc_method_type {
             Some(GrpcMethodType::ClientStreaming) => "Client streaming",
             Some(GrpcMethodType::BidirectionalStreaming) => "Bidirectional streaming",
             _ => "Streaming",
         };
 
-        // Phase 1: Parse all complete gRPC frames (capped at the per-stream
-        // limit, shrunk to the VM-wide in-flight budget) into messages, plus
-        // the consumed bytes.
+        // Append the new chunk to any retained partial frame and extract complete
+        // frames (capped at the per-stream limit, shrunk to the VM-wide in-flight
+        // budget). The consumed prefix is drained inside the helper; a trailing
+        // partial frame (a message split across callbacks) is kept so it is
+        // reassembled and inspected next chunk — never forwarded uninspected.
         let max_parallel = crate::budget::effective_batch(self.max_parallel_authz);
-        let (messages_to_authorize, offset) =
-            crate::utils::parse_grpc_frames(&self.request_body, max_parallel);
-        self.message_count += messages_to_authorize.len();
-        if messages_to_authorize.len() >= max_parallel {
-            if max_parallel < self.max_parallel_authz {
-                // The global budget (not the per-stream cap) bounded this batch.
-                crate::metrics::throttled();
-            }
-            debug!(
-                "[grpc_authz_filter] Reached max parallel authz limit ({}) for requests, will process in batches",
-                max_parallel
-            );
+        let frames =
+            crate::utils::append_and_drain_frames(&mut self.request_body, new_chunk, max_parallel);
+        self.message_count += frames.len();
+        if frames.len() >= max_parallel && max_parallel < self.max_parallel_authz {
+            // The global budget (not the per-stream cap) bounded this batch.
+            crate::metrics::throttled();
         }
 
-        // Phase 2: Dispatch authorization for all collected messages in parallel
+        // Dispatch authorization for each complete message in parallel.
         let mut any_paused = false;
-        for (message_bytes, buffer_offset) in messages_to_authorize {
-            // Authorize this message based on stream type
+        for frame in frames {
             let action = match &self.grpc_method_type {
-                Some(GrpcMethodType::ClientStreaming) => {
-                    self.decode_and_authorize_request_parallel(&message_bytes, buffer_offset)
-                }
-                Some(GrpcMethodType::BidirectionalStreaming) => {
-                    self.decode_and_authorize_request_parallel(&message_bytes, buffer_offset)
+                Some(GrpcMethodType::ClientStreaming)
+                | Some(GrpcMethodType::BidirectionalStreaming) => {
+                    self.decode_and_authorize_request_parallel(frame)
                 }
                 _ => Action::Continue,
             };
-
             if matches!(action, Action::Pause) {
                 any_paused = true;
             }
-        }
-
-        // Remove processed messages from buffer (ALWAYS drain what we processed)
-        if offset > 0 {
-            self.request_body.drain(0..offset);
-            debug!(
-                "[grpc_authz_filter] Drained {} bytes from request buffer, remaining: {}",
-                offset,
-                self.request_body.len()
-            );
         }
 
         // If stream ended and buffer has remaining incomplete data, handle it

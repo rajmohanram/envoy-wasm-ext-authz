@@ -708,6 +708,42 @@ pub fn parse_grpc_frames(buf: &[u8], max: usize) -> (Vec<(Vec<u8>, usize)>, usiz
     (messages, offset)
 }
 
+/// One complete gRPC frame extracted from a streaming buffer: the message
+/// payload (the bytes after the 5-byte header) and whether the frame's
+/// compression flag (header byte 0) is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcFrame {
+    pub payload: Vec<u8>,
+    pub compressed: bool,
+}
+
+/// Append `new_bytes` to the persistent streaming buffer `buf`, extract up to
+/// `max` complete gRPC frames, and **retain any trailing partial frame** in
+/// `buf` for the next body callback.
+///
+/// This is the streaming counterpart to [`parse_grpc_frames`]; its defining
+/// property is partial-frame retention. A gRPC message whose bytes span two
+/// Envoy body callbacks must stay intact: re-reading each callback from offset 0
+/// (clear-and-replace) desyncs the framing on a split message, after which the
+/// remainder of the stream is mis-parsed and forwarded **uninspected** — an
+/// authorization bypass. Here the consumed prefix is drained and the trailing
+/// partial frame is kept, so the next chunk is appended and the split message is
+/// reassembled before it is authorized.
+pub fn append_and_drain_frames(buf: &mut Vec<u8>, new_bytes: &[u8], max: usize) -> Vec<GrpcFrame> {
+    buf.extend_from_slice(new_bytes);
+    let (raw, consumed) = parse_grpc_frames(buf, max);
+    let frames = raw
+        .into_iter()
+        .map(|(payload, frame_start)| GrpcFrame {
+            // Header byte 0 is the gRPC compression flag (1 = compressed).
+            compressed: buf[frame_start] != 0,
+            payload,
+        })
+        .collect();
+    buf.drain(0..consumed);
+    frames
+}
+
 #[cfg(test)]
 mod json_oracle_tests {
     //! P4 byte-identity lock: the streaming serializer
@@ -1000,6 +1036,68 @@ mod grpc_frame_tests {
         let (msgs, consumed) = parse_grpc_frames(&buf, 3);
         assert_eq!(msgs.len(), 3); // capped
         assert_eq!(consumed, 3 * frame(0, b"x").len()); // only 3 frames consumed
+    }
+
+    // ---- append_and_drain_frames: partial-frame retention (the #1 fix) ----
+
+    #[test]
+    fn append_and_drain_reassembles_a_frame_split_across_callbacks() {
+        // The bug this guards: a single message split across two body callbacks
+        // must NOT desync the parser (which would forward the rest uninspected).
+        let mut buf = Vec::new();
+        let payload = b"a-protobuf-message-larger-than-one-chunk".as_slice();
+        let whole = frame(0, payload);
+        let split = whole.len() / 2;
+
+        let got = append_and_drain_frames(&mut buf, &whole[..split], 16);
+        assert!(got.is_empty(), "incomplete frame yields no message yet");
+        assert!(!buf.is_empty(), "the partial frame is retained for the next chunk");
+
+        let got = append_and_drain_frames(&mut buf, &whole[split..], 16);
+        assert_eq!(got.len(), 1, "frame reassembled once the tail arrives");
+        assert_eq!(got[0].payload, payload);
+        assert!(!got[0].compressed);
+        assert!(buf.is_empty(), "fully consumed, nothing retained");
+    }
+
+    #[test]
+    fn append_and_drain_extracts_complete_frames_and_keeps_a_trailing_partial() {
+        let mut buf = Vec::new();
+        let f1 = frame(0, b"one");
+        let f2 = frame(0, b"two");
+        let f3 = frame(1, b"third-compressed"); // compression flag set
+
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&f1);
+        chunk.extend_from_slice(&f2);
+        chunk.extend_from_slice(&f3[..3]); // f3 only partially present
+
+        let got = append_and_drain_frames(&mut buf, &chunk, 16);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].payload, b"one");
+        assert_eq!(got[1].payload, b"two");
+
+        // f3 completes on the next chunk; its compression flag surfaces.
+        let got = append_and_drain_frames(&mut buf, &f3[3..], 16);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].compressed, "compression flag carried through");
+        assert_eq!(got[0].payload, b"third-compressed");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn append_and_drain_honors_the_batch_cap_and_buffers_the_remainder() {
+        let mut buf = Vec::new();
+        let mut chunk = Vec::new();
+        for p in [b"a".as_slice(), b"b", b"c"] {
+            chunk.extend_from_slice(&frame(0, p));
+        }
+        let got = append_and_drain_frames(&mut buf, &chunk, 2);
+        assert_eq!(got.len(), 2, "capped at max per callback");
+
+        let got = append_and_drain_frames(&mut buf, &[], 2);
+        assert_eq!(got.len(), 1, "the third frame comes out on the next callback");
+        assert_eq!(got[0].payload, b"c");
     }
 }
 
