@@ -569,6 +569,10 @@ impl HttpContext for GrpcAuthzFilter {
             return self.authorize_non_grpc_response();
         }
 
+        // Returning Continue forwards these response headers (`:status`)
+        // downstream, committing the response. From here a denial cannot emit a
+        // local reply — it must reset the stream (see respond_once).
+        self.response_started = true;
         Action::Continue
     }
 

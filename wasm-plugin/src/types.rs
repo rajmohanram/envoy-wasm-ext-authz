@@ -267,6 +267,14 @@ pub struct GrpcAuthzFilter {
     /// so the first wins and the rest are suppressed. Per-stream; never reset.
     pub responded: bool,
 
+    /// True once the upstream response headers have been forwarded downstream
+    /// (we returned `Continue` from `on_http_response_headers`). After that a
+    /// fresh local reply is invalid — the `:status` is already committed — so a
+    /// denial must instead **reset** the stream. Covers any denial in the
+    /// response phase, including a bidi request-message denial that lands after
+    /// the server has begun responding.
+    pub response_started: bool,
+
     // Envoy cluster configuration
     pub ext_authz_cluster: String,
 
@@ -398,6 +406,7 @@ impl GrpcAuthzFilter {
             deny_on_uninspectable: true,
             descriptor_load_failed: false,
             responded: false,
+            response_started: false,
             ext_authz_cluster: String::new(),
             cached_request_descriptor: None,
             cached_response_descriptor: None,

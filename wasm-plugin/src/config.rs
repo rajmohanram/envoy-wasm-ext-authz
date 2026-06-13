@@ -466,6 +466,8 @@ impl RootContext for GrpcAuthzRoot {
             descriptor_load_failed: self.descriptor_load_failed,
             // No terminal local response sent yet for this stream.
             responded: false,
+            // Response headers not yet forwarded downstream.
+            response_started: false,
             // Envoy cluster configuration
             ext_authz_cluster: self.ext_authz_cluster.clone(),
             // Performance optimization caches

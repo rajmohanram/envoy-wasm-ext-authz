@@ -541,6 +541,18 @@ impl GrpcAuthzFilter {
         if !self.begin_response() {
             return;
         }
+        // Once the response headers (`:status`) are committed downstream, a fresh
+        // local reply is no longer valid. Terminating the denied response with a
+        // trailers-only `200` (or `403`) there would either be dropped — leaving
+        // the paused stream to hang — or reset by the host non-deterministically.
+        // Reset the stream ourselves instead: the client sees a clean stream
+        // error and the denied message is never forwarded. (Request-phase denials
+        // run before any response headers, so they still emit the proper
+        // grpc-status / 403 local reply below.)
+        if self.response_started {
+            self.reset_http_response();
+            return;
+        }
         self.send_http_response(status, headers, body);
     }
 
