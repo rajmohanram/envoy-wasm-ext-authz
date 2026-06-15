@@ -22,7 +22,9 @@
 //!   wasm_authz_uninspectable_{frame_incomplete,decode_failed,descriptor_unavailable,
 //!                             unknown_codec,decompress_failed}_total
 //!                                                    why a message was uninspectable
-//!   wasm_authz_latency_ms (histogram)                per-message authz round-trip
+//!   wasm_authz_latency_ms (histogram)                per-message authz round-trip (Authz+WAF+network)
+//!   wasm_authz_transcode_grpc_us (histogram)         gRPC decompress+decode+JSON, WASM-introduced
+//!   wasm_authz_frame_decode_websocket_us (histogram) WS frame parse+unmask+reassemble, WASM-introduced
 //!   wasm_authz_inflight (gauge)                      in-flight authz calls (per worker)
 //!   wasm_authz_throttled_total                       batches shrunk by the global in-flight budget
 //!   wasm_authz_mode_fail_close (gauge)              1 when operating fail-closed, else 0
@@ -79,6 +81,12 @@ struct Ids {
     // Per-reason breakdown of `uninspectable_denied`; order = `UninspectableReason`.
     uninspectable_reason: [u32; 5],
     latency_ms: u32,
+    // WASM-introduced latency, isolated from the authz round-trip (latency_ms):
+    // gRPC proto→JSON transcode (decompress+decode+serialize) and WebSocket frame
+    // decode (parse+unmask+reassemble). REST/Others forward the body raw, so they
+    // have no transcode step and no series here.
+    transcode_grpc_us: u32,
+    frame_decode_websocket_us: u32,
     // Only read via `inflight()`, which host-side unit tests compile out.
     #[cfg_attr(test, allow(dead_code))]
     inflight: u32,
@@ -141,6 +149,8 @@ fn ids() -> Ids {
                 counter("wasm_authz_uninspectable_decompress_failed_total"),
             ],
             latency_ms: histogram("wasm_authz_latency_ms"),
+            transcode_grpc_us: histogram("wasm_authz_transcode_grpc_us"),
+            frame_decode_websocket_us: histogram("wasm_authz_frame_decode_websocket_us"),
             inflight: gauge("wasm_authz_inflight"),
             throttled: counter("wasm_authz_throttled_total"),
             mode_fail_close: gauge("wasm_authz_mode_fail_close"),
@@ -196,6 +206,29 @@ pub fn latency_ms(ms: u64) {
     let id = ids().latency_ms;
     if id != UNSET {
         let _ = hostcalls::record_metric(id, ms);
+    }
+}
+
+/// Record the WASM gRPC transcode latency for one message, in microseconds:
+/// decompress (if gzip) + protobuf decode + JSON serialize. This is the WASM-
+/// introduced cost *before* the authz call is dispatched, so it isolates the
+/// plugin's own work from `latency_ms` (the Authz+WAF+network round-trip).
+#[inline]
+pub fn transcode_grpc_us(us: u64) {
+    let id = ids().transcode_grpc_us;
+    if id != UNSET {
+        let _ = hostcalls::record_metric(id, us);
+    }
+}
+
+/// Record the WASM WebSocket frame-decode latency for one inspected batch, in
+/// microseconds: RFC 6455 frame parse + unmask + reassembly. The WS analogue of
+/// `transcode_grpc_us` (WS forwards a raw payload, so there is no transcode).
+#[inline]
+pub fn frame_decode_websocket_us(us: u64) {
+    let id = ids().frame_decode_websocket_us;
+    if id != UNSET {
+        let _ = hostcalls::record_metric(id, us);
     }
 }
 

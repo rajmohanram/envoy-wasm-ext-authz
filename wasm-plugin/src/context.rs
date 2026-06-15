@@ -945,6 +945,16 @@ impl GrpcAuthzFilter {
             .as_millis() as u64
     }
 
+    /// Get current time in microseconds. Used to measure the sub-millisecond
+    /// WASM-introduced work (gRPC transcode, WebSocket frame decode) — a
+    /// millisecond clock would round most of those to 0.
+    pub fn get_current_time_micros(&self) -> u64 {
+        let time = self.get_current_time();
+        time.duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64
+    }
+
     /// Handle parallel authorization response callback
     ///
     /// This is called for each authorization response when using parallel mode.

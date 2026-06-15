@@ -756,6 +756,120 @@
       ]
     },
     {
+      "id": 12,
+      "type": "timeseries",
+      "title": "WASM-introduced latency (per message)",
+      "description": "Plugin-only work, isolated from the authz round-trip above. transcode_grpc = gRPC decompress+decode+JSON serialize; frame_decode_ws = WebSocket parse+unmask+reassemble. REST/Others forward the body raw, so they have no transcode step. Total per-message authz latency ~= this + the round-trip above. Note: in microseconds.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "µs",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "lineWidth": 2
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(wasm_authz_transcode_grpc_us_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "gRPC transcode p50",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(wasm_authz_transcode_grpc_us_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "gRPC transcode p95",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(wasm_authz_transcode_grpc_us_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "gRPC transcode p99",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(wasm_authz_frame_decode_websocket_us_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "WS frame decode p50",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(wasm_authz_frame_decode_websocket_us_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "WS frame decode p95",
+          "range": true,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(wasm_authz_frame_decode_websocket_us_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "WS frame decode p99",
+          "range": true,
+          "refId": "F"
+        }
+      ]
+    },
+    {
       "id": 10,
       "type": "timeseries",
       "title": "Backpressure & inspection failures (/s)",
@@ -768,7 +882,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 28
+        "y": 36
       },
       "fieldConfig": {
         "defaults": {
@@ -849,7 +963,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 36
+        "y": 44
       },
       "fieldConfig": {
         "defaults": {

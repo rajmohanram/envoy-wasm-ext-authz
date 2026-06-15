@@ -211,10 +211,14 @@ impl GrpcAuthzFilter {
         // validation. The borrow is scoped to just the parse call: the parser
         // returns fully-owned frames (payloads are copied/unmasked into Vecs),
         // so no whole-buffer clone is needed to satisfy the borrow checker.
+        let frame_decode_start_us = self.get_current_time_micros();
         let parse_result = {
             let buffer = self.ws_buffer(is_request);
             parse_websocket_frames_with_config(buffer, config)
         };
+        // WASM-introduced WebSocket frame-decode latency: parse + unmask +
+        // reassembly. Recorded below only once we have complete frames to inspect.
+        let frame_decode_us = self.get_current_time_micros() - frame_decode_start_us;
         let (frames, bytes_consumed) = match parse_result {
             Ok(result) => result,
             Err(e) => {
@@ -233,6 +237,7 @@ impl GrpcAuthzFilter {
             );
             return Action::Continue;
         }
+        crate::metrics::frame_decode_websocket_us(frame_decode_us);
 
         debug!(
             "[grpc_authz_filter] [WebSocket] Parsed {} frames ({} bytes consumed)",

@@ -39,9 +39,12 @@ impl GrpcAuthzFilter {
     /// # Phase 2 Optimization
     ///
     /// Reuses `json_buffer` to minimize allocations.
-    pub fn call_authz(&mut self, message: &DynamicMessage) -> Action {
+    pub fn call_authz(&mut self, message: &DynamicMessage, transcode_start_us: u64) -> Action {
         // Phase 2 optimization: Reuse json_buffer for message conversion
         dynamic_message_to_json_string(message, &mut self.json_buffer);
+        // WASM-introduced transcode latency (decompress+decode+serialize), timed
+        // from before decode in the caller to here — before the authz dispatch.
+        crate::metrics::transcode_grpc_us(self.get_current_time_micros() - transcode_start_us);
 
         // Move the JSON out of self to satisfy the borrow checker (dispatch takes
         // &mut self), then restore it afterwards. P5: dispatch sends these bytes
