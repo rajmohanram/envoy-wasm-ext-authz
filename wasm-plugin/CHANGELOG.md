@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.6.0...wasm-plugin-v0.7.0) (2026-06-15)
+
+
+### Features
+
+* **wasm-plugin:** WASM-introduced latency metrics (gRPC transcode, WS frame decode) ([#68](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/68)) ([e396491](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/e396491a85c5335fc6c2b64a2086e70b8280f780))
+
 ## [0.6.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.5.1...wasm-plugin-v0.6.0) (2026-06-13)
 
 
