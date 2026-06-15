@@ -160,6 +160,7 @@ impl GrpcAuthzFilter {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(payload, compressed, false) {
             Ok(b) => b,
             Err(reason) => return self.deny_uninspectable(reason),
@@ -167,7 +168,7 @@ impl GrpcAuthzFilter {
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
                 match DynamicMessage::decode(message_descriptor.as_ref().clone(), bytes.as_ref()) {
-                    Ok(dynamic_msg) => return self.call_authz(&dynamic_msg),
+                    Ok(dynamic_msg) => return self.call_authz(&dynamic_msg, transcode_start_us),
                     Err(e) => {
                         debug!("[grpc_authz_filter] Failed to decode request: {}", e);
                         return self.deny_uninspectable(DenyReason::DecodeFailed);
@@ -188,6 +189,7 @@ impl GrpcAuthzFilter {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(payload, compressed, false) {
             Ok(b) => b,
             // Defensive pass-through path (no resolved method); mirror its
@@ -197,7 +199,7 @@ impl GrpcAuthzFilter {
         if let (Some(pool), Some(msg_type)) = (&self.descriptor_pool, &self.request_message_type) {
             if let Some(descriptor) = pool.get_message_by_name(msg_type) {
                 if let Ok(dynamic_msg) = DynamicMessage::decode(descriptor, bytes.as_ref()) {
-                    return self.call_authz(&dynamic_msg);
+                    return self.call_authz(&dynamic_msg, transcode_start_us);
                 }
             }
         }
@@ -230,6 +232,7 @@ impl GrpcAuthzFilter {
         if !self.authz_enabled {
             return Action::Continue;
         }
+        let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, false) {
             Ok(b) => b,
             Err(reason) => return self.deny_uninspectable(reason),
@@ -245,7 +248,8 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz",
                             self.message_count
                         );
-                        return self.authorize_request_message_parallel(&dynamic_msg);
+                        return self
+                            .authorize_request_message_parallel(&dynamic_msg, transcode_start_us);
                     }
                     Err(e) => {
                         debug!(
@@ -282,12 +286,16 @@ impl GrpcAuthzFilter {
     fn authorize_request_message_parallel(
         &mut self,
         message: &prost_reflect::DynamicMessage,
+        transcode_start_us: u64,
     ) -> Action {
         use crate::types::AuthzContext;
         use crate::utils::dynamic_message_to_json_string;
 
         // Phase 2 optimization: Reuse json_buffer for message conversion
         dynamic_message_to_json_string(message, &mut self.json_buffer);
+        // WASM-introduced transcode latency (decompress+decode+serialize), timed
+        // from before decode in the caller to here — before the authz dispatch.
+        crate::metrics::transcode_grpc_us(self.get_current_time_micros() - transcode_start_us);
 
         let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
 
@@ -380,6 +388,7 @@ impl GrpcAuthzFilter {
             frame.payload.len()
         );
 
+        let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, true) {
             Ok(b) => b,
             Err(reason) => return self.deny_uninspectable(reason),
@@ -396,7 +405,8 @@ impl GrpcAuthzFilter {
                             self.message_count
                         );
                         // Dispatch parallel authorization
-                        return self.authorize_response_message_parallel(&dynamic_msg);
+                        return self
+                            .authorize_response_message_parallel(&dynamic_msg, transcode_start_us);
                     }
                     Err(e) => {
                         debug!(
@@ -433,12 +443,16 @@ impl GrpcAuthzFilter {
     fn authorize_response_message_parallel(
         &mut self,
         message: &prost_reflect::DynamicMessage,
+        transcode_start_us: u64,
     ) -> Action {
         use crate::types::AuthzContext;
         use crate::utils::{dynamic_message_to_json_string, mask_json_for_logging};
 
         // Phase 2 optimization: Reuse json_buffer for message conversion
         dynamic_message_to_json_string(message, &mut self.json_buffer);
+        // WASM-introduced transcode latency (decompress+decode+serialize), timed
+        // from before decode in the caller to here — before the authz dispatch.
+        crate::metrics::transcode_grpc_us(self.get_current_time_micros() - transcode_start_us);
 
         // PII Protection: Mask sensitive data in debug logs
         debug!(
