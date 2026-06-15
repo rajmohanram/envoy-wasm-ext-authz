@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.2](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.1...authz-service-v4.2.2) (2026-06-15)
+
+
+### Bug Fixes
+
+* **authz-service:** bound WAF conn pool to concurrency + hard-disable H2 ([#66](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/66)) ([8ea9b0a](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/8ea9b0aeb57e3bab4ee25275986c767c47548a58))
+
 ## [4.2.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.0...authz-service-v4.2.1) (2026-06-13)
 
 
