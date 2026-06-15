@@ -102,7 +102,7 @@ func NewClient(cfg Config, log *logger.Logger) *Client {
 
 	c := &Client{
 		httpClient: &http.Client{
-			Transport: createTransport(cfg.SkipVerify, cfg.Timeout),
+			Transport: createTransport(cfg.SkipVerify, cfg.Timeout, cfg.MaxConcurrency),
 			Timeout:   cfg.Timeout,
 		},
 		baseURL: baseURL,
@@ -159,7 +159,7 @@ func newBreaker(cfg BreakerConfig, log *logger.Logger) *gobreaker.CircuitBreaker
 // to a single WAF host: large idle-connection pool, bounded dial/handshake
 // timeouts (so a slow/unreachable WAF cannot pin connections), and TLS session
 // resumption to avoid full handshakes on reconnect.
-func createTransport(skipVerify bool, timeout time.Duration) *http.Transport {
+func createTransport(skipVerify bool, timeout time.Duration, maxConcurrency int64) *http.Transport {
 	dialTimeout := 3 * time.Second
 	if timeout > 0 && timeout < dialTimeout {
 		dialTimeout = timeout
@@ -172,12 +172,23 @@ func createTransport(skipVerify bool, timeout time.Duration) *http.Transport {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		// Large idle pools maximize connection reuse to the single WAF host.
-		MaxIdleConns:          512,
-		MaxIdleConnsPerHost:   256,
+		MaxIdleConns:        512,
+		MaxIdleConnsPerHost: 256,
+		// Defense-in-depth: cap total connections per host to the in-flight
+		// concurrency limit so the pool can never exceed what the semaphore
+		// admits (they stay coupled). 0 (unbounded concurrency) leaves this 0
+		// (unbounded), preserving existing behavior. Since in-flight calls are
+		// already bounded by the semaphore and each uses one connection, this
+		// never throttles — it only bounds a runaway if the semaphore is removed.
+		MaxConnsPerHost:       int(maxConcurrency),
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   dialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: timeout,
+		// Hard-disable HTTP/2: this leg is HTTP/1.1 always. A non-nil empty map
+		// guarantees the transport never negotiates h2 via ALPN, regardless of
+		// future changes to DialContext/TLSClientConfig/ForceAttemptHTTP2.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: skipVerify, //nolint:gosec // gated by WAF_TLS_SKIP_VERIFY (dev only)
 			MinVersion:         tls.VersionTLS12,
