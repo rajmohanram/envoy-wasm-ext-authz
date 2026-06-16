@@ -46,6 +46,10 @@ const (
 	WAFCircuitOpen = "circuit_open"
 )
 
+// Fixed label tuples for the pre-resolved hot-path metric handles (A1).
+type drpKey struct{ decision, proto, reason string }
+type dpKey struct{ decision, proto string }
+
 // Metrics holds the Prometheus collectors and their private registry.
 type Metrics struct {
 	reg            *prometheus.Registry
@@ -56,6 +60,16 @@ type Metrics struct {
 	wafResults     *prometheus.CounterVec
 	wafDuration    *prometheus.HistogramVec
 	wafTimeouts    prometheus.Counter
+
+	// A1: per-request metric handles resolved once in New() and read-only after,
+	// so the hot path does a lock-free map read + atomic Inc/Observe instead of a
+	// CounterVec/HistogramVec RWMutex + label hash on every call. Any label combo
+	// missing from the maps falls back to the Vec, so correctness never depends on
+	// the pre-resolution being exhaustive.
+	requestsByKey  map[drpKey]prometheus.Counter
+	durationByKey  map[dpKey]prometheus.Observer
+	wafResultByKey map[string]prometheus.Counter
+	wafDurByKey    map[string]prometheus.Observer
 }
 
 // New creates the metric set on a private registry (no global state), including
@@ -101,7 +115,39 @@ func New() *Metrics {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
+	m.buildHotHandles()
 	return m
+}
+
+// buildHotHandles pre-resolves the per-request metric children for every label
+// combination, once, so the hot path is a lock-free map read (A1). Pre-creating
+// the series also pre-warms them (no missing-series gaps in dashboards/alerts).
+func (m *Metrics) buildHotHandles() {
+	decisions := []string{"allow", "deny"}
+	protos := []string{"grpc", "websocket", "json", "other"}
+	// Mirrors metricReason's output set in the handlers package.
+	reasons := []string{
+		"allow_all", "waf_disabled", "waf_circuit_open", "waf_overloaded",
+		"waf_unavailable", "waf_allow", "waf_deny", "allow", "deny",
+	}
+	results := []string{WAFAllow, WAFDeny, WAFError, WAFShed, WAFCircuitOpen}
+
+	m.requestsByKey = make(map[drpKey]prometheus.Counter, len(decisions)*len(protos)*len(reasons))
+	m.durationByKey = make(map[dpKey]prometheus.Observer, len(decisions)*len(protos))
+	for _, d := range decisions {
+		for _, p := range protos {
+			m.durationByKey[dpKey{d, p}] = m.duration.WithLabelValues(d, p)
+			for _, rs := range reasons {
+				m.requestsByKey[drpKey{d, p, rs}] = m.requests.WithLabelValues(d, p, rs)
+			}
+		}
+	}
+	m.wafResultByKey = make(map[string]prometheus.Counter, len(results))
+	m.wafDurByKey = make(map[string]prometheus.Observer, len(results))
+	for _, r := range results {
+		m.wafResultByKey[r] = m.wafResults.WithLabelValues(r)
+		m.wafDurByKey[r] = m.wafDuration.WithLabelValues(r)
+	}
 }
 
 // SetOperationState publishes the service's fail-open/fail-closed posture as a
@@ -125,13 +171,25 @@ func (m *Metrics) RecordDecision(allowed bool, proto, reason string, d time.Dura
 	if allowed {
 		decision = "allow"
 	}
-	m.requests.WithLabelValues(decision, proto, reason).Inc()
-	m.duration.WithLabelValues(decision, proto).Observe(d.Seconds())
+	if c := m.requestsByKey[drpKey{decision, proto, reason}]; c != nil {
+		c.Inc()
+	} else {
+		m.requests.WithLabelValues(decision, proto, reason).Inc()
+	}
+	if o := m.durationByKey[dpKey{decision, proto}]; o != nil {
+		o.Observe(d.Seconds())
+	} else {
+		m.duration.WithLabelValues(decision, proto).Observe(d.Seconds())
+	}
 }
 
 // IncWAFResult counts a WAF outcome (one of the WAF* constants).
 func (m *Metrics) IncWAFResult(result string) {
-	m.wafResults.WithLabelValues(result).Inc()
+	if c := m.wafResultByKey[result]; c != nil {
+		c.Inc()
+	} else {
+		m.wafResults.WithLabelValues(result).Inc()
+	}
 }
 
 // IncWAFTimeout counts a WAF call that failed because it timed out. This is a
@@ -144,7 +202,11 @@ func (m *Metrics) IncWAFTimeout() {
 // ObserveWAFLatency records the latency of a WAF call that actually reached the
 // WAF (allow/deny/error) — not shed/circuit_open, which never call out.
 func (m *Metrics) ObserveWAFLatency(result string, d time.Duration) {
-	m.wafDuration.WithLabelValues(result).Observe(d.Seconds())
+	if o := m.wafDurByKey[result]; o != nil {
+		o.Observe(d.Seconds())
+	} else {
+		m.wafDuration.WithLabelValues(result).Observe(d.Seconds())
+	}
 }
 
 // IncPanic counts a recovered handler panic.

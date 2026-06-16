@@ -259,6 +259,30 @@ func (h *AuthzHandler) logHeaders(r *http.Request) {
 // json.NewEncoder(w).Encode(...) (compact JSON + trailing newline).
 var responseCache = buildResponseCache()
 
+// commonWAFStatuses are the WAF HTTP status codes pre-built on the hot path —
+// both the pre-marshaled response cache and the decision-reason intern table.
+var commonWAFStatuses = []int{200, 204, 301, 302, 400, 401, 403, 404, 429, 500, 502, 503}
+
+// wafDecisionReasons pre-formats "WAF decision: N" for the common status codes so
+// the hot path reuses an interned string instead of fmt.Sprintf-allocating one
+// per WAF call (A2). Uncommon codes fall back to fmt.Sprintf.
+var wafDecisionReasons = func() map[int]string {
+	m := make(map[int]string, len(commonWAFStatuses))
+	for _, code := range commonWAFStatuses {
+		m[code] = fmt.Sprintf("WAF decision: %d", code)
+	}
+	return m
+}()
+
+// wafDecisionReason returns the interned "WAF decision: N" reason for common WAF
+// statuses, allocating only for uncommon ones.
+func wafDecisionReason(status int) string {
+	if s, ok := wafDecisionReasons[status]; ok {
+		return s
+	}
+	return fmt.Sprintf("WAF decision: %d", status)
+}
+
 func buildResponseCache() map[string][]byte {
 	responses := []types.AuthzResponse{
 		{Allowed: true, Reason: "Allow-all mode (fail_open=true)"},
@@ -272,7 +296,7 @@ func buildResponseCache() map[string][]byte {
 	}
 	// Pre-cache common WAF status decisions (e.g. "WAF decision: 200"), which
 	// are the hot responses when a WAF is enabled.
-	for _, code := range []int{200, 204, 301, 302, 400, 401, 403, 404, 429, 500, 502, 503} {
+	for _, code := range commonWAFStatuses {
 		responses = append(responses, types.AuthzResponse{
 			Allowed: waf.IsAllowed(code),
 			Reason:  fmt.Sprintf("WAF decision: %d", code),
@@ -317,7 +341,9 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 	// sees the full proxy path.
 	h.appendClientIPToXFF(r)
 
-	h.logger.Debug("Forwarding request to WAF: %s %s", r.Method, r.URL.Path)
+	if h.logger.IsDebugEnabled() {
+		h.logger.Debug("Forwarding request to WAF: %s %s", r.Method, r.URL.Path)
+	}
 
 	start := time.Now()
 	status, err := h.wafClient.Decide(r)
@@ -342,7 +368,9 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 		// The verdict follows the fail-open/closed posture; only the reason text
 		// distinguishes why the WAF was not consulted. Logged at Debug to avoid
 		// flooding under a WAF outage (breaker state changes are logged once).
-		h.logger.Debug("WAF call did not complete: %v", err)
+		if h.logger.IsDebugEnabled() {
+			h.logger.Debug("WAF call did not complete: %v", err)
+		}
 		return h.failOpen, wafFallbackReason(h.failOpen, err)
 	}
 
@@ -354,8 +382,10 @@ func (h *AuthzHandler) callWAF(r *http.Request) (bool, string) {
 	h.metrics.IncWAFResult(result)
 	h.metrics.ObserveWAFLatency(result, elapsed)
 
-	h.logger.Debug("WAF decision: status=%d allowed=%t", status, allowed)
-	return allowed, fmt.Sprintf("WAF decision: %d", status)
+	if h.logger.IsDebugEnabled() {
+		h.logger.Debug("WAF decision: status=%d allowed=%t", status, allowed)
+	}
+	return allowed, wafDecisionReason(status)
 }
 
 // wafFallbackReason builds the decision reason when the WAF could not return a
@@ -392,7 +422,9 @@ func (h *AuthzHandler) appendClientIPToXFF(r *http.Request) {
 		r.Header.Set("X-Forwarded-For", clientIP)
 	}
 
-	h.logger.Debug("Updated X-Forwarded-For: %s", r.Header.Get("X-Forwarded-For"))
+	if h.logger.IsDebugEnabled() {
+		h.logger.Debug("Updated X-Forwarded-For: %s", r.Header.Get("X-Forwarded-For"))
+	}
 }
 
 // sendJSONResponse is a shared utility for sending JSON responses
