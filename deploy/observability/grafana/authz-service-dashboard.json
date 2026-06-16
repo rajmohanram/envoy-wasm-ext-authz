@@ -394,7 +394,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (decision, reason) (rate(authz_requests_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum by (decision, reason) (rate(authz_requests_total{instance=~\"$instance\"}[$__rate_interval])) and sum by (decision, reason) (increase(authz_requests_total{instance=~\"$instance\"}[$__range])) > 0",
           "legendFormat": "{{decision}} / {{reason}}"
         }
       ]
