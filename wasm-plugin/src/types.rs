@@ -237,6 +237,13 @@ pub struct GrpcAuthzFilter {
     pub response_message_type: Option<String>,
     pub grpc_method_type: Option<GrpcMethodType>,
     pub grpc_service_path: Option<String>,
+    /// Set once at the request header phase when a gRPC stream is forwarded
+    /// UNINSPECTED (header-phase descriptor miss under `deny_on_uninspectable=false`).
+    /// Short-circuits the request/response body and trailer handlers to
+    /// `Action::Continue` so the bypassed stream is never re-routed into the
+    /// REST authz path (its `grpc_method_type` is `None`, which those handlers
+    /// otherwise treat as non-gRPC traffic).
+    pub grpc_forward_uninspected: bool,
 
     // ===== AUTHORIZATION TRACKING (UNIFIED SYSTEM) =====
     pub authz_enabled: bool,
@@ -420,6 +427,7 @@ impl GrpcAuthzFilter {
             response_message_type: None,
             grpc_method_type: None,
             grpc_service_path: None,
+            grpc_forward_uninspected: false,
             authz_enabled: true,
             pending_authz: HashMap::new(),
             request_verdicts: BatchVerdicts::default(),

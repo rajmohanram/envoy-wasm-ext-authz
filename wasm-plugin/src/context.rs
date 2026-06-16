@@ -336,8 +336,20 @@ impl HttpContext for GrpcAuthzFilter {
                         false
                     };
 
-                    // Fail-closed mode: Reject if service/method not found in descriptor
+                    // Service/method not in descriptor. In fail-closed mode the
+                    // policy depends on deny_on_uninspectable: forward the stream
+                    // UNINSPECTED (descriptor doesn't cover this method — let the
+                    // backend decide) when false, else deny Unimplemented(12).
                     if !self.fail_open && !service_method_exists {
+                        if !self.deny_on_uninspectable {
+                            // Bypass the whole stream: with no resolved method the
+                            // body/response handlers would otherwise treat it as
+                            // non-gRPC REST and dispatch a (mis-)inspection.
+                            self.grpc_forward_uninspected = true;
+                            return self.forward_uninspected(
+                                &crate::authz::DenyReason::DescriptorUnavailable,
+                            );
+                        }
                         error!("[grpc_authz_filter] DENY: Service/method not found in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
                         self.send_grpc_status(
                             "12",
@@ -362,8 +374,20 @@ impl HttpContext for GrpcAuthzFilter {
                             None => false,
                         };
 
-                    // Fail-closed mode: Reject if HTTP annotation is missing
+                    // Method resolved but has no google.api.http annotation (no REST
+                    // mapping for the WAF). Same policy as the descriptor miss above:
+                    // forward the stream uninspected under deny_on_uninspectable=false,
+                    // else deny Unimplemented(12).
                     if !self.fail_open && !http_annotation_found {
+                        if !self.deny_on_uninspectable {
+                            // Bypass the whole stream. Unlike the descriptor miss,
+                            // grpc_method_type IS set here, so the body/trailer
+                            // handlers would otherwise inspect it — the
+                            // grpc_forward_uninspected guards short-circuit them.
+                            self.grpc_forward_uninspected = true;
+                            return self
+                                .forward_uninspected(&crate::authz::DenyReason::AnnotationMissing);
+                        }
                         error!("[grpc_authz_filter] DENY: HTTP annotation missing in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
                         self.send_grpc_status(
                             "12",
@@ -388,6 +412,11 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_request_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        // Stream forwarded uninspected at the header phase (descriptor miss under
+        // deny_on_uninspectable=false): never inspect its body.
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         // Handle WebSocket frames after upgrade (frame-level authorization)
         if self.is_websocket_connection {
             // Read only genuinely-new bytes and append to the frame buffer. While
@@ -581,6 +610,11 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
+        // Stream forwarded uninspected at the header phase: do not inspect the
+        // response either.
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         // Reset response state for new HTTP response
         self.response_buffer.clear();
         self.response_stream_consumed = 0;
@@ -617,6 +651,11 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        // Stream forwarded uninspected at the header phase: never inspect its
+        // response body either.
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         debug!(
             "[grpc_authz_filter] on_http_response_body: body_size={}, eos={}",
             body_size, end_of_stream
@@ -756,6 +795,12 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_response_trailers(&mut self, _num_trailers: usize) -> Action {
+        // Stream forwarded uninspected at the header phase: never inspect trailers.
+        // (For the annotation-missing case grpc_method_type IS set, so the
+        // is_none() skip below would not catch it.)
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         // Skip processing for non-gRPC traffic (grpc_method_type is only set for gRPC requests)
         if self.grpc_method_type.is_none() {
             debug!("[grpc_authz_filter] Non-gRPC response trailers - skipping");
