@@ -508,6 +508,8 @@ impl RootContext for GrpcAuthzRoot {
             // P3: per-stream gRPC authz header template (built lazily per direction)
             authz_headers_request: None,
             authz_headers_response: None,
+            ws_authz_headers_request: None,
+            ws_authz_headers_response: None,
             // WebSocket tracking
             websocket_frame_count: 0,
             is_websocket_connection: false,

@@ -335,6 +335,40 @@ fn dynamic_message_to_json_internal(msg: &DynamicMessage, depth: usize) -> serde
 // compare this output against the original build-Value-then-`to_string` path.
 // ============================================================================
 
+thread_local! {
+    /// Per-message-type cache of fields in the WAF-required alphabetical name
+    /// order. That order is a pure function of the message *type*, so this turns
+    /// the per-message `fields().collect() + sort` (run once per nesting level,
+    /// at 5000 RPS) into a single HashMap lookup + `Rc` refcount bump. Bounded by
+    /// the number of distinct message types in the descriptor pool.
+    // Keyed by the type's fully-qualified proto name (unique within the pool).
+    // `full_name()` returns a borrowed &str, so lookups allocate nothing; only
+    // the one-time insert per type allocates the key.
+    static FIELD_ORDER: std::cell::RefCell<
+        std::collections::HashMap<String, std::rc::Rc<[prost_reflect::FieldDescriptor]>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Fields of `desc` in alphabetical name order (the WAF byte-contract order),
+/// computed once per type and cached. The single-threaded proxy-wasm VM makes a
+/// `thread_local` an allocation-free VM-global; `Rc` avoids cloning the list.
+fn sorted_fields(
+    desc: &prost_reflect::MessageDescriptor,
+) -> std::rc::Rc<[prost_reflect::FieldDescriptor]> {
+    FIELD_ORDER.with(|cache| {
+        if let Some(order) = cache.borrow().get(desc.full_name()) {
+            return order.clone();
+        }
+        let mut fields: Vec<prost_reflect::FieldDescriptor> = desc.fields().collect();
+        fields.sort_by(|a, b| a.name().cmp(b.name()));
+        let order: std::rc::Rc<[prost_reflect::FieldDescriptor]> = fields.into();
+        cache
+            .borrow_mut()
+            .insert(desc.full_name().to_string(), order.clone());
+        order
+    })
+}
+
 /// Serializes a message as a JSON object (or the string `"max_depth_exceeded"`
 /// once the recursion cap is hit), matching `dynamic_message_to_json_internal`.
 struct MsgSer<'a> {
@@ -353,10 +387,12 @@ impl serde::Serialize for MsgSer<'_> {
         // `BTreeMap` that emits object keys ALPHABETICALLY SORTED. The WAF has
         // always received sorted keys, so we must sort here too. Field-definition
         // order would change the bytes the WAF inspects.
-        let mut fields: Vec<_> = self.msg.descriptor().fields().collect();
-        fields.sort_by(|a, b| a.name().cmp(b.name()));
+        // Field order (alphabetical by name) is a pure function of the message
+        // *type*, so it is memoized per descriptor (W1) instead of being
+        // re-collected and re-sorted on every message and every nested value.
+        let fields = sorted_fields(&self.msg.descriptor());
         let mut map = s.serialize_map(None)?;
-        for field in &fields {
+        for field in fields.iter() {
             let value = self.msg.get_field(field);
             map.serialize_entry(
                 field.name(),
