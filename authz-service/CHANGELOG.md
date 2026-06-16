@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.3](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.2...authz-service-v4.2.3) (2026-06-16)
+
+
+### Performance
+
+* **authz-service:** cut per-request allocs + metric lock contention ([#71](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/71)) ([be9bc26](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/be9bc26b4534ca4cfe28cb62efbc31e12005f94e))
+
 ## [4.2.2](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.1...authz-service-v4.2.2) (2026-06-15)
 
 
