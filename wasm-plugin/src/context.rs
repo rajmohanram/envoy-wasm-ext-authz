@@ -217,6 +217,9 @@ impl HttpContext for GrpcAuthzFilter {
         self.request_stream_consumed = 0;
         // P3: invalidate the cached request-direction authz header template.
         self.authz_headers_request = None;
+        // W2: invalidate the per-connection WebSocket authz header templates.
+        self.ws_authz_headers_request = None;
+        self.ws_authz_headers_response = None;
 
         // Capture all request headers for forwarding to authz service
         self.request_headers.clear();
@@ -953,6 +956,17 @@ impl GrpcAuthzFilter {
         time.duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64
+    }
+
+    /// One wall-clock reading as (micros, millis) since epoch — a single
+    /// `get_current_time` hostcall for the paths that need both the transcode
+    /// metric (µs) and the dispatch timestamp (ms), instead of two (W3).
+    pub fn get_current_time_us_ms(&self) -> (u64, u64) {
+        let d = self
+            .get_current_time()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        (d.as_micros() as u64, d.as_millis() as u64)
     }
 
     /// Handle parallel authorization response callback

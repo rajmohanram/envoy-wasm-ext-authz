@@ -384,17 +384,17 @@ impl GrpcAuthzFilter {
 
         let direction = direction_str(is_request);
         let content_type = content_type_for_opcode(frame.opcode);
-        let path = self
-            .cached_http_path
-            .clone()
-            .unwrap_or_else(|| "/ws/".to_string());
 
-        // Build authorization headers
-        self.build_websocket_authz_headers(&path, content_type, direction, frame.opcode.as_str());
-
-        // Convert to &str references for dispatch_http_call
-        let authz_headers: Vec<(&str, &str)> = self
-            .authz_header_storage
+        // W2: build the per-direction template once, patch only the two
+        // opcode-derived slots this frame, then borrow it for dispatch.
+        self.patch_ws_frame_headers(is_request, content_type, frame.opcode.as_str());
+        let template = if is_request {
+            self.ws_authz_headers_request.as_ref()
+        } else {
+            self.ws_authz_headers_response.as_ref()
+        }
+        .expect("ws authz template built by patch_ws_frame_headers");
+        let authz_headers: Vec<(&str, &str)> = template
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
@@ -431,57 +431,62 @@ impl GrpcAuthzFilter {
         }
     }
 
-    /// Build authorization request headers for WebSocket frame
-    ///
-    /// # Headers Built
-    ///
-    /// - `:method`, `:path`, `:authority` - HTTP/2 pseudo-headers
-    /// - `content-type` - Based on opcode (text vs binary)
-    /// - `accept` - `*/*` to accept any response format
-    /// - `x-authz-direction` - "request" or "response"
-    /// - `x-authz-traffic-type` - "websocket"
-    /// - `x-websocket-opcode` - Frame type ("text", "binary", etc.)
-    /// - `x-waf-inspection` - "true" to enable WAF inspection
-    fn build_websocket_authz_headers(
-        &mut self,
-        path: &str,
-        content_type: &str,
-        direction: &str,
-        opcode_str: &str,
-    ) {
-        self.authz_header_storage.clear();
+    /// Build the per-direction WebSocket authz header template once per connection
+    /// (W2). Every header is connection-constant except content-type and
+    /// x-websocket-opcode (left empty here, filled per frame by
+    /// `patch_ws_frame_headers`). Uses the shared `websocket_authz_header_set` so
+    /// the bytes sent to the WAF stay byte-identical to the old per-frame build.
+    fn ensure_websocket_authz_template(&mut self, is_request: bool) {
+        let exists = if is_request {
+            self.ws_authz_headers_request.is_some()
+        } else {
+            self.ws_authz_headers_response.is_some()
+        };
+        if exists {
+            return;
+        }
 
-        // Extract original client's :authority header
-        let original_authority = self
+        let direction = direction_str(is_request);
+        let path = self
+            .cached_http_path
+            .clone()
+            .unwrap_or_else(|| "/ws/".to_string());
+        // Original client's :authority (not the cluster name).
+        let authority = self
             .request_headers
             .iter()
             .find(|(name, _)| name == ":authority")
             .map(|(_, value)| value.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
-        // HTTP/2 pseudo-headers
-        self.authz_header_storage
-            .push((":method".to_string(), "POST".to_string()));
-        self.authz_header_storage
-            .push((":path".to_string(), path.to_string()));
-        self.authz_header_storage
-            .push((":authority".to_string(), original_authority)); // Use client's original :authority (not cluster name)
+        // content-type / x-websocket-opcode start empty; patched per frame.
+        let template = websocket_authz_header_set(&authority, &path, "", direction, "");
+        if is_request {
+            self.ws_authz_headers_request = Some(template);
+        } else {
+            self.ws_authz_headers_response = Some(template);
+        }
+    }
 
-        // Standard headers
-        self.authz_header_storage
-            .push(("content-type".to_string(), content_type.to_string()));
-        self.authz_header_storage
-            .push(("accept".to_string(), "*/*".to_string()));
-
-        // Authorization metadata
-        self.authz_header_storage
-            .push(("x-authz-direction".to_string(), direction.to_string()));
-        self.authz_header_storage
-            .push(("x-authz-traffic-type".to_string(), "websocket".to_string()));
-        self.authz_header_storage
-            .push(("x-websocket-opcode".to_string(), opcode_str.to_string()));
-        self.authz_header_storage
-            .push(("x-waf-inspection".to_string(), "true".to_string()));
+    /// Per-frame work (W2): ensure the template exists, then overwrite only the
+    /// two opcode-derived slots in place (reusing their String allocations).
+    fn patch_ws_frame_headers(&mut self, is_request: bool, content_type: &str, opcode_str: &str) {
+        self.ensure_websocket_authz_template(is_request);
+        let template = if is_request {
+            self.ws_authz_headers_request.as_mut()
+        } else {
+            self.ws_authz_headers_response.as_mut()
+        }
+        .expect("ws authz template ensured above");
+        for (key, value) in template.iter_mut() {
+            if key == "content-type" {
+                value.clear();
+                value.push_str(content_type);
+            } else if key == "x-websocket-opcode" {
+                value.clear();
+                value.push_str(opcode_str);
+            }
+        }
     }
 
     /// Track pending frame authorization in the appropriate HashMap
@@ -687,6 +692,30 @@ impl GrpcAuthzFilter {
 // Helper Functions
 // ============================================================================
 
+/// The fixed WebSocket authz header set, in the exact order the WAF has always
+/// received it (locked by `websocket_frame_subrequest_is_metadata_only`). Shared
+/// by the template builder so every frame's subrequest is byte-identical to the
+/// old per-frame construction.
+fn websocket_authz_header_set(
+    authority: &str,
+    path: &str,
+    content_type: &str,
+    direction: &str,
+    opcode_str: &str,
+) -> Vec<(String, String)> {
+    vec![
+        (":method".to_string(), "POST".to_string()),
+        (":path".to_string(), path.to_string()),
+        (":authority".to_string(), authority.to_string()),
+        ("content-type".to_string(), content_type.to_string()),
+        ("accept".to_string(), "*/*".to_string()),
+        ("x-authz-direction".to_string(), direction.to_string()),
+        ("x-authz-traffic-type".to_string(), "websocket".to_string()),
+        ("x-websocket-opcode".to_string(), opcode_str.to_string()),
+        ("x-waf-inspection".to_string(), "true".to_string()),
+    ]
+}
+
 /// Get direction string for logging and headers
 ///
 /// # Arguments
@@ -849,9 +878,12 @@ mod ws_subrequest_tests {
             ("cookie".to_string(), "session=abc".to_string()),
         ];
 
-        f.build_websocket_authz_headers("/ws/chat", "text/plain; charset=utf-8", "request", "text");
+        f.cached_http_path = Some("/ws/chat".to_string());
+        // W2 path: build the per-direction template once, then patch the two
+        // opcode-derived slots for a text frame — exactly what dispatch does.
+        f.patch_ws_frame_headers(true, "text/plain; charset=utf-8", "text");
 
-        let produced: Vec<(String, String)> = f.authz_header_storage.clone();
+        let produced: Vec<(String, String)> = f.ws_authz_headers_request.clone().unwrap();
         let expected: Vec<(String, String)> = vec![
             (":method", "POST"),
             (":path", "/ws/chat"),

@@ -295,7 +295,8 @@ impl GrpcAuthzFilter {
         dynamic_message_to_json_string(message, &mut self.json_buffer);
         // WASM-introduced transcode latency (decompress+decode+serialize), timed
         // from before decode in the caller to here — before the authz dispatch.
-        crate::metrics::transcode_grpc_us(self.get_current_time_micros() - transcode_start_us);
+        let (now_us, now_ms) = self.get_current_time_us_ms();
+        crate::metrics::transcode_grpc_us(now_us - transcode_start_us);
 
         let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
 
@@ -319,7 +320,7 @@ impl GrpcAuthzFilter {
                 // Single HashMap insert replaces complex multi-field tracking
                 let ctx = AuthzContext::GrpcRequest {
                     message_index: current_message_index,
-                    dispatch_time_ms: self.get_current_time_millis(),
+                    dispatch_time_ms: now_ms,
                 };
 
                 self.track_authz_call(call_id, ctx);
@@ -452,7 +453,8 @@ impl GrpcAuthzFilter {
         dynamic_message_to_json_string(message, &mut self.json_buffer);
         // WASM-introduced transcode latency (decompress+decode+serialize), timed
         // from before decode in the caller to here — before the authz dispatch.
-        crate::metrics::transcode_grpc_us(self.get_current_time_micros() - transcode_start_us);
+        let (now_us, now_ms) = self.get_current_time_us_ms();
+        crate::metrics::transcode_grpc_us(now_us - transcode_start_us);
 
         // PII Protection: Mask sensitive data in debug logs
         debug!(
@@ -484,7 +486,7 @@ impl GrpcAuthzFilter {
                 // Track this pending authorization with unified context
                 let ctx = AuthzContext::GrpcResponse {
                     message_index: current_message_index,
-                    dispatch_time_ms: self.get_current_time_millis(),
+                    dispatch_time_ms: now_ms,
                 };
 
                 self.track_authz_call(call_id, ctx);

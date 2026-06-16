@@ -327,6 +327,11 @@ pub struct GrpcAuthzFilter {
     // REST (single-call) and WebSocket (per-frame opcode varies) paths do not.
     pub authz_headers_request: Option<Vec<(String, String)>>,
     pub authz_headers_response: Option<Vec<(String, String)>>,
+    /// W2: per-direction WebSocket authz header templates. Connection-constant
+    /// headers are built once; only content-type + x-websocket-opcode are patched
+    /// per frame, replacing the ~9 String allocs/frame the old path did.
+    pub ws_authz_headers_request: Option<Vec<(String, String)>>,
+    pub ws_authz_headers_response: Option<Vec<(String, String)>>,
 
     // ===== WEBSOCKET TRACKING =====
     /// Counter for total WebSocket frames processed
@@ -439,6 +444,8 @@ impl GrpcAuthzFilter {
             authz_header_storage: Vec::new(),
             authz_headers_request: None,
             authz_headers_response: None,
+            ws_authz_headers_request: None,
+            ws_authz_headers_response: None,
             websocket_frame_count: 0,
             is_websocket_connection: false,
             is_websocket_closing: false,
