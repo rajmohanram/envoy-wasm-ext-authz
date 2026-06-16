@@ -606,7 +606,19 @@ impl HttpContext for GrpcAuthzFilter {
             return action;
         }
 
-        Action::Continue
+        // Non-streaming gRPC, not yet end-of-stream: BUFFER the body
+        // (StopIterationAndBuffer) so the COMPLETE message is available to inspect
+        // at EOS. Returning Continue here would forward each chunk and drain Envoy's
+        // buffer, so `body_size` would no longer be cumulative and a multi-chunk
+        // message (e.g. a large unary request) would arrive at EOS truncated —
+        // wrongly flagged FrameIncomplete. Buffering also keeps the body from
+        // reaching the backend before the WAF verdict. When authz is disabled there
+        // is nothing to inspect, so forward without buffering.
+        if self.authz_enabled {
+            Action::Pause
+        } else {
+            Action::Continue
+        }
     }
 
     fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
