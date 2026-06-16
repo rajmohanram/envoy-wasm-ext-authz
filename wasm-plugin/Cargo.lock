@@ -77,7 +77,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "grpc_authz_filter"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64",
  "flate2",

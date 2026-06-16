@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.7.0...wasm-plugin-v0.7.1) (2026-06-16)
+
+
+### Performance
+
+* **wasm-plugin:** cut hot-path allocs — field-order memo, WS header template, single time read ([#70](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/70)) ([7e0fc07](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/7e0fc073802839796353ee3eeaf93c030e574adf))
+
 ## [0.7.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.6.0...wasm-plugin-v0.7.0) (2026-06-15)
 
 
