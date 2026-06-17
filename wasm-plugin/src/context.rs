@@ -348,12 +348,14 @@ impl HttpContext for GrpcAuthzFilter {
                             self.grpc_forward_uninspected = true;
                             return self.forward_uninspected(
                                 &crate::authz::DenyReason::DescriptorUnavailable,
+                                false,
                             );
                         }
                         return self.deny_uninspected(
                             &crate::authz::DenyReason::DescriptorUnavailable,
                             "12",
                             "Not implemented: Service or method not found in descriptor",
+                            false,
                         );
                     }
 
@@ -384,13 +386,16 @@ impl HttpContext for GrpcAuthzFilter {
                             // handlers would otherwise inspect it — the
                             // grpc_forward_uninspected guards short-circuit them.
                             self.grpc_forward_uninspected = true;
-                            return self
-                                .forward_uninspected(&crate::authz::DenyReason::AnnotationMissing);
+                            return self.forward_uninspected(
+                                &crate::authz::DenyReason::AnnotationMissing,
+                                false,
+                            );
                         }
                         return self.deny_uninspected(
                             &crate::authz::DenyReason::AnnotationMissing,
                             "12",
                             "Not implemented: HTTP annotation missing in descriptor",
+                            false,
                         );
                     }
 
@@ -583,7 +588,7 @@ impl HttpContext for GrpcAuthzFilter {
             // whose declared length exceeds the bytes received is truncated/malformed
             // and cannot be faithfully inspected — fail-safe (deny_uninspectable).
             let action = match crate::utils::grpc_frame_payload_range(&body, 0) {
-                None => self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete),
+                None => self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete, false),
                 Some((payload_start, frame_end)) => {
                     let message_bytes = &body[payload_start..frame_end];
                     // Frame header byte 0 is the gRPC compression flag.
@@ -768,7 +773,7 @@ impl HttpContext for GrpcAuthzFilter {
                     if body.len() < GRPC_MIN_FRAME_SIZE {
                         Action::Continue // no message (empty / trailers-only)
                     } else {
-                        self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete)
+                        self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete, true)
                     }
                 }
                 None => Action::Pause, // keep buffering until the frame completes
@@ -1157,8 +1162,10 @@ impl GrpcAuthzFilter {
                         // reason. `reason` here is the WAF verdict (e.g. "WAF decision: 403").
                         let id = self.grpc_identity();
                         warn!(
-                            "[grpc_authz_filter] AUTHZ_DENY: denying gRPC message ({}) reason={}",
-                            id, reason
+                            "[grpc_authz_filter] AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
+                            crate::authz::dir_tag(is_response_authz),
+                            id,
+                            reason
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(proto);

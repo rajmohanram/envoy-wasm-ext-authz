@@ -52,11 +52,15 @@ pub(crate) enum DenyReason {
     /// annotation, so there is no REST mapping to present to the WAF. Raised at
     /// the request header phase (see `context.rs`), not during body decode.
     AnnotationMissing,
+    /// A WebSocket frame could not be parsed / failed RFC 6455 validation
+    /// (malformed frame, masking violation, orphan continuation) so its payload
+    /// could not be inspected.
+    WebSocketFrameInvalid,
 }
 
 impl DenyReason {
     /// Human-readable detail for the log line and the client grpc-message.
-    fn label(&self) -> std::borrow::Cow<'static, str> {
+    pub(crate) fn label(&self) -> std::borrow::Cow<'static, str> {
         use std::borrow::Cow;
         match self {
             DenyReason::FrameIncomplete => Cow::Borrowed("frame incomplete"),
@@ -69,11 +73,12 @@ impl DenyReason {
             }
             DenyReason::DecompressFailed(why) => Cow::Owned(format!("decompression failed: {why}")),
             DenyReason::AnnotationMissing => Cow::Borrowed("HTTP annotation missing"),
+            DenyReason::WebSocketFrameInvalid => Cow::Borrowed("websocket frame invalid"),
         }
     }
 
     /// The metric bucket for this reason.
-    fn metric(&self) -> crate::metrics::UninspectableReason {
+    pub(crate) fn metric(&self) -> crate::metrics::UninspectableReason {
         use crate::metrics::UninspectableReason as R;
         match self {
             DenyReason::FrameIncomplete => R::FrameIncomplete,
@@ -82,7 +87,18 @@ impl DenyReason {
             DenyReason::UnknownCodec(_) => R::UnknownCodec,
             DenyReason::DecompressFailed(_) => R::DecompressFailed,
             DenyReason::AnnotationMissing => R::AnnotationMissing,
+            DenyReason::WebSocketFrameInvalid => R::WebSocketFrameInvalid,
         }
+    }
+}
+
+/// Direction tag for the `AUTHZ_DENY(...)` / `AUTHZ_BYPASS(...)` log prefix, so a
+/// single grep shows whether a denial/bypass was on the request or response leg.
+pub(crate) fn dir_tag(is_response: bool) -> &'static str {
+    if is_response {
+        "Response"
+    } else {
+        "Request"
     }
 }
 
@@ -662,9 +678,10 @@ impl GrpcAuthzFilter {
     /// identity + the reason, and counts it in the per-reason `uninspectable_allowed`
     /// metric. The caller is responsible for ensuring the rest of the stream is
     /// also forwarded uninspected.
-    pub(crate) fn forward_uninspected(&self, reason: &DenyReason) -> Action {
+    pub(crate) fn forward_uninspected(&self, reason: &DenyReason, is_response: bool) -> Action {
         warn!(
-            "[grpc_authz_filter] AUTHZ_BYPASS: forwarding uninspectable gRPC message without authz inspection ({}) reason={}",
+            "[grpc_authz_filter] AUTHZ_BYPASS({}): forwarding uninspectable gRPC message without authz inspection ({}) reason={}",
+            dir_tag(is_response),
             self.grpc_identity(),
             reason.label().to_uppercase()
         );
@@ -684,9 +701,11 @@ impl GrpcAuthzFilter {
         reason: &DenyReason,
         grpc_status: &str,
         grpc_message: &str,
+        is_response: bool,
     ) -> Action {
         error!(
-            "[grpc_authz_filter] AUTHZ_DENY: denying uninspectable gRPC message fail-closed ({}) reason={}",
+            "[grpc_authz_filter] AUTHZ_DENY({}): denying uninspectable gRPC message fail-closed ({}) reason={}",
+            dir_tag(is_response),
             self.grpc_identity(),
             reason.label().to_uppercase()
         );
@@ -713,20 +732,20 @@ impl GrpcAuthzFilter {
     ///
     /// The `reason` drives the per-reason metric breakdown and an actionable
     /// client-facing grpc-message on the deny path.
-    pub(crate) fn deny_uninspectable(&mut self, reason: DenyReason) -> Action {
+    pub(crate) fn deny_uninspectable(&mut self, reason: DenyReason, is_response: bool) -> Action {
         // Global fail-open: allow everything through (sampled), as before.
         if self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] Allowing uninspectable message ({}) — deny_on_uninspectable={}, fail_open={}",
-                reason.label(), self.deny_on_uninspectable, self.fail_open
+                "[grpc_authz_filter] Allowing uninspectable {} message ({}) — deny_on_uninspectable={}, fail_open={}",
+                dir_tag(is_response), reason.label(), self.deny_on_uninspectable, self.fail_open
             );
             return Action::Continue;
         }
         // deny_on_uninspectable=false: forward EVERY uninspectable reason to the
         // upstream uninspected (a deliberate WAF bypass) rather than drop traffic.
         if !self.deny_on_uninspectable {
-            return self.forward_uninspected(&reason);
+            return self.forward_uninspected(&reason, is_response);
         }
         // Actionable deny: name the specific reason (codec/decode/descriptor/…) so
         // the client learns what to change. gRPC-compliant trailers-only status (7).
@@ -734,7 +753,7 @@ impl GrpcAuthzFilter {
             "Permission denied: message could not be inspected ({})",
             reason.label()
         );
-        self.deny_uninspected(&reason, "7", &message)
+        self.deny_uninspected(&reason, "7", &message, is_response)
     }
 
     /// Enforce the authz request-size limit on a raw (non-JSON) body before it is
@@ -1036,6 +1055,10 @@ mod uninspectable_policy_tests {
         assert!(matches!(
             bucket(&DenyReason::AnnotationMissing),
             R::AnnotationMissing
+        ));
+        assert!(matches!(
+            bucket(&DenyReason::WebSocketFrameInvalid),
+            R::WebSocketFrameInvalid
         ));
     }
 }

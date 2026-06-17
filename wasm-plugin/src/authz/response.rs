@@ -119,14 +119,15 @@ impl GrpcAuthzFilter {
                         if self.grpc_method_type.is_some() {
                             let id = self.grpc_identity();
                             warn!(
-                                "[grpc_authz_filter] AUTHZ_DENY: denying gRPC message ({}) reason={}",
-                                id, reason
+                                "[grpc_authz_filter] AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
+                                crate::authz::dir_tag(is_response),
+                                id,
+                                reason
                             );
                         } else {
-                            let direction = if is_response { "response" } else { "request" };
                             warn!(
-                                "[grpc_authz_filter] AUTHZ_DENY: denying {} ({}) reason={}",
-                                direction,
+                                "[grpc_authz_filter] AUTHZ_DENY({}): denying ({}) reason={}",
+                                crate::authz::dir_tag(is_response),
                                 self.authz_subject(),
                                 reason
                             );
