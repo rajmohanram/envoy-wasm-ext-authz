@@ -454,6 +454,7 @@ impl RootContext for GrpcAuthzRoot {
             response_message_type: self.response_message_type.clone(),
             grpc_method_type: None,
             grpc_service_path: None,
+            grpc_forward_uninspected: false,
             authz_enabled: self.authz_enabled,
             // Unified authorization tracking for all types
             pending_authz: HashMap::new(),

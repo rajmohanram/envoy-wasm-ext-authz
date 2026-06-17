@@ -160,7 +160,7 @@ pub fn auto_detect_message_types(
 // - /packageName.ServiceName/MethodName (with package)
 // - /ServiceName/MethodName (without package, returns empty string for package)
 // Security: Validates and sanitizes path components
-fn parse_grpc_path(path: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn parse_grpc_path(path: &str) -> Option<(&str, &str, &str)> {
     // Security: Validate path length
     if path.is_empty() || path.len() > MAX_PATH_LENGTH {
         return None;

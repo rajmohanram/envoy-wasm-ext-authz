@@ -20,8 +20,14 @@
 //!   wasm_authz_dispatch_failed_total                 WAF/authz unreachable
 //!   wasm_authz_uninspectable_denied_total            denied (could not inspect) by policy
 //!   wasm_authz_uninspectable_{frame_incomplete,decode_failed,descriptor_unavailable,
-//!                             unknown_codec,decompress_failed}_total
+//!                             unknown_codec,decompress_failed,annotation_missing,
+//!                             websocket_frame_invalid}_total
 //!                                                    why a message was uninspectable
+//!   wasm_authz_uninspectable_allowed_total           forwarded uninspected (deny_on_uninspectable=false)
+//!   wasm_authz_uninspectable_allowed_{frame_incomplete,decode_failed,descriptor_unavailable,
+//!                             unknown_codec,decompress_failed,annotation_missing,
+//!                             websocket_frame_invalid}_total
+//!                                                    which reason was forwarded uninspected (WAF bypass)
 //!   wasm_authz_latency_ms (histogram)                per-message authz round-trip (Authz+WAF+network)
 //!   wasm_authz_transcode_grpc_us (histogram)         gRPC decompress+decode+JSON, WASM-introduced
 //!   wasm_authz_frame_decode_websocket_us (histogram) WS frame parse+unmask+reassemble, WASM-introduced
@@ -65,6 +71,13 @@ pub enum UninspectableReason {
     DescriptorUnavailable = 2,
     UnknownCodec = 3,
     DecompressFailed = 4,
+    /// Method resolved in the descriptor but carries no `google.api.http`
+    /// annotation, so there is no REST mapping to present to the WAF.
+    AnnotationMissing = 5,
+    /// A WebSocket frame could not be parsed / failed RFC 6455 validation
+    /// (malformed frame, masking violation, orphan continuation), so its payload
+    /// could not be inspected.
+    WebSocketFrameInvalid = 6,
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +92,12 @@ struct Ids {
     dispatch_failed: u32,
     uninspectable_denied: u32,
     // Per-reason breakdown of `uninspectable_denied`; order = `UninspectableReason`.
-    uninspectable_reason: [u32; 5],
+    uninspectable_reason: [u32; 7],
+    // Messages forwarded UNINSPECTED under deny_on_uninspectable=false (a deliberate
+    // WAF bypass). Total + per-reason breakdown; order = `UninspectableReason`. Every
+    // uninspectable reason is forwardable under the flag, so any slot may increment.
+    uninspectable_allowed: u32,
+    uninspectable_allowed_reason: [u32; 7],
     latency_ms: u32,
     // WASM-introduced latency, isolated from the authz round-trip (latency_ms):
     // gRPC proto→JSON transcode (decompress+decode+serialize) and WebSocket frame
@@ -147,6 +165,19 @@ fn ids() -> Ids {
                 counter("wasm_authz_uninspectable_descriptor_unavailable_total"),
                 counter("wasm_authz_uninspectable_unknown_codec_total"),
                 counter("wasm_authz_uninspectable_decompress_failed_total"),
+                counter("wasm_authz_uninspectable_annotation_missing_total"),
+                counter("wasm_authz_uninspectable_websocket_frame_invalid_total"),
+            ],
+            uninspectable_allowed: counter("wasm_authz_uninspectable_allowed_total"),
+            // Order matches `UninspectableReason as usize`.
+            uninspectable_allowed_reason: [
+                counter("wasm_authz_uninspectable_allowed_frame_incomplete_total"),
+                counter("wasm_authz_uninspectable_allowed_decode_failed_total"),
+                counter("wasm_authz_uninspectable_allowed_descriptor_unavailable_total"),
+                counter("wasm_authz_uninspectable_allowed_unknown_codec_total"),
+                counter("wasm_authz_uninspectable_allowed_decompress_failed_total"),
+                counter("wasm_authz_uninspectable_allowed_annotation_missing_total"),
+                counter("wasm_authz_uninspectable_allowed_websocket_frame_invalid_total"),
             ],
             latency_ms: histogram("wasm_authz_latency_ms"),
             transcode_grpc_us: histogram("wasm_authz_transcode_grpc_us"),
@@ -198,6 +229,17 @@ pub fn uninspectable_denied(reason: UninspectableReason) {
     let ids = ids();
     inc(ids.uninspectable_denied);
     inc(ids.uninspectable_reason[reason as usize]);
+}
+
+/// A message could not be inspected but was forwarded UNINSPECTED to the backend
+/// under `deny_on_uninspectable=false` — a deliberate WAF bypass. Increments the
+/// umbrella counter plus the per-reason series so dashboards/alerts can track
+/// bypass volume by reason without parsing logs.
+#[inline]
+pub fn uninspectable_allowed(reason: UninspectableReason) {
+    let ids = ids();
+    inc(ids.uninspectable_allowed);
+    inc(ids.uninspectable_allowed_reason[reason as usize]);
 }
 
 /// Record one message's authz round-trip latency (dispatch → verdict), in ms.

@@ -336,14 +336,27 @@ impl HttpContext for GrpcAuthzFilter {
                         false
                     };
 
-                    // Fail-closed mode: Reject if service/method not found in descriptor
+                    // Service/method not in descriptor. In fail-closed mode the
+                    // policy depends on deny_on_uninspectable: forward the stream
+                    // UNINSPECTED (descriptor doesn't cover this method — let the
+                    // backend decide) when false, else deny Unimplemented(12).
                     if !self.fail_open && !service_method_exists {
-                        error!("[grpc_authz_filter] DENY: Service/method not found in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                        self.send_grpc_status(
+                        if !self.deny_on_uninspectable {
+                            // Bypass the whole stream: with no resolved method the
+                            // body/response handlers would otherwise treat it as
+                            // non-gRPC REST and dispatch a (mis-)inspection.
+                            self.grpc_forward_uninspected = true;
+                            return self.forward_uninspected(
+                                &crate::authz::DenyReason::DescriptorUnavailable,
+                                false,
+                            );
+                        }
+                        return self.deny_uninspected(
+                            &crate::authz::DenyReason::DescriptorUnavailable,
                             "12",
                             "Not implemented: Service or method not found in descriptor",
+                            false,
                         );
-                        return Action::Pause;
                     }
 
                     // STEP 2: HTTP annotation must exist (checked only after
@@ -362,14 +375,28 @@ impl HttpContext for GrpcAuthzFilter {
                             None => false,
                         };
 
-                    // Fail-closed mode: Reject if HTTP annotation is missing
+                    // Method resolved but has no google.api.http annotation (no REST
+                    // mapping for the WAF). Same policy as the descriptor miss above:
+                    // forward the stream uninspected under deny_on_uninspectable=false,
+                    // else deny Unimplemented(12).
                     if !self.fail_open && !http_annotation_found {
-                        error!("[grpc_authz_filter] DENY: HTTP annotation missing in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                        self.send_grpc_status(
+                        if !self.deny_on_uninspectable {
+                            // Bypass the whole stream. Unlike the descriptor miss,
+                            // grpc_method_type IS set here, so the body/trailer
+                            // handlers would otherwise inspect it — the
+                            // grpc_forward_uninspected guards short-circuit them.
+                            self.grpc_forward_uninspected = true;
+                            return self.forward_uninspected(
+                                &crate::authz::DenyReason::AnnotationMissing,
+                                false,
+                            );
+                        }
+                        return self.deny_uninspected(
+                            &crate::authz::DenyReason::AnnotationMissing,
                             "12",
                             "Not implemented: HTTP annotation missing in descriptor",
+                            false,
                         );
-                        return Action::Pause;
                     }
 
                     debug!(
@@ -388,6 +415,11 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_request_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        // Stream forwarded uninspected at the header phase (descriptor miss under
+        // deny_on_uninspectable=false): never inspect its body.
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         // Handle WebSocket frames after upgrade (frame-level authorization)
         if self.is_websocket_connection {
             // Read only genuinely-new bytes and append to the frame buffer. While
@@ -556,7 +588,7 @@ impl HttpContext for GrpcAuthzFilter {
             // whose declared length exceeds the bytes received is truncated/malformed
             // and cannot be faithfully inspected — fail-safe (deny_uninspectable).
             let action = match crate::utils::grpc_frame_payload_range(&body, 0) {
-                None => self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete),
+                None => self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete, false),
                 Some((payload_start, frame_end)) => {
                     let message_bytes = &body[payload_start..frame_end];
                     // Frame header byte 0 is the gRPC compression flag.
@@ -577,10 +609,27 @@ impl HttpContext for GrpcAuthzFilter {
             return action;
         }
 
-        Action::Continue
+        // Non-streaming gRPC, not yet end-of-stream: BUFFER the body
+        // (StopIterationAndBuffer) so the COMPLETE message is available to inspect
+        // at EOS. Returning Continue here would forward each chunk and drain Envoy's
+        // buffer, so `body_size` would no longer be cumulative and a multi-chunk
+        // message (e.g. a large unary request) would arrive at EOS truncated —
+        // wrongly flagged FrameIncomplete. Buffering also keeps the body from
+        // reaching the backend before the WAF verdict. When authz is disabled there
+        // is nothing to inspect, so forward without buffering.
+        if self.authz_enabled {
+            Action::Pause
+        } else {
+            Action::Continue
+        }
     }
 
     fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
+        // Stream forwarded uninspected at the header phase: do not inspect the
+        // response either.
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         // Reset response state for new HTTP response
         self.response_buffer.clear();
         self.response_stream_consumed = 0;
@@ -617,6 +666,11 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        // Stream forwarded uninspected at the header phase: never inspect its
+        // response body either.
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
         debug!(
             "[grpc_authz_filter] on_http_response_body: body_size={}, eos={}",
             body_size, end_of_stream
@@ -669,6 +723,61 @@ impl HttpContext for GrpcAuthzFilter {
         // Security: Validate buffer size to prevent DOS
         if let Some(action) = self.validate_body_size(body_size, false) {
             return action;
+        }
+
+        // Unary-shaped responses (Unary AND ClientStreaming — both return exactly one
+        // response message): fully BUFFER the single message body
+        // (StopIterationAndBuffer) and inspect it as soon as the COMPLETE frame is
+        // available — so NO response message bytes reach the client before the WAF
+        // verdict (closes the multi-chunk partial-forward gap the per-frame path below
+        // has). We key on frame completeness, NOT body end_of_stream: for gRPC the
+        // stream ends with TRAILERS, so the response body callbacks never carry
+        // end_of_stream — waiting for it would forward the message uninspected.
+        // proxy-wasm can't hold the `:status` headers and still receive the body (they
+        // were committed in on_http_response_headers), so a DENY here resets the stream
+        // (response_started=true → respond_once). Bounded by the ~1 MiB L7 ceiling.
+        // Streaming responses (server/bidi) are unbounded and keep the per-frame path.
+        if matches!(
+            self.grpc_method_type,
+            Some(GrpcMethodType::Unary) | Some(GrpcMethodType::ClientStreaming)
+        ) {
+            // With StopIterationAndBuffer the whole body so far is buffered at [0, size).
+            let body = self
+                .get_http_response_body(0, body_size)
+                .unwrap_or_default();
+            return match crate::utils::grpc_frame_payload_range(&body, 0) {
+                // Complete frame available → inspect now. The dispatch helper's own
+                // return is advisory (it's built for the per-frame loop); the body
+                // must stay BUFFERED until the verdict, so gate the action on whether a
+                // response authz is in flight — Pause holds the buffer (no forward),
+                // and the verdict callback resumes (allow) or resets (deny).
+                Some((payload_start, frame_end)) => {
+                    let frame = crate::utils::GrpcFrame {
+                        compressed: body[0] != 0, // header byte 0 = compression flag
+                        payload: body[payload_start..frame_end].to_vec(),
+                    };
+                    self.decode_and_authorize_response_parallel(frame);
+                    let has_pending = self
+                        .pending_authz
+                        .values()
+                        .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }));
+                    if has_pending {
+                        Action::Pause
+                    } else {
+                        Action::Continue
+                    }
+                }
+                // Frame not complete yet. At end_of_stream it's empty/truncated;
+                // otherwise keep buffering (never forward partial bytes).
+                None if end_of_stream => {
+                    if body.len() < GRPC_MIN_FRAME_SIZE {
+                        Action::Continue // no message (empty / trailers-only)
+                    } else {
+                        self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete, true)
+                    }
+                }
+                None => Action::Pause, // keep buffering until the frame completes
+            };
         }
 
         // Streaming responses: read only this callback's *genuinely new* bytes.
@@ -756,6 +865,24 @@ impl HttpContext for GrpcAuthzFilter {
     }
 
     fn on_http_response_trailers(&mut self, _num_trailers: usize) -> Action {
+        // Stream forwarded uninspected at the header phase: never inspect trailers.
+        // (For the annotation-missing case grpc_method_type IS set, so the
+        // is_none() skip below would not catch it.)
+        if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
+        // A response message is still awaiting its WAF verdict (the unary buffered
+        // path, and the per-frame path, hold the body via Pause). gRPC trailers
+        // arrive right after the message — returning Continue here would resume and
+        // forward the held body BEFORE the verdict. Pause until the verdict callback
+        // resumes (allow) or resets (deny) the stream.
+        if self
+            .pending_authz
+            .values()
+            .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
+        {
+            return Action::Pause;
+        }
         // Skip processing for non-gRPC traffic (grpc_method_type is only set for gRPC requests)
         if self.grpc_method_type.is_none() {
             debug!("[grpc_authz_filter] Non-gRPC response trailers - skipping");
@@ -1031,9 +1158,14 @@ impl GrpcAuthzFilter {
                         self.verdicts_mut(is_response_authz).allowed += 1;
                         crate::metrics::allowed(proto);
                     } else {
+                        // Same AUTHZ_DENY shape as the uninspectable path: identity +
+                        // reason. `reason` here is the WAF verdict (e.g. "WAF decision: 403").
+                        let id = self.grpc_identity();
                         warn!(
-                            "[grpc_authz_filter] Msg #{} AUTHZ DENY: {} - {} (call_id: {})",
-                            message_index, service_method, reason, call_id
+                            "[grpc_authz_filter] AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
+                            crate::authz::dir_tag(is_response_authz),
+                            id,
+                            reason
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(proto);

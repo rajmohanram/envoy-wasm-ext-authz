@@ -163,7 +163,7 @@ impl GrpcAuthzFilter {
         let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(payload, compressed, false) {
             Ok(b) => b,
-            Err(reason) => return self.deny_uninspectable(reason),
+            Err(reason) => return self.deny_uninspectable(reason, false),
         };
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
@@ -171,13 +171,13 @@ impl GrpcAuthzFilter {
                     Ok(dynamic_msg) => return self.call_authz(&dynamic_msg, transcode_start_us),
                     Err(e) => {
                         debug!("[grpc_authz_filter] Failed to decode request: {}", e);
-                        return self.deny_uninspectable(DenyReason::DecodeFailed);
+                        return self.deny_uninspectable(DenyReason::DecodeFailed, false);
                     }
                 }
             }
         }
         // No resolvable request message type/descriptor → body cannot be inspected.
-        self.deny_uninspectable(DenyReason::DescriptorUnavailable)
+        self.deny_uninspectable(DenyReason::DescriptorUnavailable, false)
     }
 
     /// Fallback request authorization used when the gRPC method type did not
@@ -235,7 +235,7 @@ impl GrpcAuthzFilter {
         let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, false) {
             Ok(b) => b,
-            Err(reason) => return self.deny_uninspectable(reason),
+            Err(reason) => return self.deny_uninspectable(reason, false),
         };
         if let Some(msg_type) = &self.request_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_request_descriptor(msg_type) {
@@ -256,13 +256,13 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Failed to decode request msg #{}: {}",
                             self.message_count, e
                         );
-                        return self.deny_uninspectable(DenyReason::DecodeFailed);
+                        return self.deny_uninspectable(DenyReason::DecodeFailed, false);
                     }
                 }
             }
         }
         // No resolvable request message type/descriptor → body cannot be inspected.
-        self.deny_uninspectable(DenyReason::DescriptorUnavailable)
+        self.deny_uninspectable(DenyReason::DescriptorUnavailable, false)
     }
 
     /// Authorize streaming request message in parallel mode
@@ -392,7 +392,7 @@ impl GrpcAuthzFilter {
         let transcode_start_us = self.get_current_time_micros();
         let bytes = match self.inspectable_bytes(&frame.payload, frame.compressed, true) {
             Ok(b) => b,
-            Err(reason) => return self.deny_uninspectable(reason),
+            Err(reason) => return self.deny_uninspectable(reason, true),
         };
         if let Some(msg_type) = &self.response_message_type.clone() {
             if let Some(message_descriptor) = self.get_or_cache_response_descriptor(msg_type) {
@@ -414,13 +414,13 @@ impl GrpcAuthzFilter {
                             "[grpc_authz_filter] Failed to decode response msg #{}: {}",
                             self.message_count, e
                         );
-                        return self.deny_uninspectable(DenyReason::DecodeFailed);
+                        return self.deny_uninspectable(DenyReason::DecodeFailed, true);
                     }
                 }
             }
         }
         // No resolvable response message type/descriptor → body cannot be inspected.
-        self.deny_uninspectable(DenyReason::DescriptorUnavailable)
+        self.deny_uninspectable(DenyReason::DescriptorUnavailable, true)
     }
 
     /// Authorize streaming response message in parallel mode

@@ -30,13 +30,14 @@
 //! - **Fail-open**: Parse/dispatch errors allow traffic (degraded security)
 //! - **Fail-closed**: Parse/dispatch errors deny traffic (fail-safe)
 
+use crate::authz::DenyReason;
 use crate::constants::LOG_SAMPLE_EVERY;
 use crate::types::{AuthzContext, GrpcAuthzFilter, WsReassembly};
 use crate::websocket::{
     parse_websocket_frames_with_config, ParserConfig, WebSocketFrame, WebSocketOpCode,
 };
 use crate::{error_sampled, warn_sampled};
-use log::{debug, error};
+use log::{debug, error, warn};
 use proxy_wasm::traits::{Context, HttpContext};
 use proxy_wasm::types::Action;
 
@@ -227,7 +228,11 @@ impl GrpcAuthzFilter {
                     "[grpc_authz_filter] [WebSocket] Frame parse error: {:?}",
                     e
                 );
-                return self.handle_authz_failure("Parse error", 400, b"Invalid WebSocket frame\n");
+                return self.deny_or_forward_ws_uninspectable(
+                    is_request,
+                    DenyReason::WebSocketFrameInvalid,
+                    b"Invalid WebSocket frame\n",
+                );
             }
         };
 
@@ -270,9 +275,9 @@ impl GrpcAuthzFilter {
                         "[grpc_authz_filter] [WebSocket] {}",
                         reason
                     );
-                    return self.handle_authz_failure(
-                        "Protocol error",
-                        400,
+                    return self.deny_or_forward_ws_uninspectable(
+                        is_request,
+                        DenyReason::WebSocketFrameInvalid,
                         b"Invalid WebSocket frame\n",
                     );
                 }
@@ -551,6 +556,52 @@ impl GrpcAuthzFilter {
         }
     }
 
+    /// A WebSocket frame that couldn't be parsed / validated — the uninspectable
+    /// path, brought in line with the gRPC `deny_on_uninspectable` policy. Mirrors
+    /// `deny_uninspectable`'s three-way logic, but with WebSocket wording, the
+    /// WebSocket identity (path + direction), and the WebSocket deny mechanism
+    /// (HTTP close — a WS connection carries no gRPC status):
+    /// * `fail_open` → allow the frame through (sampled warn), as before.
+    /// * `deny_on_uninspectable=false` → forward the frame uninspected (AUTHZ_BYPASS) + metric.
+    /// * `deny_on_uninspectable=true`  → close the connection fail-closed (AUTHZ_DENY) + metric.
+    fn deny_or_forward_ws_uninspectable(
+        &mut self,
+        is_request: bool,
+        reason: DenyReason,
+        deny_body: &[u8],
+    ) -> Action {
+        let dir = crate::authz::dir_tag(!is_request);
+        let path = self
+            .cached_http_path
+            .clone()
+            .unwrap_or_else(|| "/ws/".to_string());
+        let label = reason.label().to_uppercase();
+
+        if self.fail_open {
+            warn_sampled!(
+                LOG_SAMPLE_EVERY,
+                "[grpc_authz_filter] Allowing uninspectable WebSocket {} message ({}) — deny_on_uninspectable={}, fail_open={}",
+                dir, path, self.deny_on_uninspectable, self.fail_open
+            );
+            return Action::Continue;
+        }
+        if !self.deny_on_uninspectable {
+            warn!(
+                "[grpc_authz_filter] AUTHZ_BYPASS({}): forwarding uninspectable WebSocket message without authz inspection ({}) reason={}",
+                dir, path, label
+            );
+            crate::metrics::uninspectable_allowed(reason.metric());
+            return Action::Continue;
+        }
+        error!(
+            "[grpc_authz_filter] AUTHZ_DENY({}): denying uninspectable WebSocket message fail-closed ({}) reason={}",
+            dir, path, label
+        );
+        crate::metrics::uninspectable_denied(reason.metric());
+        self.send_http_response(403, vec![("content-type", "text/plain")], Some(deny_body));
+        Action::Pause
+    }
+
     /// Drain processed bytes from request or response buffer
     ///
     /// # Buffer Management
@@ -656,12 +707,13 @@ impl GrpcAuthzFilter {
             None
         };
 
-        // Parse JSON response: {"allowed": true/false, "reason": "..."}
-        let is_allowed = authz_body
-            .as_ref()
-            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
-            .and_then(|response| response["allowed"].as_bool())
-            .unwrap_or(self.fail_open);
+        // Parse the verdict the same way as gRPC/REST (allowed + reason), so the
+        // logs and reason text are consistent across transports.
+        let (is_allowed, reason) = match authz_body.as_ref() {
+            Some(body) => Self::parse_authz_verdict(body)
+                .unwrap_or((self.fail_open, "authz parse error".to_string())),
+            None => (self.fail_open, "no authz response".to_string()),
+        };
 
         let proto = self.message_proto(is_response);
         if is_allowed {
@@ -674,11 +726,17 @@ impl GrpcAuthzFilter {
         } else {
             self.verdicts_mut(is_response).denied += 1;
             crate::metrics::denied(proto);
+            let path = self
+                .cached_http_path
+                .clone()
+                .unwrap_or_else(|| "/ws/".to_string());
             error!(
-                "[grpc_authz_filter] [WebSocket] {} frame #{} DENIED (call_id: {})",
-                direction, frame_index, token_id
+                "[grpc_authz_filter] AUTHZ_DENY({}): denying WebSocket message ({}) reason={}",
+                crate::authz::dir_tag(is_response),
+                path,
+                reason
             );
-            // Send denial response
+            // Send denial response (closes the WebSocket connection).
             self.send_http_response(
                 403,
                 vec![("content-type", "text/plain")],
