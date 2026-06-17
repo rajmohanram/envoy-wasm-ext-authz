@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.9.0...wasm-plugin-v0.9.1) (2026-06-17)
+
+
+### Bug Fixes
+
+* **wasm-plugin:** close inspection gaps + de-duplicate log prefix ([#83](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/83)) ([2d351a1](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/2d351a11a75953b6c52721bbcd518dc069142a21))
+
 ## [0.9.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.8.0...wasm-plugin-v0.9.0) (2026-06-17)
 
 
