@@ -153,6 +153,7 @@ func main() {
 	reloadCtx, reloadCancel := context.WithCancel(context.Background())
 	defer reloadCancel()
 	if cfg.ReloadEnabled {
+		//nolint:gosec // G304/G703: configPath is the operator-set CONFIG_FILE (same source as the startup load), not attacker-controlled.
 		if _, statErr := os.Stat(configPath); statErr == nil {
 			w := newConfigWatcher(configPath, cfg, log, authzHandler, m)
 			go w.run(reloadCtx)

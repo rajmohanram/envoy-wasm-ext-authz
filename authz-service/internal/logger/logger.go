@@ -147,7 +147,7 @@ func New(opts Options) *Logger {
 		asyncEnabled: asyncEnabled,
 		structured:   format == "json",
 	}
-	l.level.Store(int32(level))
+	l.level.Store(int32(level)) //nolint:gosec // G115: LogLevel is a small enum (0–3); no overflow.
 	return l
 }
 
@@ -160,7 +160,7 @@ func (l *Logger) enabled(level LogLevel) bool {
 // SetLevel hot-swaps the minimum log level. Safe to call concurrently with
 // logging; takes effect immediately on every path.
 func (l *Logger) SetLevel(level LogLevel) {
-	l.level.Store(int32(level))
+	l.level.Store(int32(level)) //nolint:gosec // G115: LogLevel is a small enum (0–3); no overflow.
 }
 
 // SetLevelString hot-swaps the minimum log level from a level string
