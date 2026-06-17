@@ -9,7 +9,7 @@ import (
 )
 
 func newXFFHandler() *AuthzHandler {
-	return NewAuthzHandler(logger.New(logger.Options{Level: "error"}), metrics.New(), true, nil, false, "off", nil)
+	return NewAuthzHandler(logger.New(logger.Options{Level: "error"}), metrics.New(), true, nil, false, "off")
 }
 
 func TestAppendClientIPToXFF(t *testing.T) {

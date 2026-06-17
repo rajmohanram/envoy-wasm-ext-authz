@@ -17,8 +17,8 @@ import (
 // the configuration without a restart. Polling (not fsnotify) is deliberate: it
 // is robust across Docker bind mounts and Kubernetes ConfigMap symlink swaps,
 // where inode-level file watches are unreliable. Only the dynamic subset
-// (fail_open, access_log, log level, waf.exempt_paths) is applied; a change to a
-// restart-only field is detected and logged but not applied.
+// (fail_open, access_log, log level) is applied; a change to a restart-only
+// field is detected and logged but not applied.
 type configWatcher struct {
 	path     string
 	interval time.Duration
@@ -91,7 +91,7 @@ func (w *configWatcher) poll() {
 // apply swaps the dynamic subset into the live components and reports what
 // changed (and what would need a restart).
 func (w *configWatcher) apply(n *config.Config) {
-	w.handler.SetDynamic(n.FailOpen, n.AccessLog, n.WAFExemptPaths)
+	w.handler.SetDynamic(n.FailOpen, n.AccessLog)
 	w.log.SetLevelString(n.LogLevel)
 	w.metrics.SetOperationState(n.FailOpen)
 	w.logChanges(w.current, n)
@@ -109,9 +109,6 @@ func (w *configWatcher) logChanges(old, n *config.Config) {
 	}
 	if old.LogLevel != n.LogLevel {
 		w.log.Info("  log level: %s -> %s", old.LogLevel, n.LogLevel)
-	}
-	if !equalStrings(old.WAFExemptPaths, n.WAFExemptPaths) {
-		w.log.Info("  waf.exempt_paths: %d -> %d path(s)", len(old.WAFExemptPaths), len(n.WAFExemptPaths))
 	}
 	if changed := restartOnlyChanges(old, n); len(changed) > 0 {
 		w.log.Warn("Config change requires a restart to take effect (NOT applied): %s", strings.Join(changed, ", "))
@@ -155,17 +152,4 @@ func restartOnlyChanges(o, n *config.Config) []string {
 	add("reload.enabled", o.ReloadEnabled != n.ReloadEnabled)
 	add("reload.interval", o.ReloadInterval != n.ReloadInterval)
 	return c
-}
-
-// equalStrings reports whether two string slices are element-wise equal.
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

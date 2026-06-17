@@ -142,13 +142,10 @@ func main() {
 	log.Info("Descriptors loaded: %d", descriptorStore.Count())
 
 	// Initialize handlers
-	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog, cfg.WAFExemptPaths)
-	if len(cfg.WAFExemptPaths) > 0 {
-		log.Info("WAF inspection exemption list: %d path(s)", len(cfg.WAFExemptPaths))
-	}
+	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog)
 
 	// Hot config reload: poll the config file and apply the dynamic subset
-	// (fail_open, access_log, log level, waf.exempt_paths) without a restart.
+	// (fail_open, access_log, log level) without a restart.
 	// Only meaningful when a config file is actually mounted.
 	reloadCtx, reloadCancel := context.WithCancel(context.Background())
 	defer reloadCancel()

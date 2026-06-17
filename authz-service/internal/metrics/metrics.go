@@ -127,7 +127,7 @@ func (m *Metrics) buildHotHandles() {
 	protos := []string{"grpc", "websocket", "json", "other"}
 	// Mirrors metricReason's output set in the handlers package.
 	reasons := []string{
-		"allow_all", "waf_exempt", "waf_disabled", "waf_circuit_open", "waf_overloaded",
+		"allow_all", "waf_disabled", "waf_circuit_open", "waf_overloaded",
 		"waf_unavailable", "waf_allow", "waf_deny", "allow", "deny",
 	}
 	results := []string{WAFAllow, WAFDeny, WAFError, WAFShed, WAFCircuitOpen}

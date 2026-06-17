@@ -7,7 +7,7 @@
 # Mount this file read-only (default path /app/config/authz-config.yaml, override
 # with CONFIG_FILE). The service polls this file and HOT-RELOADS a dynamic subset
 # WITHOUT a restart (see `reload` below): authorization.fail_open,
-# logging.level, logging.access_log, and waf.exempt_paths. Changing any other
+# logging.level, and logging.access_log. Changing any other
 # field requires a restart (the change is detected and logged as such). Env vars
 # are baked in at container-create time, so they always need a recreate.
 #
@@ -34,7 +34,7 @@ authorization:
 logging:
   level: info                   # debug | info | warn | error  (HOT-RELOADABLE)
   format: json                  # json | console
-  access_log: deny              # deny (denials + exemptions) | all | off  (HOT-RELOADABLE)
+  access_log: deny              # deny (denials only) | all | off  (HOT-RELOADABLE)
   async: true
   buffer_size: 5000
   drop_on_overflow: true
@@ -56,14 +56,6 @@ waf:
     enabled: true
     failures: 5                 # consecutive failures before the breaker opens
     open_timeout: 5s            # how long it stays open before a half-open probe
-  # exempt_paths: request paths that SKIP WAF inspection and are allowed directly
-  # (decision "exempt", always access-logged). Use to keep trusted methods flowing
-  # when the WAF false-positives on them. Each entry is matched (exact) against BOTH
-  # the request path (the access log's "path") AND the canonical gRPC method
-  # (X-Grpc-Path, e.g. /pkg.Service/Method) — list either form. HOT-RELOADABLE.
-  exempt_paths: []
-    # - /uos.UniversalOrchestrationService/SendLogs
-    # - /uos.UniversalOrchestrationService/GetProfileCall
 
 # Hot config reload: poll this file and apply the dynamic subset without a
 # restart. Changing reload.* itself requires a restart.
