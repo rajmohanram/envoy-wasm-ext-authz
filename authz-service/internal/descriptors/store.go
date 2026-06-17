@@ -50,22 +50,31 @@ func NewStore(log *logger.Logger) *Store {
 // --include_imports). The operation takes a write lock, so it should be called
 // during initialization rather than during request handling.
 func (s *Store) LoadFromFile(name, filePath string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	data, err := os.ReadFile(filePath) //nolint:gosec // G304: descriptor path is operator-supplied (DESCRIPTOR_FILE), not user input
 	if err != nil {
 		return err
 	}
+	return s.LoadFromBytes(name, data)
+}
 
+// LoadFromBytes validates already-read descriptor bytes and, only if valid, swaps
+// them into the store under the write lock. On a validation error the store is
+// left UNCHANGED — the previously-loaded descriptor keeps serving, so a bad
+// hot-reload never disrupts running traffic. Validation (BuildInfo) runs outside
+// the lock to keep the critical section short. Used by LoadFromFile (startup) and
+// by the descriptor hot-reload watcher, which passes the exact bytes it detected
+// (avoiding a re-read TOCTOU).
+func (s *Store) LoadFromBytes(name string, data []byte) error {
 	info, err := BuildInfo(name, data)
 	if err != nil {
-		return fmt.Errorf("descriptor %s failed validation: %w", filePath, err)
+		return fmt.Errorf("descriptor %s failed validation: %w", name, err)
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.descriptors[name] = data
 	s.infos[name] = info
-	s.logger.Info("Loaded descriptor '%s' from %s (%d bytes)", name, filePath, len(data))
+	s.logger.Info("Loaded descriptor '%s' (%d bytes)", name, len(data))
 	s.logSummary(info)
 	return nil
 }

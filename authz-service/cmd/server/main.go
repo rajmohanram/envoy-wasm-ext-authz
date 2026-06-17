@@ -158,6 +158,11 @@ func main() {
 		} else {
 			log.Info("Config hot reload skipped: no config file at %s", configPath)
 		}
+		// Descriptor hot reload: poll the .pb and swap a new, valid one into the
+		// store without a restart (the WASM filter then pulls it on its next
+		// periodic re-fetch).
+		go watchDescriptor(reloadCtx, descriptorFile, descriptorName, descriptorStore, log, cfg.ReloadInterval)
+		log.Info("Descriptor hot reload enabled: polling %s every %s", descriptorFile, cfg.ReloadInterval)
 	}
 	healthHandler := handlers.NewHealthHandler(log, Version)
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
