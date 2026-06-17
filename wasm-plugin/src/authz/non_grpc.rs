@@ -81,7 +81,7 @@ impl GrpcAuthzFilter {
 
         // WebSocket upgrade: capture handshake headers as x-original-header-* metadata.
         if is_websocket {
-            debug!("[grpc_authz_filter] WebSocket upgrade detected - adding metadata headers");
+            debug!("WebSocket upgrade detected - adding metadata headers");
             for (orig, meta) in [
                 ("upgrade", "x-original-header-upgrade"),
                 ("origin", "x-original-header-origin"),
@@ -193,7 +193,7 @@ impl GrpcAuthzFilter {
     /// - Action::Continue if authorization is disabled
     pub fn authorize_non_grpc_request(&mut self) -> Action {
         if !self.authz_enabled {
-            debug!("[grpc_authz_filter] Authorization disabled for non-gRPC traffic");
+            debug!("Authorization disabled for non-gRPC traffic");
             return Action::Continue;
         }
 
@@ -240,8 +240,12 @@ impl GrpcAuthzFilter {
         });
 
         debug!(
-            "[grpc_authz_filter] Authorizing non-gRPC request: {} {}, content-type: {}, body_size: {}, websocket: {}",
-            original_method, original_path, content_type, self.request_body.len(), is_websocket
+            "Authorizing non-gRPC request: {} {}, content-type: {}, body_size: {}, websocket: {}",
+            original_method,
+            original_path,
+            content_type,
+            self.request_body.len(),
+            is_websocket
         );
 
         // Security: cap the body forwarded to the authz service (DoS protection).
@@ -279,7 +283,7 @@ impl GrpcAuthzFilter {
                 };
                 self.track_authz_call(call_id, ctx);
                 debug!(
-                    "[grpc_authz_filter] Non-gRPC request authz dispatched: {} {} (call_id: {})",
+                    "Non-gRPC request authz dispatched: {} {} (call_id: {})",
                     original_method, original_path, call_id
                 );
                 Action::Pause
@@ -289,14 +293,14 @@ impl GrpcAuthzFilter {
                 if self.fail_open {
                     warn_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch non-gRPC request authz: {:?}. Allowing (fail-open)",
+                        "Failed to dispatch non-gRPC request authz: {:?}. Allowing (fail-open)",
                         e
                     );
                     Action::Continue
                 } else {
                     error_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch non-gRPC request authz: {:?}. Denying (fail-closed)",
+                        "Failed to dispatch non-gRPC request authz: {:?}. Denying (fail-closed)",
                         e
                     );
                     self.send_http_response(
@@ -376,8 +380,12 @@ impl GrpcAuthzFilter {
             .unwrap_or_else(|| "unknown".to_string());
 
         debug!(
-            "[grpc_authz_filter] Authorizing non-gRPC response: {} {}, status={}, content-type: {}, body_size: {}",
-            original_method, original_path, status, content_type, self.response_buffer.len()
+            "Authorizing non-gRPC response: {} {}, status={}, content-type: {}, body_size: {}",
+            original_method,
+            original_path,
+            status,
+            content_type,
+            self.response_buffer.len()
         );
 
         // Build the REST response authz subrequest headers (into authz_header_storage)
@@ -408,7 +416,7 @@ impl GrpcAuthzFilter {
                 };
                 self.track_authz_call(call_id, ctx);
                 debug!(
-                    "[grpc_authz_filter] Non-gRPC response authz dispatched: {} {}, status={} (call_id: {})",
+                    "Non-gRPC response authz dispatched: {} {}, status={} (call_id: {})",
                     original_method, original_path, status, call_id
                 );
                 Action::Pause
@@ -418,14 +426,14 @@ impl GrpcAuthzFilter {
                 if self.fail_open {
                     warn_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch non-gRPC response authz: {:?}. Allowing (fail-open)",
+                        "Failed to dispatch non-gRPC response authz: {:?}. Allowing (fail-open)",
                         e
                     );
                     Action::Continue
                 } else {
                     error_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch non-gRPC response authz: {:?}. Denying (fail-closed)",
+                        "Failed to dispatch non-gRPC response authz: {:?}. Denying (fail-closed)",
                         e
                     );
                     self.send_http_response(

@@ -86,11 +86,11 @@ impl GrpcAuthzRoot {
     // Helper: Log critical descriptor failure if fail_open is disabled
     fn log_descriptor_failure(&self) {
         if !self.fail_open {
-            error!("[grpc_authz_filter] CRITICAL: Descriptor load failed in fail-closed mode");
-            error!("[grpc_authz_filter] All requests will be DENIED until descriptor is successfully loaded");
-            error!("[grpc_authz_filter] Consider setting fail_open=true for pass-through mode or fix descriptor URL");
+            error!("CRITICAL: Descriptor load failed in fail-closed mode");
+            error!("All requests will be DENIED until descriptor is successfully loaded");
+            error!("Consider setting fail_open=true for pass-through mode or fix descriptor URL");
         } else {
-            warn!("[grpc_authz_filter] Descriptor load failed in fail-open mode - continuing in pass-through mode");
+            warn!("Descriptor load failed in fail-open mode - continuing in pass-through mode");
         }
     }
 
@@ -106,7 +106,7 @@ impl GrpcAuthzRoot {
         if self.descriptor_fetch_retries < self.descriptor_fetch_max_retries {
             let backoff_secs = 2u64.pow(self.descriptor_fetch_retries);
             info!(
-                "[grpc_authz_filter] Retrying descriptor fetch in {} seconds (attempt {}/{})",
+                "Retrying descriptor fetch in {} seconds (attempt {}/{})",
                 backoff_secs,
                 self.descriptor_fetch_retries + 1,
                 self.descriptor_fetch_max_retries
@@ -146,13 +146,13 @@ impl Context for GrpcAuthzRoot {
                 .unwrap_or_else(|| "<none>".to_string());
 
             debug!(
-                "[grpc_authz_filter] HTTP response received: {} headers, {} bytes body",
+                "HTTP response received: {} headers, {} bytes body",
                 num_headers, body_size
             );
 
             if body_size == 0 {
                 warn!(
-                    "[grpc_authz_filter] Descriptor fetch from {} returned an empty body (HTTP status {}) — is the authz service up and serving the descriptor?",
+                    "Descriptor fetch from {} returned an empty body (HTTP status {}) — is the authz service up and serving the descriptor?",
                     source, status
                 );
                 self.descriptor_load_failed = true;
@@ -162,7 +162,7 @@ impl Context for GrpcAuthzRoot {
 
             if let Some(body) = self.get_http_call_response_body(0, body_size) {
                 debug!(
-                    "[grpc_authz_filter] Response body size: {} bytes, first 100 chars: {:?}",
+                    "Response body size: {} bytes, first 100 chars: {:?}",
                     body.len(),
                     String::from_utf8_lossy(&body[..body.len().min(100)])
                 );
@@ -177,28 +177,27 @@ impl Context for GrpcAuthzRoot {
                                     match DescriptorPool::decode(bytes.as_slice()) {
                                         Ok(pool) => {
                                             let file_count = pool.files().count();
-                                            debug!("[grpc_authz_filter] Descriptor pool loaded from HTTP with {} files",
-                                                file_count);
+                                            debug!(
+                                                "Descriptor pool loaded from HTTP with {} files",
+                                                file_count
+                                            );
                                             // P1: precompute the route table once, before
                                             // sharing the pool — turns per-request descriptor
                                             // scans into a single hash lookup.
                                             let routes = crate::utils::build_route_table(&pool);
-                                            info!(
-                                                "[grpc_authz_filter] Route table built: {} methods",
-                                                routes.len()
-                                            );
+                                            info!("Route table built: {} methods", routes.len());
                                             self.routes = Some(Arc::new(routes));
                                             // Wrap descriptor pool in Arc for efficient sharing
                                             self.descriptor_pool = Some(Arc::new(pool));
                                             self.descriptor_load_failed = false;
                                             info!(
-                                                "[grpc_authz_filter] Descriptor fetch completed successfully: {} files loaded, {} bytes decoded",
+                                                "Descriptor fetch completed successfully: {} files loaded, {} bytes decoded",
                                                 file_count, bytes.len()
                                             );
                                         }
                                         Err(e) => {
                                             error!(
-                                                "[grpc_authz_filter] Descriptor fetch from {}: base64 decoded ({} bytes) but is not a valid protobuf descriptor set: {}",
+                                                "Descriptor fetch from {}: base64 decoded ({} bytes) but is not a valid protobuf descriptor set: {}",
                                                 source,
                                                 bytes.len(),
                                                 e
@@ -210,7 +209,7 @@ impl Context for GrpcAuthzRoot {
                                 }
                                 Err(e) => {
                                     error!(
-                                        "[grpc_authz_filter] Descriptor fetch from {}: 'data' field is not valid base64: {}",
+                                        "Descriptor fetch from {}: 'data' field is not valid base64: {}",
                                         source, e
                                     );
                                     self.descriptor_load_failed = true;
@@ -219,7 +218,7 @@ impl Context for GrpcAuthzRoot {
                             }
                         } else {
                             error!(
-                                "[grpc_authz_filter] Descriptor fetch from {}: JSON response has no 'data' field (HTTP status {}) — expected {{\"data\":\"<base64>\"}}; check the descriptor path includes ?format=base64",
+                                "Descriptor fetch from {}: JSON response has no 'data' field (HTTP status {}) — expected {{\"data\":\"<base64>\"}}; check the descriptor path includes ?format=base64",
                                 source, status
                             );
                             self.descriptor_load_failed = true;
@@ -228,7 +227,7 @@ impl Context for GrpcAuthzRoot {
                     }
                     Err(e) => {
                         error!(
-                            "[grpc_authz_filter] Descriptor fetch from {} failed: response is not JSON (HTTP status {}, body starts with {:?}): {} — a non-2xx status or an Envoy local reply (e.g. \"no healthy upstream\") usually means the authz cluster is down or misconfigured",
+                            "Descriptor fetch from {} failed: response is not JSON (HTTP status {}, body starts with {:?}): {} — a non-2xx status or an Envoy local reply (e.g. \"no healthy upstream\") usually means the authz cluster is down or misconfigured",
                             source,
                             status,
                             String::from_utf8_lossy(&body[..body.len().min(100)]),
@@ -240,7 +239,7 @@ impl Context for GrpcAuthzRoot {
                 }
             } else {
                 error!(
-                    "[grpc_authz_filter] Descriptor fetch from {}: host reported {} body bytes but returned no body (HTTP status {})",
+                    "Descriptor fetch from {}: host reported {} body bytes but returned no body (HTTP status {})",
                     source, body_size, status
                 );
                 self.descriptor_load_failed = true;
@@ -252,7 +251,7 @@ impl Context for GrpcAuthzRoot {
 
 impl RootContext for GrpcAuthzRoot {
     fn on_vm_start(&mut self, _: usize) -> bool {
-        info!("[grpc_authz_filter] gRPC Authorization Filter started - lazy loading descriptor from HTTP");
+        info!("gRPC Authorization Filter started - lazy loading descriptor from HTTP");
         true
     }
 
@@ -260,7 +259,7 @@ impl RootContext for GrpcAuthzRoot {
         if let Some(config_bytes) = self.get_plugin_configuration() {
             match serde_json::from_slice::<PluginConfig>(&config_bytes) {
                 Ok(config) => {
-                    info!("[grpc_authz_filter] Configuration loaded");
+                    info!("Configuration loaded");
 
                     // Configure log level
                     if let Some(log_level) = config.log_level {
@@ -272,15 +271,12 @@ impl RootContext for GrpcAuthzRoot {
                             "error" => LogLevel::Error,
                             "critical" => LogLevel::Critical,
                             _ => {
-                                warn!(
-                                    "[grpc_authz_filter] Invalid log level '{}', using Info",
-                                    log_level
-                                );
+                                warn!("Invalid log level '{}', using Info", log_level);
                                 LogLevel::Info
                             }
                         };
                         proxy_wasm::set_log_level(level);
-                        info!("[grpc_authz_filter] Log level set to: {}", log_level);
+                        info!("Log level set to: {}", log_level);
                     }
 
                     // Get configuration values for validation
@@ -308,14 +304,14 @@ impl RootContext for GrpcAuthzRoot {
                         Some("both") => true,
                         Some(other) => {
                             warn!(
-                                "[grpc_authz_filter] invalid authz_direction '{}' (want 'request' or 'both'); defaulting to 'request'",
+                                "invalid authz_direction '{}' (want 'request' or 'both'); defaulting to 'request'",
                                 other
                             );
                             false
                         }
                     };
                     info!(
-                        "[grpc_authz_filter] authz_direction: {} (response inspection {})",
+                        "authz_direction: {} (response inspection {})",
                         if self.inspect_responses {
                             "both"
                         } else {
@@ -363,7 +359,7 @@ impl RootContext for GrpcAuthzRoot {
                     self.authz_service_authority = authz_service_authority.clone();
 
                     info!(
-                        "[grpc_authz_filter] Using Envoy cluster: {} with authority: {} (routing via Envoy's cluster config)",
+                        "Using Envoy cluster: {} with authority: {} (routing via Envoy's cluster config)",
                         ext_authz_cluster, authz_service_authority
                     );
 
@@ -385,13 +381,15 @@ impl RootContext for GrpcAuthzRoot {
                     if fail_open {
                         // Rule 1: fail_open = true requires authz_enabled = false
                         if authz_enabled {
-                            error!("[grpc_authz_filter] FATAL: Configuration error - fail_open=true requires authz_enabled=false");
-                            error!("[grpc_authz_filter] When fail_open is true, authorization must be disabled (requests pass through without authz)");
+                            error!("FATAL: Configuration error - fail_open=true requires authz_enabled=false");
+                            error!("When fail_open is true, authorization must be disabled (requests pass through without authz)");
                             return false; // Signal Envoy to stop
                         }
 
-                        info!("[grpc_authz_filter] Fail-open mode: ENABLED - Authorization DISABLED (pass-through mode)");
-                        info!("[grpc_authz_filter] Requests will pass through directly to gRPC server without authorization");
+                        info!(
+                            "Fail-open mode: ENABLED - Authorization DISABLED (pass-through mode)"
+                        );
+                        info!("Requests will pass through directly to gRPC server without authorization");
 
                         self.fail_open = true;
                         self.authz_enabled = false;
@@ -399,31 +397,31 @@ impl RootContext for GrpcAuthzRoot {
 
                         // Do NOT load descriptor in pass-through mode (fail_open=true)
                         if descriptor_path.is_some() {
-                            warn!("[grpc_authz_filter] descriptor_path provided but ignored in pass-through mode (fail_open=true)");
-                            warn!("[grpc_authz_filter] Descriptor loading skipped - not needed for pass-through");
+                            warn!("descriptor_path provided but ignored in pass-through mode (fail_open=true)");
+                            warn!("Descriptor loading skipped - not needed for pass-through");
                         }
 
-                        info!("[grpc_authz_filter] Pass-through mode active - no descriptor loading, no authorization");
+                        info!("Pass-through mode active - no descriptor loading, no authorization");
                     } else {
                         // Rule 2: fail_open = false requires strict authorization setup
 
                         // Check authz_enabled
                         if !authz_enabled {
-                            error!("[grpc_authz_filter] FATAL: Configuration error - fail_open=false requires authz_enabled=true");
-                            error!("[grpc_authz_filter] When fail_open is false, authorization MUST be enabled");
+                            error!("FATAL: Configuration error - fail_open=false requires authz_enabled=true");
+                            error!("When fail_open is false, authorization MUST be enabled");
                             return false; // Signal Envoy to stop
                         }
 
                         // Check descriptor_path
                         if descriptor_path.is_none() {
-                            error!("[grpc_authz_filter] FATAL: Configuration error - fail_open=false requires descriptor_path to be set");
-                            error!("[grpc_authz_filter] Descriptor path is required in fail-closed mode");
+                            error!("FATAL: Configuration error - fail_open=false requires descriptor_path to be set");
+                            error!("Descriptor path is required in fail-closed mode");
                             return false; // Signal Envoy to stop
                         }
 
-                        info!("[grpc_authz_filter] Fail-closed mode: ENABLED - Authorization REQUIRED (strict mode)");
+                        info!("Fail-closed mode: ENABLED - Authorization REQUIRED (strict mode)");
                         info!(
-                            "[grpc_authz_filter] External authorization service: cluster={}",
+                            "External authorization service: cluster={}",
                             ext_authz_cluster
                         );
 
@@ -433,7 +431,7 @@ impl RootContext for GrpcAuthzRoot {
 
                         // Handle descriptor path (REQUIRED in fail-closed mode)
                         if let Some(path) = descriptor_path {
-                            debug!("[grpc_authz_filter] Descriptor path configured: {}", path);
+                            debug!("Descriptor path configured: {}", path);
                             self.descriptor_path = Some(path);
                             self.descriptor_load_failed = true; // Mark as failed until successfully loaded
                             self.descriptor_fetch_retries = 0;
@@ -442,28 +440,25 @@ impl RootContext for GrpcAuthzRoot {
                             self.set_tick_period(std::time::Duration::from_secs(
                                 DESCRIPTOR_FETCH_INITIAL_DELAY_SECS,
                             ));
-                            debug!("[grpc_authz_filter] Timer set for deferred descriptor loading ({}s delay, max {} retries)",
+                            debug!("Timer set for deferred descriptor loading ({}s delay, max {} retries)",
                                    DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, DEFAULT_MAX_RETRIES);
                         }
                     }
 
                     // Message type information logging
                     if self.request_message_type.is_some() {
-                        info!("[grpc_authz_filter] Request message type configured");
+                        info!("Request message type configured");
                     } else {
-                        info!("[grpc_authz_filter] Request message type: will auto-detect from gRPC path");
+                        info!("Request message type: will auto-detect from gRPC path");
                     }
                 }
                 Err(e) => {
-                    error!(
-                        "[grpc_authz_filter] FATAL: Failed to parse configuration: {}",
-                        e
-                    );
+                    error!("FATAL: Failed to parse configuration: {}", e);
                     return false; // Signal Envoy to stop on configuration parse error
                 }
             }
         } else {
-            error!("[grpc_authz_filter] FATAL: No plugin configuration provided");
+            error!("FATAL: No plugin configuration provided");
             return false; // Signal Envoy to stop if no configuration
         }
 
@@ -547,7 +542,6 @@ impl RootContext for GrpcAuthzRoot {
             // WebSocket tracking
             websocket_frame_count: 0,
             is_websocket_connection: false,
-            is_websocket_closing: false,
             ws_req_reassembly: crate::types::WsReassembly::default(),
             ws_resp_reassembly: crate::types::WsReassembly::default(),
         }))
@@ -569,7 +563,7 @@ impl RootContext for GrpcAuthzRoot {
 
             if self.descriptor_fetch_retries > self.descriptor_fetch_max_retries {
                 error!(
-                    "[grpc_authz_filter] Max retries ({}) exceeded for descriptor fetch",
+                    "Max retries ({}) exceeded for descriptor fetch",
                     self.descriptor_fetch_max_retries
                 );
                 self.descriptor_load_failed = true;
@@ -581,7 +575,7 @@ impl RootContext for GrpcAuthzRoot {
             let cluster_name = &self.ext_authz_cluster;
 
             debug!(
-                "[grpc_authz_filter] Fetching descriptor from HTTP (attempt {}/{}): cluster={} path={}",
+                "Fetching descriptor from HTTP (attempt {}/{}): cluster={} path={}",
                 self.descriptor_fetch_retries,
                 self.descriptor_fetch_max_retries,
                 cluster_name,
@@ -589,7 +583,7 @@ impl RootContext for GrpcAuthzRoot {
             );
 
             info!(
-                "[grpc_authz_filter] Requesting descriptor from cluster {} path {}",
+                "Requesting descriptor from cluster {} path {}",
                 cluster_name, descriptor_path
             );
 
@@ -608,7 +602,7 @@ impl RootContext for GrpcAuthzRoot {
             let descriptor_authority = &self.authz_service_authority;
 
             debug!(
-                "[grpc_authz_filter] Dispatching HTTP call: GET https://{}{} (cluster: {})",
+                "Dispatching HTTP call: GET https://{}{} (cluster: {})",
                 descriptor_authority, descriptor_path, cluster_name
             );
 
@@ -627,11 +621,11 @@ impl RootContext for GrpcAuthzRoot {
                     self.descriptor_http_call_id = Some(call_id);
                     self.descriptor_loading = true;
                     debug!(
-                        "[grpc_authz_filter] HTTP call dispatched successfully: call_id={}, URL=https://{}{}",
+                        "HTTP call dispatched successfully: call_id={}, URL=https://{}{}",
                         call_id, self.authz_service_authority, descriptor_path
                     );
                     info!(
-                        "[grpc_authz_filter] Descriptor fetch initiated (attempt {})",
+                        "Descriptor fetch initiated (attempt {})",
                         self.descriptor_fetch_retries
                     );
                     // Stop the timer once we've initiated the fetch (will be re-enabled if fetch fails)
@@ -639,7 +633,7 @@ impl RootContext for GrpcAuthzRoot {
                 }
                 Err(e) => {
                     error!(
-                        "[grpc_authz_filter] Failed to dispatch descriptor fetch for {} via cluster {} (attempt {}): {:?} — InternalFailure here usually means the cluster has no healthy endpoints or is missing from the Envoy config",
+                        "Failed to dispatch descriptor fetch for {} via cluster {} (attempt {}): {:?} — InternalFailure here usually means the cluster has no healthy endpoints or is missing from the Envoy config",
                         descriptor_path, self.ext_authz_cluster, self.descriptor_fetch_retries, e
                     );
                     self.descriptor_load_failed = true;

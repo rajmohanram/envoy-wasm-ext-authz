@@ -225,7 +225,7 @@ impl GrpcAuthzFilter {
                 .push((":authority".to_string(), authority.to_string()));
         } else {
             // This should rarely happen as we inject authority for responses
-            error!("[grpc_authz_filter] CRITICAL: No :authority header found");
+            error!("CRITICAL: No :authority header found");
             // Use cluster name as fallback (should never reach here)
             self.authz_header_storage
                 .push((":authority".to_string(), self.ext_authz_cluster.clone()));
@@ -363,7 +363,7 @@ impl GrpcAuthzFilter {
         let grpc_service_path = self.grpc_service_path.clone();
 
         if http_method.is_some() && http_path.is_some() {
-            debug!("[grpc_authz_filter] Building gRPC authz header template ({direction})");
+            debug!("Building gRPC authz header template ({direction})");
         }
 
         // For response authz, forward response headers but inject the request's
@@ -503,10 +503,7 @@ impl GrpcAuthzFilter {
 
         // Use configured Envoy cluster for authz calls
         let cluster_name = &self.ext_authz_cluster;
-        debug!(
-            "[grpc_authz_filter] Using Envoy cluster: {} for authz call",
-            cluster_name
-        );
+        debug!("Using Envoy cluster: {} for authz call", cluster_name);
 
         // Dispatch HTTP call. P5: send the caller's JSON bytes directly — no
         // staging copy into an intermediate buffer (the host serializes the body
@@ -547,7 +544,7 @@ impl GrpcAuthzFilter {
             // Fail-open: log warning and allow
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] {} in {} message. Allowing (fail-open)",
+                "{} in {} message. Allowing (fail-open)",
                 error_type,
                 direction
             );
@@ -556,7 +553,7 @@ impl GrpcAuthzFilter {
             // Fail-closed: log error, send response, and pause
             error_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] {} in {} message. Denying (fail-closed)",
+                "{} in {} message. Denying (fail-closed)",
                 error_type,
                 direction
             );
@@ -610,7 +607,12 @@ impl GrpcAuthzFilter {
     /// exactly one local response; the rest are suppressed (proxy-wasm permits
     /// only one, and a second `send_http_response` on a replied stream is
     /// undefined). The first denial wins.
-    fn respond_once(&mut self, status: u32, headers: Vec<(&str, &str)>, body: Option<&[u8]>) {
+    pub(crate) fn respond_once(
+        &mut self,
+        status: u32,
+        headers: Vec<(&str, &str)>,
+        body: Option<&[u8]>,
+    ) {
         if !self.begin_response() {
             return;
         }
@@ -680,7 +682,7 @@ impl GrpcAuthzFilter {
     /// also forwarded uninspected.
     pub(crate) fn forward_uninspected(&self, reason: &DenyReason, is_response: bool) -> Action {
         warn!(
-            "[grpc_authz_filter] AUTHZ_BYPASS({}): forwarding uninspectable gRPC message without authz inspection ({}) reason={}",
+            "AUTHZ_BYPASS({}): forwarding uninspectable gRPC message without authz inspection ({}) reason={}",
             dir_tag(is_response),
             self.grpc_identity(),
             reason.label().to_uppercase()
@@ -704,7 +706,7 @@ impl GrpcAuthzFilter {
         is_response: bool,
     ) -> Action {
         error!(
-            "[grpc_authz_filter] AUTHZ_DENY({}): denying uninspectable gRPC message fail-closed ({}) reason={}",
+            "AUTHZ_DENY({}): denying uninspectable gRPC message fail-closed ({}) reason={}",
             dir_tag(is_response),
             self.grpc_identity(),
             reason.label().to_uppercase()
@@ -737,8 +739,11 @@ impl GrpcAuthzFilter {
         if self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] Allowing uninspectable {} message ({}) — deny_on_uninspectable={}, fail_open={}",
-                dir_tag(is_response), reason.label(), self.deny_on_uninspectable, self.fail_open
+                "Allowing uninspectable {} message ({}) — deny_on_uninspectable={}, fail_open={}",
+                dir_tag(is_response),
+                reason.label(),
+                self.deny_on_uninspectable,
+                self.fail_open
             );
             return Action::Continue;
         }
@@ -772,7 +777,7 @@ impl GrpcAuthzFilter {
             return None;
         }
         error!(
-            "[grpc_authz_filter] Authz body too large ({} > {} bytes); denying (cannot inspect)",
+            "Authz body too large ({} > {} bytes); denying (cannot inspect)",
             len, self.max_authz_request_size
         );
         self.send_http_response(
@@ -869,14 +874,14 @@ impl GrpcAuthzFilter {
         if self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] {} authz call failed: {:?}. Allowing (fail-open)",
+                "{} authz call failed: {:?}. Allowing (fail-open)",
                 direction,
                 e
             );
         } else {
             error_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] {} authz service unavailable: {:?}. Denying (fail-closed)",
+                "{} authz service unavailable: {:?}. Denying (fail-closed)",
                 direction,
                 e
             );

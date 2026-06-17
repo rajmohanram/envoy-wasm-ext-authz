@@ -351,10 +351,6 @@ pub struct GrpcAuthzFilter {
     /// Flag indicating WebSocket connection is established (after 101 upgrade)
     pub is_websocket_connection: bool,
 
-    /// Flag indicating WebSocket is in closing state (Close frame received)
-    /// RFC 6455 §7.1.2: After receiving Close, no more data frames should be processed
-    pub is_websocket_closing: bool,
-
     /// Reassembly state for fragmented client→server WebSocket messages.
     pub ws_req_reassembly: WsReassembly,
     /// Reassembly state for fragmented server→client WebSocket messages.
@@ -463,7 +459,6 @@ impl GrpcAuthzFilter {
             ws_authz_headers_response: None,
             websocket_frame_count: 0,
             is_websocket_connection: false,
-            is_websocket_closing: false,
             ws_req_reassembly: WsReassembly::default(),
             ws_resp_reassembly: WsReassembly::default(),
         }

@@ -54,10 +54,7 @@ impl GrpcAuthzFilter {
     /// - `body_size`: Size of the authorization response body
     /// - `is_response`: true if this is response authorization, false for request
     pub fn handle_authz_response(&mut self, body_size: usize, is_response: bool) {
-        debug!(
-            "[grpc_authz_filter] handle_authz_response called: body_size={}",
-            body_size
-        );
+        debug!("handle_authz_response called: body_size={}", body_size);
 
         // Traffic class for metrics — the original request's class, independent of
         // whether the authz *response* is well-formed. Resolved once and used on
@@ -71,7 +68,7 @@ impl GrpcAuthzFilter {
             if self.fail_open {
                 warn_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] Authz response too large. Allowing (fail-open)"
+                    "Authz response too large. Allowing (fail-open)"
                 );
                 crate::metrics::allowed(proto);
                 // Resume the correct context based on is_response parameter
@@ -84,7 +81,7 @@ impl GrpcAuthzFilter {
             } else {
                 error_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] Authz response too large. Denying (fail-closed)"
+                    "Authz response too large. Denying (fail-closed)"
                 );
                 crate::metrics::denied(proto);
                 self.send_authz_deny("Permission denied: authz response too large");
@@ -94,7 +91,7 @@ impl GrpcAuthzFilter {
 
         if let Some(body) = self.get_http_call_response_body(0, body_size) {
             debug!(
-                "[grpc_authz_filter] Authz response body received: {} bytes, first 100: {:?}",
+                "Authz response body received: {} bytes, first 100: {:?}",
                 body.len(),
                 String::from_utf8_lossy(&body[..body.len().min(100)])
             );
@@ -103,7 +100,7 @@ impl GrpcAuthzFilter {
                     if allowed {
                         crate::metrics::allowed(proto);
                         if log::log_enabled!(log::Level::Debug) {
-                            debug!("[grpc_authz_filter] AUTHZ ALLOW: {}", self.authz_subject());
+                            debug!("AUTHZ ALLOW: {}", self.authz_subject());
                         }
                         // Resume the correct context based on is_response parameter
                         if is_response {
@@ -119,14 +116,14 @@ impl GrpcAuthzFilter {
                         if self.grpc_method_type.is_some() {
                             let id = self.grpc_identity();
                             warn!(
-                                "[grpc_authz_filter] AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
+                                "AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
                                 crate::authz::dir_tag(is_response),
                                 id,
                                 reason
                             );
                         } else {
                             warn!(
-                                "[grpc_authz_filter] AUTHZ_DENY({}): denying ({}) reason={}",
+                                "AUTHZ_DENY({}): denying ({}) reason={}",
                                 crate::authz::dir_tag(is_response),
                                 self.authz_subject(),
                                 reason
@@ -141,7 +138,7 @@ impl GrpcAuthzFilter {
                     if self.fail_open {
                         warn_sampled!(
                             LOG_SAMPLE_EVERY,
-                            "[grpc_authz_filter] Failed to parse authz response: {}. Allowing (fail-open)",
+                            "Failed to parse authz response: {}. Allowing (fail-open)",
                             e
                         );
                         crate::metrics::allowed(proto);
@@ -154,7 +151,7 @@ impl GrpcAuthzFilter {
                     } else {
                         error_sampled!(
                             LOG_SAMPLE_EVERY,
-                            "[grpc_authz_filter] Failed to parse authz response: {}. Denying (fail-closed)",
+                            "Failed to parse authz response: {}. Denying (fail-closed)",
                             e
                         );
                         crate::metrics::denied(proto);
@@ -167,7 +164,7 @@ impl GrpcAuthzFilter {
             if self.fail_open {
                 warn_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] No response from authz service. Allowing (fail-open)"
+                    "No response from authz service. Allowing (fail-open)"
                 );
                 crate::metrics::allowed(proto);
                 // Resume the correct context based on is_response parameter
@@ -179,7 +176,7 @@ impl GrpcAuthzFilter {
             } else {
                 error_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] No response from authz service. Denying (fail-closed)"
+                    "No response from authz service. Denying (fail-closed)"
                 );
                 crate::metrics::denied(proto);
                 self.send_authz_unavailable("Service unavailable: no authz response");
