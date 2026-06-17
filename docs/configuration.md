@@ -150,7 +150,10 @@ parsed into `PluginConfig` (`wasm-plugin/src/config.rs`).
 | `max_parallel_authz`      | `50`            | Max in-flight authz calls per stream (messages dispatched per body callback). `0` = default. Tune to the authz-service/WAF capacity.                |
 | `max_global_inflight_authz` | `128`         | Per-worker cap on total in-flight authz calls across all streams (soft cap; applies backpressure). `0` = default. Size so cap × worker count fits the authz cluster's circuit breakers. |
 | `authz_timeout_ms`        | `5000`          | Per-message authz HTTP call timeout (ms). `0` = default. Lower (250–1000) in production so a slow WAF verdict doesn't stall a stream.                |
+| `authz_direction`         | `request`       | Which direction(s) to inspect. `request` (default): decode/parse and forward **only** the client→server direction to the authz service; server→client responses pass through untouched (matches the legacy transcoder's request-only blocking). `both`: also inspect responses (must be set explicitly). Applies to gRPC, WebSocket, and REST/other. |
 | `log_level`               | `info`          | `trace` \| `debug` \| `info` \| `warn`/`warning` \| `error` \| `critical`.                                                                          |
+
+> **Note:** decoded gRPC messages are sent to the authz service/WAF as **canonical proto3 JSON** (camelCase fields, defaults omitted, 64-bit ints as strings, enums as names, `bytes` as base64, maps as objects) — the same shape Envoy's `grpc_json_transcoder` produces, so WAF rule tuning carries over from the legacy transcoding model.
 
 ### Production logging
 

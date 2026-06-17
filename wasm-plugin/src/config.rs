@@ -49,6 +49,7 @@ pub struct PluginConfig {
     pub max_global_inflight_authz: Option<usize>, // Per-worker cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
     pub authz_timeout_ms: Option<u64>, // Per-message authz HTTP call timeout in ms (default: DEFAULT_AUTHZ_TIMEOUT_MS = 5000). Lower (e.g. 250–1000) in production so a slow WAF verdict doesn't stall a stream.
     pub max_authz_request_bytes: Option<usize>, // Per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
+    pub authz_direction: Option<String>, // Which direction(s) to inspect: "request" (default — inspect/forward only the client→server direction to the authz service) or "both" (also inspect server→client responses). "both" must be set explicitly.
     pub log_level: Option<String>,
 }
 
@@ -65,6 +66,7 @@ pub struct GrpcAuthzRoot {
     pub authz_enabled: bool,
     pub fail_open: bool,                 // Default true for safety
     pub deny_on_uninspectable: bool,     // Default true: deny messages that can't be inspected
+    pub inspect_responses: bool, // authz_direction: false = "request" (default, client→server only); true = "both"
     pub max_parallel_authz: usize, // Max in-flight authz calls per stream (0 = use MAX_PARALLEL_AUTHZ default)
     pub authz_timeout_ms: u64, // Per-message authz call timeout in ms (0 = use DEFAULT_AUTHZ_TIMEOUT_MS)
     pub max_authz_request_size: usize, // Per-message authz inspection cap in bytes (0 = use DEFAULT_MAX_AUTHZ_REQUEST_SIZE; hard-capped at MAX_BODY_SIZE)
@@ -291,6 +293,36 @@ impl RootContext for GrpcAuthzRoot {
                     let authz_enabled = config.authz_enabled.unwrap_or(false);
                     // Default to deny when a message cannot be inspected.
                     self.deny_on_uninspectable = config.deny_on_uninspectable.unwrap_or(true);
+                    // Direction-aware inspection. Default "request": only the
+                    // client→server direction is decoded/parsed and forwarded to the
+                    // authz service; server→client responses pass through untouched.
+                    // "both" must be set explicitly to also inspect responses. An
+                    // unrecognized value falls back to the safe default with a warning.
+                    self.inspect_responses = match config
+                        .authz_direction
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        None | Some("request") => false,
+                        Some("both") => true,
+                        Some(other) => {
+                            warn!(
+                                "[grpc_authz_filter] invalid authz_direction '{}' (want 'request' or 'both'); defaulting to 'request'",
+                                other
+                            );
+                            false
+                        }
+                    };
+                    info!(
+                        "[grpc_authz_filter] authz_direction: {} (response inspection {})",
+                        if self.inspect_responses {
+                            "both"
+                        } else {
+                            "request"
+                        },
+                        if self.inspect_responses { "ON" } else { "OFF" }
+                    );
                     // In-flight authz cap per stream; a configured 0 falls back to the default.
                     self.max_parallel_authz = config
                         .max_parallel_authz
@@ -462,6 +494,7 @@ impl RootContext for GrpcAuthzRoot {
             response_verdicts: crate::types::BatchVerdicts::default(),
             fail_open: self.fail_open,
             deny_on_uninspectable: self.deny_on_uninspectable,
+            inspect_responses: self.inspect_responses,
             // Guard against an unconfigured root (Default = 0): always hand the
             // filter a sane in-flight cap.
             max_parallel_authz: if self.max_parallel_authz == 0 {

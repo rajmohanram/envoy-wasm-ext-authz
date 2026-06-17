@@ -23,14 +23,6 @@ pub const DEFAULT_MAX_AUTHZ_REQUEST_SIZE: usize = 1_048_576;
 /// Enforced at authz.rs when receiving authorization decisions
 pub const MAX_AUTHZ_RESPONSE_SIZE: usize = 65_536;
 
-/// Maximum bytes field size in protobuf messages for base64 encoding (64KB)
-/// Used in utils.rs to prevent excessive memory allocation for byte fields
-pub const MAX_BYTES_FIELD_SIZE: usize = 65_536;
-
-/// Maximum array items in repeated fields to prevent DOS (1000 items)
-/// Used in utils.rs when converting protobuf lists to JSON
-pub const MAX_ARRAY_ITEMS: usize = 1_000;
-
 // ============================================================================
 // Security: String Length Limits
 // ============================================================================
@@ -46,14 +38,6 @@ pub const MAX_NAME_LENGTH: usize = 256;
 /// Maximum base64 input size for descriptor configuration (1MB)
 /// Used in utils.rs to prevent excessive memory allocation
 pub const MAX_BASE64_INPUT: usize = 1_048_576;
-
-// ============================================================================
-// Security: Recursion and Depth Limits
-// ============================================================================
-
-/// Maximum recursion depth for protobuf message to JSON conversion
-/// Prevents stack overflow from deeply nested messages
-pub const MAX_RECURSION_DEPTH: usize = 32;
 
 // ============================================================================
 // Network: Timeout and Retry Configuration
