@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.9.1...wasm-plugin-v0.10.0) (2026-06-17)
+
+
+### Features
+
+* **wasm-plugin:** indefinite descriptor retry + mandatory periodic re-fetch ([#87](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/87)) ([9137b5c](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/9137b5cef939b3b3f661662acd44fbb46bd053bc))
+
 ## [0.9.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.9.0...wasm-plugin-v0.9.1) (2026-06-17)
 
 
