@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.7.1...wasm-plugin-v0.8.0) (2026-06-17)
+
+
+### Features
+
+* **wasm-plugin:** forward-uninspectable + inspect-before-forward + direction-tagged AUTHZ logs ([#75](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/75)) ([90bb9dd](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/90bb9dd4a7b5df2a314d6b52f2c314177467c796))
+
 ## [0.7.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.7.0...wasm-plugin-v0.7.1) (2026-06-16)
 
 
