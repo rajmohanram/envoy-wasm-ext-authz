@@ -274,12 +274,6 @@ func (l *Logger) Error(format string, v ...any) {
 	}
 }
 
-// Fatal logs an error and exits
-func (l *Logger) Fatal(format string, v ...any) {
-	msg := fmt.Sprintf(format, v...)
-	l.logger.Fatal().Msg(msg)
-}
-
 // IsStructured reports whether JSON structured output is enabled (LOG_FORMAT=json).
 // Callers can use it to emit field-level entries via Entry() in json mode and
 // fall back to human-readable printf logging in console mode.
@@ -321,12 +315,6 @@ func (l *Logger) Entry(level LogLevel) *Entry {
 // Str adds a string field.
 func (e *Entry) Str(key, val string) *Entry {
 	e.event = e.event.Str(key, val)
-	return e
-}
-
-// Int adds an integer field.
-func (e *Entry) Int(key string, val int) *Entry {
-	e.event = e.event.Int(key, val)
 	return e
 }
 
