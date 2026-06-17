@@ -132,7 +132,7 @@ impl GrpcAuthzFilter {
         }
 
         debug!(
-            "[grpc_authz_filter] [WebSocket] Parsing request frames from {} bytes",
+            "[WebSocket] Parsing request frames from {} bytes",
             self.request_body.len()
         );
 
@@ -164,7 +164,7 @@ impl GrpcAuthzFilter {
         }
 
         debug!(
-            "[grpc_authz_filter] [WebSocket] Parsing response frames from {} bytes",
+            "[WebSocket] Parsing response frames from {} bytes",
             self.response_buffer.len()
         );
 
@@ -197,16 +197,11 @@ impl GrpcAuthzFilter {
     /// - `Action::Pause` - Authorization dispatched, wait for callbacks
     /// - `Action::Continue` - No authorization needed or parse error (fail-open)
     fn authorize_websocket_frames(&mut self, is_request: bool, config: &ParserConfig) -> Action {
-        // RFC 6455 §7.1.2: Stop processing data frames after Close received
-        if self.is_websocket_closing {
-            debug!("[grpc_authz_filter] [WebSocket] Connection closing, skipping frame processing");
-            // Clean up buffer even when closing to prevent memory accumulation
-            let buffer_len = self.ws_buffer(is_request).len();
-            if buffer_len > 0 {
-                self.drain_processed_bytes(buffer_len, is_request);
-            }
-            return Action::Continue;
-        }
+        // NOTE: we deliberately keep inspecting data frames even after a Close frame.
+        // A peer must not send data after Close (RFC 6455 §7.1.2), but the filter must
+        // not *trust* it to stop: short-circuiting to Continue here would forward any
+        // post-close data uninspected (a WAF bypass). Control frames pass through the
+        // normal path below; data frames are always inspected.
 
         // Parse all complete frames from the direction's buffer with RFC 6455
         // validation. The borrow is scoped to just the parse call: the parser
@@ -223,11 +218,7 @@ impl GrpcAuthzFilter {
         let (frames, bytes_consumed) = match parse_result {
             Ok(result) => result,
             Err(e) => {
-                error_sampled!(
-                    LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] [WebSocket] Frame parse error: {:?}",
-                    e
-                );
+                error_sampled!(LOG_SAMPLE_EVERY, "[WebSocket] Frame parse error: {:?}", e);
                 return self.deny_or_forward_ws_uninspectable(
                     is_request,
                     DenyReason::WebSocketFrameInvalid,
@@ -237,15 +228,13 @@ impl GrpcAuthzFilter {
         };
 
         if frames.is_empty() {
-            debug!(
-                "[grpc_authz_filter] [WebSocket] No complete frames yet - waiting for more data"
-            );
+            debug!("[WebSocket] No complete frames yet - waiting for more data");
             return Action::Continue;
         }
         crate::metrics::frame_decode_websocket_us(frame_decode_us);
 
         debug!(
-            "[grpc_authz_filter] [WebSocket] Parsed {} frames ({} bytes consumed)",
+            "[WebSocket] Parsed {} frames ({} bytes consumed)",
             frames.len(),
             bytes_consumed
         );
@@ -258,9 +247,6 @@ impl GrpcAuthzFilter {
         // Update frame counter for all parsed frames
         self.increment_frame_counter(frames.len());
 
-        // Check for Close frames and update state (RFC 6455 close handshake)
-        self.check_for_close_frames(&frames);
-
         // Reassemble fragmented messages and collect complete data frames to
         // authorize (control frames pass through; fragments are held until final).
         // The cap tracks the configurable per-message authz size limit (+1 so an
@@ -270,11 +256,7 @@ impl GrpcAuthzFilter {
             match reassemble_messages(self.ws_reassembly_mut(is_request), &frames, cap) {
                 Ok(f) => f,
                 Err(reason) => {
-                    error_sampled!(
-                        LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] [WebSocket] {}",
-                        reason
-                    );
+                    error_sampled!(LOG_SAMPLE_EVERY, "[WebSocket] {}", reason);
                     return self.deny_or_forward_ws_uninspectable(
                         is_request,
                         DenyReason::WebSocketFrameInvalid,
@@ -298,29 +280,6 @@ impl GrpcAuthzFilter {
     /// Tracks total number of frames seen (including control frames).
     fn increment_frame_counter(&mut self, count: usize) {
         self.websocket_frame_count += count;
-    }
-
-    /// Check for Close frames and update connection state
-    ///
-    /// RFC 6455 §7.1.2: After receiving a Close frame, the endpoint must not
-    /// send any more data frames. The connection is in closing state.
-    ///
-    /// # Arguments
-    /// * `frames` - All parsed frames from buffer
-    ///
-    /// # Implementation Note
-    /// This sets `is_websocket_closing` flag which prevents further data frame processing.
-    /// The actual Close frame response is handled by Envoy's WebSocket proxy.
-    fn check_for_close_frames(&mut self, frames: &[WebSocketFrame]) {
-        for frame in frames {
-            if frame.opcode == WebSocketOpCode::Close {
-                debug!(
-                    "[grpc_authz_filter] [WebSocket] Close frame received, marking connection as closing"
-                );
-                self.is_websocket_closing = true;
-                break; // Once closing, no need to check remaining frames
-            }
-        }
     }
 
     /// Per-direction raw frame buffer accessor (client→server vs server→client).
@@ -415,7 +374,7 @@ impl GrpcAuthzFilter {
             Ok(call_id) => {
                 self.track_pending_frame_authz(call_id, is_request);
                 debug!(
-                    "[grpc_authz_filter] [WebSocket] {} frame #{} authz dispatched (call_id: {})",
+                    "[WebSocket] {} frame #{} authz dispatched (call_id: {})",
                     direction, self.websocket_frame_count, call_id
                 );
                 Action::Pause
@@ -423,7 +382,7 @@ impl GrpcAuthzFilter {
             Err(e) => {
                 warn_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] [WebSocket] Failed to dispatch {} authz: {:?}",
+                    "[WebSocket] Failed to dispatch {} authz: {:?}",
                     direction,
                     e
                 );
@@ -541,17 +500,17 @@ impl GrpcAuthzFilter {
         if self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] [WebSocket] {}. Allowing (fail-open)",
+                "[WebSocket] {}. Allowing (fail-open)",
                 error_msg
             );
             Action::Continue
         } else {
             error_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] [WebSocket] {}. Denying (fail-closed)",
+                "[WebSocket] {}. Denying (fail-closed)",
                 error_msg
             );
-            self.send_http_response(http_code, vec![("content-type", "text/plain")], Some(body));
+            self.respond_once(http_code, vec![("content-type", "text/plain")], Some(body));
             Action::Pause
         }
     }
@@ -580,25 +539,25 @@ impl GrpcAuthzFilter {
         if self.fail_open {
             warn_sampled!(
                 LOG_SAMPLE_EVERY,
-                "[grpc_authz_filter] Allowing uninspectable WebSocket {} message ({}) — deny_on_uninspectable={}, fail_open={}",
+                "Allowing uninspectable WebSocket {} message ({}) — deny_on_uninspectable={}, fail_open={}",
                 dir, path, self.deny_on_uninspectable, self.fail_open
             );
             return Action::Continue;
         }
         if !self.deny_on_uninspectable {
             warn!(
-                "[grpc_authz_filter] AUTHZ_BYPASS({}): forwarding uninspectable WebSocket message without authz inspection ({}) reason={}",
+                "AUTHZ_BYPASS({}): forwarding uninspectable WebSocket message without authz inspection ({}) reason={}",
                 dir, path, label
             );
             crate::metrics::uninspectable_allowed(reason.metric());
             return Action::Continue;
         }
         error!(
-            "[grpc_authz_filter] AUTHZ_DENY({}): denying uninspectable WebSocket message fail-closed ({}) reason={}",
+            "AUTHZ_DENY({}): denying uninspectable WebSocket message fail-closed ({}) reason={}",
             dir, path, label
         );
         crate::metrics::uninspectable_denied(reason.metric());
-        self.send_http_response(403, vec![("content-type", "text/plain")], Some(deny_body));
+        self.respond_once(403, vec![("content-type", "text/plain")], Some(deny_body));
         Action::Pause
     }
 
@@ -626,7 +585,7 @@ impl GrpcAuthzFilter {
 
         buffer.drain(0..bytes_consumed);
         debug!(
-            "[grpc_authz_filter] [WebSocket] Drained {} bytes from {} buffer, now: {} bytes",
+            "[WebSocket] Drained {} bytes from {} buffer, now: {} bytes",
             bytes_consumed,
             direction,
             buffer.len()
@@ -662,7 +621,7 @@ impl GrpcAuthzFilter {
 
         if pending_count > 0 {
             debug!(
-                "[grpc_authz_filter] [WebSocket] Pausing {} for {} authorizations",
+                "[WebSocket] Pausing {} for {} authorizations",
                 direction_str(is_request),
                 pending_count
             );
@@ -720,7 +679,7 @@ impl GrpcAuthzFilter {
             self.verdicts_mut(is_response).allowed += 1;
             crate::metrics::allowed(proto);
             debug!(
-                "[grpc_authz_filter] [WebSocket] {} frame #{} authorized (call_id: {})",
+                "[WebSocket] {} frame #{} authorized (call_id: {})",
                 direction, frame_index, token_id
             );
         } else {
@@ -731,7 +690,7 @@ impl GrpcAuthzFilter {
                 .clone()
                 .unwrap_or_else(|| "/ws/".to_string());
             error!(
-                "[grpc_authz_filter] AUTHZ_DENY({}): denying WebSocket message ({}) reason={}",
+                "AUTHZ_DENY({}): denying WebSocket message ({}) reason={}",
                 crate::authz::dir_tag(is_response),
                 path,
                 reason

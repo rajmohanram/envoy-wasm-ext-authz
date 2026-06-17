@@ -342,35 +342,28 @@ pub fn extract_http_annotation(method: &MethodDescriptor) -> Option<(String, Str
     // Get the method options as a DynamicMessage
     let options = method.options();
 
-    debug!(
-        "[grpc_authz_filter] Extracting HTTP annotation from method: {}",
-        method.name()
-    );
+    debug!("Extracting HTTP annotation from method: {}", method.name());
 
     // Get the extension descriptor for google.api.http
     let http_extension = options
         .descriptor()
         .get_extension(GOOGLE_API_HTTP_EXTENSION)?;
 
-    debug!("[grpc_authz_filter] Found HTTP annotation extension");
+    debug!("Found HTTP annotation extension");
 
     // Get the value of the extension using get_extension on the message
     let http_rule_value = options.get_extension(&http_extension);
 
     // The http_rule_value should be a Message representing google.api.HttpRule
     if let prost_reflect::Value::Message(http_rule) = http_rule_value.as_ref() {
-        debug!("[grpc_authz_filter] HTTP rule is a message, checking fields...");
+        debug!("HTTP rule is a message, checking fields...");
         // HttpRule has a oneof pattern with fields: get(2), put(3), post(4), delete(5), patch(6)
         // Iterate through all fields and check for HTTP method patterns
         for field in http_rule.descriptor().fields() {
             let field_num = field.number();
             let value = http_rule.get_field(&field);
 
-            debug!(
-                "[grpc_authz_filter] Checking field {}: {:?}",
-                field_num,
-                field.name()
-            );
+            debug!("Checking field {}: {:?}", field_num, field.name());
 
             if let prost_reflect::Value::String(path) = value.as_ref() {
                 if !path.is_empty() {
@@ -383,20 +376,14 @@ pub fn extract_http_annotation(method: &MethodDescriptor) -> Option<(String, Str
                         _ => continue,
                     };
 
-                    debug!(
-                        "[grpc_authz_filter] HTTP annotation: {} {}",
-                        method_name, path
-                    );
+                    debug!("HTTP annotation: {} {}", method_name, path);
                     return Some((method_name.to_string(), path.to_string()));
                 }
             }
         }
-        debug!("[grpc_authz_filter] No HTTP method field found in HTTP rule");
+        debug!("No HTTP method field found in HTTP rule");
     } else {
-        debug!(
-            "[grpc_authz_filter] HTTP rule value is not a message: {:?}",
-            http_rule_value
-        );
+        debug!("HTTP rule value is not a message: {:?}", http_rule_value);
     }
 
     None

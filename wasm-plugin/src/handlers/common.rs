@@ -130,14 +130,14 @@ impl GrpcAuthzFilter {
         let out = crate::utils::decompress(payload, encoding, crate::constants::MAX_BODY_SIZE);
         match &out {
             Ok(plain) => debug!(
-                "[grpc_authz_filter] decompressed {} frame: {} -> {} bytes (encoding={:?})",
+                "decompressed {} frame: {} -> {} bytes (encoding={:?})",
                 if is_response { "response" } else { "request" },
                 payload.len(),
                 plain.len(),
                 encoding,
             ),
             Err(reason) => debug!(
-                "[grpc_authz_filter] decompress failed ({}): {} bytes, encoding={:?}",
+                "decompress failed ({}): {} bytes, encoding={:?}",
                 reason,
                 payload.len(),
                 encoding,
@@ -170,7 +170,7 @@ impl GrpcAuthzFilter {
                 match DynamicMessage::decode(message_descriptor.as_ref().clone(), bytes.as_ref()) {
                     Ok(dynamic_msg) => return self.call_authz(&dynamic_msg, transcode_start_us),
                     Err(e) => {
-                        debug!("[grpc_authz_filter] Failed to decode request: {}", e);
+                        debug!("Failed to decode request: {}", e);
                         return self.deny_uninspectable(DenyReason::DecodeFailed, false);
                     }
                 }
@@ -245,7 +245,7 @@ impl GrpcAuthzFilter {
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
-                            "[grpc_authz_filter] Decoded request msg #{}, dispatching parallel authz",
+                            "Decoded request msg #{}, dispatching parallel authz",
                             self.message_count
                         );
                         return self
@@ -253,7 +253,7 @@ impl GrpcAuthzFilter {
                     }
                     Err(e) => {
                         debug!(
-                            "[grpc_authz_filter] Failed to decode request msg #{}: {}",
+                            "Failed to decode request msg #{}: {}",
                             self.message_count, e
                         );
                         return self.deny_uninspectable(DenyReason::DecodeFailed, false);
@@ -301,7 +301,7 @@ impl GrpcAuthzFilter {
         let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
 
         debug!(
-            "[grpc_authz_filter] Dispatching parallel authz for request msg #{}: {}",
+            "Dispatching parallel authz for request msg #{}: {}",
             self.message_count, service_method
         );
 
@@ -328,7 +328,7 @@ impl GrpcAuthzFilter {
                 // `pending` is an O(n) scan; inlining it as a `debug!` arg keeps it lazy —
                 // the log macro skips arg evaluation entirely when debug is disabled.
                 debug!(
-                    "[grpc_authz_filter] Parallel authz dispatched for request msg #{} (call_id: {}, pending: {})",
+                    "Parallel authz dispatched for request msg #{} (call_id: {}, pending: {})",
                     current_message_index,
                     call_id,
                     self.pending_authz
@@ -345,14 +345,14 @@ impl GrpcAuthzFilter {
                 if self.fail_open {
                     warn_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}. Allowing (fail-open)",
+                        "Failed to dispatch parallel authz for request msg #{}: {:?}. Allowing (fail-open)",
                         current_message_index, e
                     );
                     Action::Continue
                 } else {
                     error_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch parallel authz for request msg #{}: {:?}. Denying (fail-closed)",
+                        "Failed to dispatch parallel authz for request msg #{}: {:?}. Denying (fail-closed)",
                         current_message_index, e
                     );
                     self.send_authz_unavailable("Service unavailable: authz dispatch failed");
@@ -384,7 +384,7 @@ impl GrpcAuthzFilter {
         }
 
         debug!(
-            "[grpc_authz_filter] decode_and_authorize_response_parallel: msg #{}, bytes len={}",
+            "decode_and_authorize_response_parallel: msg #{}, bytes len={}",
             self.message_count,
             frame.payload.len()
         );
@@ -402,7 +402,7 @@ impl GrpcAuthzFilter {
                 ) {
                     Ok(dynamic_msg) => {
                         debug!(
-                            "[grpc_authz_filter] Decoded response msg #{}, dispatching parallel authz",
+                            "Decoded response msg #{}, dispatching parallel authz",
                             self.message_count
                         );
                         // Dispatch parallel authorization
@@ -411,7 +411,7 @@ impl GrpcAuthzFilter {
                     }
                     Err(e) => {
                         debug!(
-                            "[grpc_authz_filter] Failed to decode response msg #{}: {}",
+                            "Failed to decode response msg #{}: {}",
                             self.message_count, e
                         );
                         return self.deny_uninspectable(DenyReason::DecodeFailed, true);
@@ -458,7 +458,7 @@ impl GrpcAuthzFilter {
 
         // PII Protection: Mask sensitive data in debug logs
         debug!(
-            "[grpc_authz_filter] Response msg #{} JSON (masked): {}",
+            "Response msg #{} JSON (masked): {}",
             self.message_count,
             mask_json_for_logging(&self.json_buffer)
         );
@@ -466,7 +466,7 @@ impl GrpcAuthzFilter {
         let service_method = self.cached_service_method.as_deref().unwrap_or("unknown");
 
         debug!(
-            "[grpc_authz_filter] Dispatching parallel authz for response msg #{}: {}",
+            "Dispatching parallel authz for response msg #{}: {}",
             self.message_count, service_method
         );
 
@@ -494,7 +494,7 @@ impl GrpcAuthzFilter {
                 // `pending` is an O(n) scan; inlining it as a `debug!` arg keeps it lazy —
                 // the log macro skips arg evaluation entirely when debug is disabled.
                 debug!(
-                    "[grpc_authz_filter] Parallel authz dispatched for msg #{} (call_id: {}, pending: {})",
+                    "Parallel authz dispatched for msg #{} (call_id: {}, pending: {})",
                     current_message_index,
                     call_id,
                     self.pending_authz
@@ -511,14 +511,15 @@ impl GrpcAuthzFilter {
                 if self.fail_open {
                     warn_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}. Allowing (fail-open)",
-                        current_message_index, e
+                        "Failed to dispatch parallel authz for msg #{}: {:?}. Allowing (fail-open)",
+                        current_message_index,
+                        e
                     );
                     Action::Continue
                 } else {
                     error_sampled!(
                         LOG_SAMPLE_EVERY,
-                        "[grpc_authz_filter] Failed to dispatch parallel authz for msg #{}: {:?}. Denying (fail-closed)",
+                        "Failed to dispatch parallel authz for msg #{}: {:?}. Denying (fail-closed)",
                         current_message_index, e
                     );
                     self.send_authz_unavailable("Service unavailable: authz dispatch failed");

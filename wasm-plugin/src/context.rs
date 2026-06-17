@@ -123,7 +123,7 @@ impl Context for GrpcAuthzFilter {
                         "request"
                     };
                     debug!(
-                        "[grpc_authz_filter] {}{} #{} authz callback (latency: {}ms, call_id: {})",
+                        "{}{} #{} authz callback (latency: {}ms, call_id: {})",
                         ws, dir, index, latency_ms, token_id
                     );
 
@@ -153,7 +153,7 @@ impl Context for GrpcAuthzFilter {
                     if !has_pending {
                         let verdicts = *self.verdicts_mut(kind.is_response);
                         debug!(
-                            "[grpc_authz_filter] {}all {} authz completed ({} allowed, {} denied)",
+                            "{}all {} authz completed ({} allowed, {} denied)",
                             ws, dir, verdicts.allowed, verdicts.denied
                         );
                         if verdicts.denied == 0 {
@@ -178,7 +178,7 @@ impl Context for GrpcAuthzFilter {
                         unreachable!("batch_kind() is None only for SingleCall")
                     };
                     debug!(
-                        "[grpc_authz_filter] Single-message {} authz callback (call_id: {})",
+                        "Single-message {} authz callback (call_id: {})",
                         if is_response { "response" } else { "request" },
                         token_id
                     );
@@ -190,10 +190,7 @@ impl Context for GrpcAuthzFilter {
 
         // If we reach here, the token_id wasn't found in pending_authz
         // This shouldn't happen in normal operation
-        debug!(
-            "[grpc_authz_filter] Received authz callback for unknown token_id: {}",
-            token_id
-        );
+        debug!("Received authz callback for unknown token_id: {}", token_id);
     }
 
     fn on_done(&mut self) -> bool {
@@ -239,7 +236,7 @@ impl HttpContext for GrpcAuthzFilter {
             .unwrap_or("unknown")
             .to_string();
         debug!(
-            "[grpc_authz_filter] on_http_request_headers: path={}, eos={}",
+            "on_http_request_headers: path={}, eos={}",
             path, _end_of_stream
         );
 
@@ -253,7 +250,7 @@ impl HttpContext for GrpcAuthzFilter {
         // Non-gRPC traffic - authorize with RAW body forwarding
         if !is_grpc_traffic(&content_type) {
             debug!(
-                "[grpc_authz_filter] NON-GRPC TRAFFIC DETECTED: path={}, content_type={}, eos={}",
+                "NON-GRPC TRAFFIC DETECTED: path={}, content_type={}, eos={}",
                 path, content_type, _end_of_stream
             );
 
@@ -266,7 +263,7 @@ impl HttpContext for GrpcAuthzFilter {
             // After upgrade, WebSocket frames never reach eos=true (connection stays open)
             if is_websocket {
                 debug!(
-                    "[grpc_authz_filter] WEBSOCKET UPGRADE DETECTED: path={} - authorizing immediately",
+                    "WEBSOCKET UPGRADE DETECTED: path={} - authorizing immediately",
                     path
                 );
                 return self.authorize_non_grpc_request();
@@ -275,9 +272,7 @@ impl HttpContext for GrpcAuthzFilter {
             // If end_of_stream=true, there's no body, so authorize immediately (GET, HEAD, etc.)
             // Otherwise, wait for on_http_request_body to accumulate and authorize
             if _end_of_stream {
-                debug!(
-                    "[grpc_authz_filter] Non-gRPC request with no body (eos=true) - authorizing immediately"
-                );
+                debug!("Non-gRPC request with no body (eos=true) - authorizing immediately");
                 return self.authorize_non_grpc_request();
             }
 
@@ -289,7 +284,7 @@ impl HttpContext for GrpcAuthzFilter {
 
         // Fail-closed: Deny gRPC requests if descriptor load failed and fail_open=false
         if self.descriptor_load_failed && !self.fail_open {
-            error!("[grpc_authz_filter] DENY: Descriptor load failed and fail_open=false - rejecting gRPC request");
+            error!("DENY: Descriptor load failed and fail_open=false - rejecting gRPC request");
             self.send_grpc_status("14", "Service unavailable: descriptor load failed");
             return Action::Pause;
         }
@@ -322,12 +317,13 @@ impl HttpContext for GrpcAuthzFilter {
 
                     // STEP 1: service/method must exist in the descriptor.
                     let service_method_exists = if let Some(r) = &resolved {
-                        // Preserve configured-type override: only adopt the
-                        // descriptor's types when they were not pinned in config.
-                        if self.request_message_type.is_none()
-                            || self.response_message_type.is_none()
-                        {
+                        // Preserve configured-type override per field: only adopt the
+                        // descriptor's type for a direction that was not pinned in
+                        // config (a single-direction pin must not be overwritten).
+                        if self.request_message_type.is_none() {
                             self.request_message_type = Some(r.request_type.clone());
+                        }
+                        if self.response_message_type.is_none() {
                             self.response_message_type = Some(r.response_type.clone());
                         }
                         self.grpc_method_type = Some(r.method_type);
@@ -365,7 +361,7 @@ impl HttpContext for GrpcAuthzFilter {
                         match resolved.as_ref().and_then(|r| r.http_annotation.as_ref()) {
                             Some((http_method, http_path)) => {
                                 debug!(
-                                    "[grpc_authz_filter] HTTP annotation for {}: {} {}",
+                                    "HTTP annotation for {}: {} {}",
                                     service_method, http_method, http_path
                                 );
                                 self.cached_http_method = Some(http_method.clone());
@@ -400,7 +396,7 @@ impl HttpContext for GrpcAuthzFilter {
                     }
 
                     debug!(
-                        "[grpc_authz_filter] {} START: {}",
+                        "{} START: {}",
                         self.grpc_method_type
                             .as_ref()
                             .map(|t| t.as_str())
@@ -461,7 +457,7 @@ impl HttpContext for GrpcAuthzFilter {
                 {
                     self.request_body.extend_from_slice(&body_bytes);
                     debug!(
-                        "[grpc_authz_filter] Non-gRPC request body accumulated: {} bytes total",
+                        "Non-gRPC request body accumulated: {} bytes total",
                         self.request_body.len()
                     );
                 }
@@ -495,7 +491,7 @@ impl HttpContext for GrpcAuthzFilter {
                 .to_string();
 
             debug!(
-                "[grpc_authz_filter] {}: path={}, body_size={}, eos={}",
+                "{}: path={}, body_size={}, eos={}",
                 stream_type, path, body_size, end_of_stream
             );
 
@@ -539,21 +535,21 @@ impl HttpContext for GrpcAuthzFilter {
             let new_bytes_start = self.request_body_offset;
             let new_bytes_size = body_size - self.request_body_offset;
 
-            debug!("[grpc_authz_filter] on_http_request_body: body_size={}, offset={}, new_bytes={}, eos={}, buffer_len={}",
+            debug!("on_http_request_body: body_size={}, offset={}, new_bytes={}, eos={}, buffer_len={}",
                    body_size, self.request_body_offset, new_bytes_size, end_of_stream, self.request_body.len());
 
             if let Some(body_bytes) = self.get_http_request_body(new_bytes_start, new_bytes_size) {
                 self.request_body.extend_from_slice(&body_bytes);
                 self.request_body_offset = body_size;
                 debug!(
-                    "[grpc_authz_filter] Added {} bytes to buffer, total buffer: {}",
+                    "Added {} bytes to buffer, total buffer: {}",
                     body_bytes.len(),
                     self.request_body.len()
                 );
             }
         } else {
             debug!(
-                "[grpc_authz_filter] on_http_request_body: No new bytes (body_size={}, offset={})",
+                "on_http_request_body: No new bytes (body_size={}, offset={})",
                 body_size, self.request_body_offset
             );
         }
@@ -561,15 +557,25 @@ impl HttpContext for GrpcAuthzFilter {
         // Get path for remaining debug logs (after all mutable borrows complete)
         let path = self.grpc_service_path.as_deref().unwrap_or("unknown");
 
-        debug!("[grpc_authz_filter] on_http_request_body: path={}, size={}, eos={}, total={}, offset={}, type={:?}",
-               path, body_size, end_of_stream, self.request_body.len(), self.request_body_offset, self.grpc_method_type);
+        debug!(
+            "on_http_request_body: path={}, size={}, eos={}, total={}, offset={}, type={:?}",
+            path,
+            body_size,
+            end_of_stream,
+            self.request_body.len(),
+            self.request_body_offset,
+            self.grpc_method_type
+        );
 
         if end_of_stream {
             // Handle request authorization based on body size
             if self.request_body.is_empty() || self.request_body.len() < GRPC_MIN_FRAME_SIZE {
                 // Empty or malformed body - still authorize but with no message
                 if self.authz_enabled && self.grpc_method_type.is_some() {
-                    debug!("[grpc_authz_filter] Empty or incomplete body ({}), calling authz with no message", self.request_body.len());
+                    debug!(
+                        "Empty or incomplete body ({}), calling authz with no message",
+                        self.request_body.len()
+                    );
                     return self.call_authz_no_message();
                 }
                 return Action::Continue;
@@ -653,7 +659,7 @@ impl HttpContext for GrpcAuthzFilter {
             .unwrap_or("200");
 
         if status == "101" {
-            debug!("[grpc_authz_filter] WebSocket 101 response detected");
+            debug!("WebSocket 101 response detected");
             // Mark the connection as WebSocket even in request-only mode: the flag
             // is what makes on_http_request_body parse the client→server frames.
             self.is_websocket_connection = true;
@@ -686,7 +692,7 @@ impl HttpContext for GrpcAuthzFilter {
             return Action::Continue;
         }
         debug!(
-            "[grpc_authz_filter] on_http_response_body: body_size={}, eos={}",
+            "on_http_response_body: body_size={}, eos={}",
             body_size, end_of_stream
         );
 
@@ -719,7 +725,7 @@ impl HttpContext for GrpcAuthzFilter {
                 if let Some(body_bytes) = self.get_http_response_body(0, body_size) {
                     self.response_buffer.extend_from_slice(&body_bytes);
                     debug!(
-                        "[grpc_authz_filter] Non-gRPC response chunk received: {} bytes, total accumulated: {} bytes",
+                        "Non-gRPC response chunk received: {} bytes, total accumulated: {} bytes",
                         body_bytes.len(),
                         self.response_buffer.len()
                     );
@@ -845,7 +851,7 @@ impl HttpContext for GrpcAuthzFilter {
             self.response_stream_consumed = body_size;
             // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
-                "[grpc_authz_filter] Pausing response stream, waiting for {} parallel authz responses",
+                "Pausing response stream, waiting for {} parallel authz responses",
                 self.pending_authz
                     .values()
                     .filter(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
@@ -862,14 +868,14 @@ impl HttpContext for GrpcAuthzFilter {
 
             if let Some(method_type) = &self.grpc_method_type {
                 debug!(
-                    "[grpc_authz_filter] {} END: {} ({} messages)",
+                    "{} END: {} ({} messages)",
                     method_type.as_str(),
                     service_method,
                     self.message_count
                 );
             } else {
                 debug!(
-                    "[grpc_authz_filter] gRPC END: {} ({} messages)",
+                    "gRPC END: {} ({} messages)",
                     service_method, self.message_count
                 );
             }
@@ -899,7 +905,7 @@ impl HttpContext for GrpcAuthzFilter {
         }
         // Skip processing for non-gRPC traffic (grpc_method_type is only set for gRPC requests)
         if self.grpc_method_type.is_none() {
-            debug!("[grpc_authz_filter] Non-gRPC response trailers - skipping");
+            debug!("Non-gRPC response trailers - skipping");
             return Action::Continue;
         }
 
@@ -913,14 +919,11 @@ impl HttpContext for GrpcAuthzFilter {
 
                 if !grpc_message.is_empty() {
                     debug!(
-                        "[grpc_authz_filter] gRPC ERROR: {} - status={}, message={}",
+                        "gRPC ERROR: {} - status={}, message={}",
                         service_method, grpc_status, grpc_message
                     );
                 } else {
-                    debug!(
-                        "[grpc_authz_filter] gRPC ERROR: {} - status={}",
-                        service_method, grpc_status
-                    );
+                    debug!("gRPC ERROR: {} - status={}", service_method, grpc_status);
                 }
             }
         }
@@ -980,13 +983,13 @@ impl GrpcAuthzFilter {
         if body_size > MAX_BODY_SIZE {
             if is_request {
                 error!(
-                    "[grpc_authz_filter] Request body too large: {} bytes (max {})",
+                    "Request body too large: {} bytes (max {})",
                     body_size, MAX_BODY_SIZE
                 );
                 self.send_grpc_status("8", "Request entity too large");
             } else {
                 error!(
-                    "[grpc_authz_filter] Response body too large: {} bytes (max {})",
+                    "Response body too large: {} bytes (max {})",
                     body_size, MAX_BODY_SIZE
                 );
                 self.send_grpc_status("8", "Resource exhausted: response too large");
@@ -1043,15 +1046,6 @@ impl GrpcAuthzFilter {
             }
         }
 
-        // If stream ended and buffer has remaining incomplete data, handle it
-        if end_of_stream && !self.request_body.is_empty() {
-            debug!(
-                "[grpc_authz_filter] {} ended with {} bytes remaining",
-                stream_type,
-                self.request_body.len()
-            );
-        }
-
         // Phase 3: pause while any request authz is in flight — including authz
         // dispatched on an *earlier* callback. A re-presented buffer (paused) can
         // arrive carrying no new frames yet the prior message's verdict is still
@@ -1064,16 +1058,29 @@ impl GrpcAuthzFilter {
         if has_pending_requests {
             // Inlined as a `debug!` arg so the O(n) scan is skipped when debug is off.
             debug!(
-                "[grpc_authz_filter] Pausing request stream, waiting for {} parallel authz responses",
+                "Pausing request stream, waiting for {} parallel authz responses",
                 self.pending_authz
                     .values()
                     .filter(|c| matches!(c, AuthzContext::GrpcRequest { .. }))
                     .count()
             );
-            Action::Pause
-        } else {
-            Action::Continue
+            return Action::Pause;
         }
+
+        // Stream ended with a residual, never-completing frame: treat it as
+        // uninspectable (mirrors the unary FrameIncomplete path) rather than letting
+        // the truncated tail forward uninspected. A sub-min-frame remnant is stray
+        // bytes, not a message, so it is ignored.
+        if end_of_stream && self.request_body.len() >= GRPC_MIN_FRAME_SIZE {
+            debug!(
+                "{} ended with a {}-byte truncated frame — denying uninspectable",
+                stream_type,
+                self.request_body.len()
+            );
+            return self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete, false);
+        }
+
+        Action::Continue
     }
 
     // ========================================================================
@@ -1139,7 +1146,7 @@ impl GrpcAuthzFilter {
             if self.fail_open {
                 warn_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] Authz response too large for msg #{}. Allowing (fail-open)",
+                    "Authz response too large for msg #{}. Allowing (fail-open)",
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).allowed += 1;
@@ -1147,7 +1154,7 @@ impl GrpcAuthzFilter {
             } else {
                 error_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] Authz response too large for msg #{}. Denying (fail-closed)",
+                    "Authz response too large for msg #{}. Denying (fail-closed)",
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).denied += 1;
@@ -1166,7 +1173,7 @@ impl GrpcAuthzFilter {
 
                     if allowed {
                         debug!(
-                            "[grpc_authz_filter] Msg #{} AUTHZ ALLOW: {} (call_id: {})",
+                            "Msg #{} AUTHZ ALLOW: {} (call_id: {})",
                             message_index, service_method, call_id
                         );
                         self.verdicts_mut(is_response_authz).allowed += 1;
@@ -1176,7 +1183,7 @@ impl GrpcAuthzFilter {
                         // reason. `reason` here is the WAF verdict (e.g. "WAF decision: 403").
                         let id = self.grpc_identity();
                         warn!(
-                            "[grpc_authz_filter] AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
+                            "AUTHZ_DENY({}): denying gRPC message ({}) reason={}",
                             crate::authz::dir_tag(is_response_authz),
                             id,
                             reason
@@ -1192,16 +1199,18 @@ impl GrpcAuthzFilter {
                     if self.fail_open {
                         warn_sampled!(
                             LOG_SAMPLE_EVERY,
-                            "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Allowing (fail-open)",
-                            message_index, e
+                            "Failed to parse authz response for msg #{}: {}. Allowing (fail-open)",
+                            message_index,
+                            e
                         );
                         self.verdicts_mut(is_response_authz).allowed += 1;
                         crate::metrics::allowed(proto);
                     } else {
                         error_sampled!(
                             LOG_SAMPLE_EVERY,
-                            "[grpc_authz_filter] Failed to parse authz response for msg #{}: {}. Denying (fail-closed)",
-                            message_index, e
+                            "Failed to parse authz response for msg #{}: {}. Denying (fail-closed)",
+                            message_index,
+                            e
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(proto);
@@ -1214,7 +1223,7 @@ impl GrpcAuthzFilter {
             if self.fail_open {
                 warn_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] No response from authz service for msg #{}. Allowing (fail-open)",
+                    "No response from authz service for msg #{}. Allowing (fail-open)",
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).allowed += 1;
@@ -1222,7 +1231,7 @@ impl GrpcAuthzFilter {
             } else {
                 error_sampled!(
                     LOG_SAMPLE_EVERY,
-                    "[grpc_authz_filter] No response from authz service for msg #{}. Denying (fail-closed)",
+                    "No response from authz service for msg #{}. Denying (fail-closed)",
                     message_index
                 );
                 self.verdicts_mut(is_response_authz).denied += 1;
