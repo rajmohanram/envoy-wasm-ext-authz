@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.1.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.0.1...authz-service-v5.1.0) (2026-06-17)
+
+
+### Features
+
+* **authz-service:** hot-reload the proto descriptor without a restart ([#88](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/88)) ([c8bc376](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/c8bc376228ace45b851cb130e04e00c0217acaa0))
+
 ## [5.0.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.0.0...authz-service-v5.0.1) (2026-06-17)
 
 
