@@ -1,5 +1,16 @@
 # Changelog
 
+## [5.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.3.0...authz-service-v5.0.0) (2026-06-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **authz-service:** the waf.exempt_paths YAML key and WAF_EXEMPT_PATHS env var are no longer recognized. Because YAML is parsed strictly (unknown keys fail startup), any config still containing waf.exempt_paths must remove it before upgrading.
+
+### Features
+
+* **authz-service:** remove WAF inspection exemption; keep hot reload + direction in access logs ([#81](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/81)) ([3dc2fa6](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/3dc2fa6cbd9b260268c82a530bb3db59eefeaa68))
+
 ## [4.3.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.3...authz-service-v4.3.0) (2026-06-17)
 
 
