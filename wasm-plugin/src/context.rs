@@ -720,6 +720,57 @@ impl HttpContext for GrpcAuthzFilter {
             return action;
         }
 
+        // Unary response: fully BUFFER the single message body (StopIterationAndBuffer)
+        // and inspect it as soon as the COMPLETE frame is available — so NO response
+        // message bytes reach the client before the WAF verdict (closes the multi-chunk
+        // partial-forward gap the per-frame path below has). We key on frame
+        // completeness, NOT body end_of_stream: for gRPC the stream ends with TRAILERS,
+        // so the response body callbacks never carry end_of_stream — waiting for it
+        // would forward the message uninspected. proxy-wasm can't hold the `:status`
+        // headers and still receive the body (they were committed in
+        // on_http_response_headers), so a DENY here resets the stream
+        // (response_started=true → respond_once). Bounded by the ~1 MiB L7 ceiling.
+        // Streaming responses (server/bidi) are unbounded and keep the per-frame path.
+        if matches!(self.grpc_method_type, Some(GrpcMethodType::Unary)) {
+            // With StopIterationAndBuffer the whole body so far is buffered at [0, size).
+            let body = self
+                .get_http_response_body(0, body_size)
+                .unwrap_or_default();
+            return match crate::utils::grpc_frame_payload_range(&body, 0) {
+                // Complete frame available → inspect now. The dispatch helper's own
+                // return is advisory (it's built for the per-frame loop); the body
+                // must stay BUFFERED until the verdict, so gate the action on whether a
+                // response authz is in flight — Pause holds the buffer (no forward),
+                // and the verdict callback resumes (allow) or resets (deny).
+                Some((payload_start, frame_end)) => {
+                    let frame = crate::utils::GrpcFrame {
+                        compressed: body[0] != 0, // header byte 0 = compression flag
+                        payload: body[payload_start..frame_end].to_vec(),
+                    };
+                    self.decode_and_authorize_response_parallel(frame);
+                    let has_pending = self
+                        .pending_authz
+                        .values()
+                        .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }));
+                    if has_pending {
+                        Action::Pause
+                    } else {
+                        Action::Continue
+                    }
+                }
+                // Frame not complete yet. At end_of_stream it's empty/truncated;
+                // otherwise keep buffering (never forward partial bytes).
+                None if end_of_stream => {
+                    if body.len() < GRPC_MIN_FRAME_SIZE {
+                        Action::Continue // no message (empty / trailers-only)
+                    } else {
+                        self.deny_uninspectable(crate::authz::DenyReason::FrameIncomplete)
+                    }
+                }
+                None => Action::Pause, // keep buffering until the frame completes
+            };
+        }
+
         // Streaming responses: read only this callback's *genuinely new* bytes.
         // Like the request path, while paused for authz Envoy retains the buffer and
         // re-presents it on the next callback; reading from 0 would re-extract and
@@ -810,6 +861,18 @@ impl HttpContext for GrpcAuthzFilter {
         // is_none() skip below would not catch it.)
         if self.grpc_forward_uninspected {
             return Action::Continue;
+        }
+        // A response message is still awaiting its WAF verdict (the unary buffered
+        // path, and the per-frame path, hold the body via Pause). gRPC trailers
+        // arrive right after the message — returning Continue here would resume and
+        // forward the held body BEFORE the verdict. Pause until the verdict callback
+        // resumes (allow) or resets (deny) the stream.
+        if self
+            .pending_authz
+            .values()
+            .any(|c| matches!(c, AuthzContext::GrpcResponse { .. }))
+        {
+            return Action::Pause;
         }
         // Skip processing for non-gRPC traffic (grpc_method_type is only set for gRPC requests)
         if self.grpc_method_type.is_none() {
