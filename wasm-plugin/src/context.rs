@@ -350,12 +350,11 @@ impl HttpContext for GrpcAuthzFilter {
                                 &crate::authz::DenyReason::DescriptorUnavailable,
                             );
                         }
-                        error!("[grpc_authz_filter] DENY: Service/method not found in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                        self.send_grpc_status(
+                        return self.deny_uninspected(
+                            &crate::authz::DenyReason::DescriptorUnavailable,
                             "12",
                             "Not implemented: Service or method not found in descriptor",
                         );
-                        return Action::Pause;
                     }
 
                     // STEP 2: HTTP annotation must exist (checked only after
@@ -388,12 +387,11 @@ impl HttpContext for GrpcAuthzFilter {
                             return self
                                 .forward_uninspected(&crate::authz::DenyReason::AnnotationMissing);
                         }
-                        error!("[grpc_authz_filter] DENY: HTTP annotation missing in descriptor - service={}, path={} (fail-closed mode)", service_method, path);
-                        self.send_grpc_status(
+                        return self.deny_uninspected(
+                            &crate::authz::DenyReason::AnnotationMissing,
                             "12",
                             "Not implemented: HTTP annotation missing in descriptor",
                         );
-                        return Action::Pause;
                     }
 
                     debug!(
@@ -1088,9 +1086,12 @@ impl GrpcAuthzFilter {
                         self.verdicts_mut(is_response_authz).allowed += 1;
                         crate::metrics::allowed(proto);
                     } else {
+                        // Same AUTHZ_DENY shape as the uninspectable path: identity +
+                        // reason. `reason` here is the WAF verdict (e.g. "WAF decision: 403").
+                        let id = self.grpc_identity();
                         warn!(
-                            "[grpc_authz_filter] Msg #{} AUTHZ DENY: {} - {} (call_id: {})",
-                            message_index, service_method, reason, call_id
+                            "[grpc_authz_filter] AUTHZ_DENY: denying gRPC message ({}) reason={}",
+                            id, reason
                         );
                         self.verdicts_mut(is_response_authz).denied += 1;
                         crate::metrics::denied(proto);

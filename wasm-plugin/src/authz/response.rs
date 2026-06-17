@@ -113,15 +113,24 @@ impl GrpcAuthzFilter {
                         }
                     } else {
                         crate::metrics::denied(proto);
-                        // Identify the denied request even for non-gRPC traffic (where
-                        // there is no service-method) — failure logs must be actionable.
-                        let direction = if is_response { "response" } else { "request" };
-                        warn!(
-                            "[grpc_authz_filter] AUTHZ DENY [{}] {} - {}",
-                            direction,
-                            self.authz_subject(),
-                            reason
-                        );
+                        // Same AUTHZ_DENY shape as the uninspectable path. gRPC uses the
+                        // pkg.Service.Method identity; non-gRPC (REST) has no
+                        // service-method, so keep its direction + subject.
+                        if self.grpc_method_type.is_some() {
+                            let id = self.grpc_identity();
+                            warn!(
+                                "[grpc_authz_filter] AUTHZ_DENY: denying gRPC message ({}) reason={}",
+                                id, reason
+                            );
+                        } else {
+                            let direction = if is_response { "response" } else { "request" };
+                            warn!(
+                                "[grpc_authz_filter] AUTHZ_DENY: denying {} ({}) reason={}",
+                                direction,
+                                self.authz_subject(),
+                                reason
+                            );
+                        }
                         // Send deny response in the traffic-class-appropriate shape
                         // (gRPC trailers-only for gRPC; 403 JSON for REST).
                         self.send_authz_deny(&reason);

@@ -664,12 +664,35 @@ impl GrpcAuthzFilter {
     /// also forwarded uninspected.
     pub(crate) fn forward_uninspected(&self, reason: &DenyReason) -> Action {
         warn!(
-            "[grpc_authz_filter] WAF_BYPASS: forwarding uninspectable gRPC message without authz inspection ({}) reason={}",
+            "[grpc_authz_filter] AUTHZ_BYPASS: forwarding uninspectable gRPC message without authz inspection ({}) reason={}",
             self.grpc_identity(),
             reason.label().to_uppercase()
         );
         crate::metrics::uninspectable_allowed(reason.metric());
         Action::Continue
+    }
+
+    /// Deny an uninspectable gRPC message fail-closed — the symmetric counterpart
+    /// to [`Self::forward_uninspected`]. Logs every occurrence (unsampled) in the
+    /// same `(pkg.Service.Method) reason=<REASON>` shape, counts it in the
+    /// per-reason `uninspectable_denied` metric, and sends a gRPC trailers-only
+    /// status. `grpc_status`/`grpc_message` let callers pick the client-facing code
+    /// — `7` (PERMISSION_DENIED) for body-phase inspection failures, `12`
+    /// (UNIMPLEMENTED) for header-phase descriptor/annotation misses.
+    pub(crate) fn deny_uninspected(
+        &mut self,
+        reason: &DenyReason,
+        grpc_status: &str,
+        grpc_message: &str,
+    ) -> Action {
+        error!(
+            "[grpc_authz_filter] AUTHZ_DENY: denying uninspectable gRPC message fail-closed ({}) reason={}",
+            self.grpc_identity(),
+            reason.label().to_uppercase()
+        );
+        crate::metrics::uninspectable_denied(reason.metric());
+        self.send_grpc_status(grpc_status, grpc_message);
+        Action::Pause
     }
 
     /// Decision for a message whose body cannot be inspected — a truncated frame,
@@ -705,18 +728,13 @@ impl GrpcAuthzFilter {
         if !self.deny_on_uninspectable {
             return self.forward_uninspected(&reason);
         }
-        let label = reason.label();
-        error!(
-            "[grpc_authz_filter] Denying uninspectable message ({}) — fail-closed",
-            label
-        );
-        crate::metrics::uninspectable_denied(reason.metric());
         // Actionable deny: name the specific reason (codec/decode/descriptor/…) so
-        // the client learns what to change. gRPC-compliant trailers-only status;
-        // valid in both request and response phases (gRPC paths only).
-        let message = format!("Permission denied: message could not be inspected ({label})");
-        self.send_grpc_status("7", &message);
-        Action::Pause
+        // the client learns what to change. gRPC-compliant trailers-only status (7).
+        let message = format!(
+            "Permission denied: message could not be inspected ({})",
+            reason.label()
+        );
+        self.deny_uninspected(&reason, "7", &message)
     }
 
     /// Enforce the authz request-size limit on a raw (non-JSON) body before it is
