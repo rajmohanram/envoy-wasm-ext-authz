@@ -21,18 +21,14 @@ import (
 	"time"
 )
 
-// reasonWAFExempt is the decision reason for a request whose path is on the WAF
-// inspection exemption list. It is allowed without consulting the WAF.
-const reasonWAFExempt = "WAF inspection exempted"
-
 // accessLogMode controls which authorization decisions are written to the
 // access log. Denials are logged by default so that high-RPS, mostly-allow
 // traffic stays out of container logs.
 type accessLogMode int
 
 const (
-	accessLogDeny accessLogMode = iota // log denials + exemptions (default)
-	accessLogAll                       // log every decision (allow, deny, exempt)
+	accessLogDeny accessLogMode = iota // log denials only (default)
+	accessLogAll                       // log every decision (allow and deny)
 	accessLogOff                       // disable access logging
 )
 
@@ -55,28 +51,22 @@ func parseAccessLogMode(s string) accessLogMode {
 // watcher may change at runtime; everything else on AuthzHandler is fixed for
 // the process lifetime.
 type dynamicConfig struct {
-	failOpen  bool                // If true, allow all; if false, forward to WAF
-	accessLog accessLogMode       // which decisions are written to the access log
-	exempt    map[string]struct{} // paths that skip WAF inspection (exact match)
+	failOpen  bool          // If true, allow all; if false, forward to WAF
+	accessLog accessLogMode // which decisions are written to the access log
 }
 
 // newDynamicConfig builds the immutable snapshot stored in the atomic pointer.
-func newDynamicConfig(failOpen bool, accessLog string, exemptPaths []string) *dynamicConfig {
-	exempt := make(map[string]struct{}, len(exemptPaths))
-	for _, p := range exemptPaths {
-		exempt[p] = struct{}{}
-	}
+func newDynamicConfig(failOpen bool, accessLog string) *dynamicConfig {
 	return &dynamicConfig{
 		failOpen:  failOpen,
 		accessLog: parseAccessLogMode(accessLog),
-		exempt:    exempt,
 	}
 }
 
 // AuthzHandler handles authorization requests (reverse proxy mode)
 // Supports two modes based on fail_open configuration:
 // - fail_open=true: Allow all requests immediately
-// - fail_open=false: Forward to WAF for authorization (unless the path is exempt)
+// - fail_open=false: Forward to WAF for authorization
 type AuthzHandler struct {
 	logger     *logger.Logger
 	metrics    *metrics.Metrics
@@ -87,23 +77,22 @@ type AuthzHandler struct {
 
 // NewAuthzHandler creates a new authorization handler.
 // accessLog selects which decisions are logged ("deny" [default], "all", "off").
-// exemptPaths lists request paths that skip WAF inspection.
-func NewAuthzHandler(log *logger.Logger, m *metrics.Metrics, failOpen bool, wafClient *waf.Client, wafEnabled bool, accessLog string, exemptPaths []string) *AuthzHandler {
+func NewAuthzHandler(log *logger.Logger, m *metrics.Metrics, failOpen bool, wafClient *waf.Client, wafEnabled bool, accessLog string) *AuthzHandler {
 	h := &AuthzHandler{
 		logger:     log,
 		metrics:    m,
 		wafClient:  wafClient,
 		wafEnabled: wafEnabled,
 	}
-	h.dyn.Store(newDynamicConfig(failOpen, accessLog, exemptPaths))
+	h.dyn.Store(newDynamicConfig(failOpen, accessLog))
 	return h
 }
 
 // SetDynamic atomically swaps the hot-reloadable configuration (fail-open
-// posture, access-log mode, WAF exemption list). Called by the config watcher;
-// safe to call concurrently with in-flight requests.
-func (h *AuthzHandler) SetDynamic(failOpen bool, accessLog string, exemptPaths []string) {
-	h.dyn.Store(newDynamicConfig(failOpen, accessLog, exemptPaths))
+// posture, access-log mode). Called by the config watcher; safe to call
+// concurrently with in-flight requests.
+func (h *AuthzHandler) SetDynamic(failOpen bool, accessLog string) {
+	h.dyn.Store(newDynamicConfig(failOpen, accessLog))
 }
 
 // ServeHTTP implements http.Handler interface for authorization requests.
@@ -129,7 +118,7 @@ func (h *AuthzHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dur := time.Since(start)
 	h.metrics.RecordDecision(allowed, protoLabel(r), metricReason(allowed, reason), dur)
 
-	// Access logging (denials + exemptions by default; see logDecision).
+	// Access logging (denials by default; see logDecision).
 	h.logDecision(d, r, allowed, reason, dur)
 }
 
@@ -138,8 +127,6 @@ func metricReason(allowed bool, reason string) string {
 	switch {
 	case strings.HasPrefix(reason, "Allow-all"):
 		return "allow_all"
-	case strings.HasPrefix(reason, reasonWAFExempt):
-		return "waf_exempt"
 	case strings.HasPrefix(reason, "WAF not enabled"):
 		return "waf_disabled"
 	case strings.Contains(reason, "circuit open"):
@@ -192,22 +179,15 @@ func protoLabel(r *http.Request) string {
 // The allocating source string is only built on a path that actually logs, so
 // the default allow path performs no logging work here.
 func (h *AuthzHandler) logDecision(d *dynamicConfig, r *http.Request, allowed bool, reason string, dur time.Duration) {
-	if d.accessLog == accessLogOff {
-		return
-	}
-	// Exemptions bypass WAF inspection, so they are ALWAYS logged (a
-	// security-relevant event) regardless of the deny/all mode. Otherwise only
-	// denials are logged unless ACCESS_LOG=all.
-	exempt := reason == reasonWAFExempt
-	if !exempt && allowed && d.accessLog != accessLogAll {
+	if d.accessLog == accessLogOff || (allowed && d.accessLog != accessLogAll) {
 		return
 	}
 
 	// In json mode emit queryable fields; in console mode keep the human line.
 	if h.logger.IsStructured() {
-		h.logAccessJSON(r, allowed, exempt, reason, dur)
+		h.logAccessJSON(r, allowed, reason, dur)
 	} else {
-		h.logAccessText(r, allowed, exempt, reason, dur)
+		h.logAccessText(r, allowed, reason, dur)
 	}
 
 	if h.logger.IsDebugEnabled() {
@@ -215,15 +195,26 @@ func (h *AuthzHandler) logDecision(d *dynamicConfig, r *http.Request, allowed bo
 	}
 }
 
+// authzDirection returns the traffic direction the WASM filter stamped on the
+// subrequest: X-Authz-Direction for REST/WebSocket, or X-Grpc-Direction for gRPC
+// (the filter uses a different header per transport). Empty when neither is set
+// (e.g. a non-filter caller). Used to tag every access-log line with the
+// direction being inspected.
+func authzDirection(r *http.Request) string {
+	if d := r.Header.Get("X-Authz-Direction"); d != "" {
+		return d
+	}
+	return r.Header.Get("X-Grpc-Direction")
+}
+
 // logAccessText emits the human-readable single-line access log (console mode).
-func (h *AuthzHandler) logAccessText(r *http.Request, allowed, exempt bool, reason string, dur time.Duration) {
-	switch {
-	case exempt:
-		h.logger.Warn("AUTHZ EXEMPT: %s %s from %s in %v (%s)", r.Method, r.URL.Path, clientSource(r), dur, reason)
-	case allowed:
-		h.logger.Info("AUTHZ ALLOW: %s %s from %s in %v", r.Method, r.URL.Path, clientSource(r), dur)
-	default:
-		h.logger.Warn("AUTHZ DENY: %s %s from %s in %v (%s)", r.Method, r.URL.Path, clientSource(r), dur, reason)
+// The decision is tagged with the traffic direction, e.g. AUTHZ DENY(response).
+func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason string, dur time.Duration) {
+	dir := authzDirection(r)
+	if allowed {
+		h.logger.Info("AUTHZ ALLOW(%s): %s %s from %s in %v", dir, r.Method, r.URL.Path, clientSource(r), dur)
+	} else {
+		h.logger.Warn("AUTHZ DENY(%s): %s %s from %s in %v (%s)", dir, r.Method, r.URL.Path, clientSource(r), dur, reason)
 	}
 }
 
@@ -231,14 +222,10 @@ func (h *AuthzHandler) logAccessText(r *http.Request, allowed, exempt bool, reas
 // so they stand out; allows (ACCESS_LOG=all) log at info. The "event" field is a
 // stable key for filtering all access logs; "reason" pairs with the
 // authz_requests_total metric's reason label for log/metric correlation.
-func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed, exempt bool, reason string, dur time.Duration) {
+func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason string, dur time.Duration) {
 	level := logger.InfoLevel
 	decision := "allow"
-	switch {
-	case exempt:
-		level = logger.WarnLevel
-		decision = "exempt"
-	case !allowed:
+	if !allowed {
 		level = logger.WarnLevel
 		decision = "deny"
 	}
@@ -246,6 +233,7 @@ func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed, exempt bool, reas
 	e := h.logger.Entry(level).
 		Str("event", "authz_decision").
 		Str("decision", decision).
+		Str("authz_direction", authzDirection(r)).
 		Str("method", r.Method).
 		Str("path", r.URL.Path).
 		Str("peer", r.RemoteAddr).
@@ -279,35 +267,7 @@ func (h *AuthzHandler) authorize(d *dynamicConfig, r *http.Request) (allowed boo
 		return false, "WAF not enabled (fail_open=false)"
 	}
 
-	// WAF inspection exemption: configured paths skip the WAF and are allowed
-	// directly. Used to keep flagged-but-trusted methods flowing when the WAF
-	// produces false positives. Logged as a distinct "exempt" decision.
-	if h.isExempt(d, r) {
-		return true, reasonWAFExempt
-	}
-
 	return h.callWAF(d.failOpen, r)
-}
-
-// isExempt reports whether the request targets a path on the WAF-inspection
-// exemption list. Both the request path (the value shown as "path" in the access
-// log) and the canonical gRPC method (the X-Grpc-Path header the WASM filter
-// stamps, e.g. /pkg.Service/Method) are checked against the same set, so an
-// operator can list either form — important because an HTTP-annotated gRPC
-// method's :path is rewritten while X-Grpc-Path stays canonical.
-func (h *AuthzHandler) isExempt(d *dynamicConfig, r *http.Request) bool {
-	if len(d.exempt) == 0 {
-		return false
-	}
-	if _, ok := d.exempt[r.URL.Path]; ok {
-		return true
-	}
-	if gp := r.Header.Get("X-Grpc-Path"); gp != "" {
-		if _, ok := d.exempt[gp]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 // logHeaders logs request headers with sensitive values masked
@@ -370,7 +330,6 @@ func wafDecisionReason(status int) string {
 func buildResponseCache() map[string][]byte {
 	responses := []types.AuthzResponse{
 		{Allowed: true, Reason: "Allow-all mode (fail_open=true)"},
-		{Allowed: true, Reason: reasonWAFExempt},
 		{Allowed: false, Reason: "WAF not enabled (fail_open=false)"},
 		{Allowed: true, Reason: "WAF unavailable (fail-open)"},
 		{Allowed: false, Reason: "WAF unavailable (fail-closed)"},

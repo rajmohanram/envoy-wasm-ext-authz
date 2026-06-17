@@ -67,10 +67,6 @@ type Config struct {
 	WAFBreakerEnabled     bool          // Enable the WAF circuit breaker
 	WAFBreakerFailures    uint32        // Consecutive failures before the breaker opens
 	WAFBreakerOpenTimeout time.Duration // How long the breaker stays open before probing
-	// WAFExemptPaths lists request paths that SKIP WAF inspection and are allowed
-	// directly. Matched against the request path (the access log's "path") and the
-	// canonical gRPC method (X-Grpc-Path). Hot-reloadable.
-	WAFExemptPaths []string
 	// Hot reload (config file watcher)
 	ReloadEnabled  bool          // Poll the config file and apply the dynamic subset without a restart
 	ReloadInterval time.Duration // How often the watcher polls the config file
@@ -186,12 +182,11 @@ type yamlConfig struct {
 		PprofAddr string `yaml:"pprof_addr"`
 	} `yaml:"profiling"`
 	WAF struct {
-		Enabled        *bool    `yaml:"enabled"`
-		URL            string   `yaml:"url"`
-		Timeout        string   `yaml:"timeout"`
-		TLSSkipVerify  *bool    `yaml:"tls_skip_verify"`
-		MaxConcurrency *int64   `yaml:"max_concurrency"`
-		ExemptPaths    []string `yaml:"exempt_paths"`
+		Enabled        *bool  `yaml:"enabled"`
+		URL            string `yaml:"url"`
+		Timeout        string `yaml:"timeout"`
+		TLSSkipVerify  *bool  `yaml:"tls_skip_verify"`
+		MaxConcurrency *int64 `yaml:"max_concurrency"`
 		Breaker        struct {
 			Enabled     *bool   `yaml:"enabled"`
 			Failures    *uint32 `yaml:"failures"`
@@ -265,26 +260,9 @@ func applyYAML(cfg *Config, data []byte) error {
 	if err := setDur(&cfg.WAFBreakerOpenTimeout, y.WAF.Breaker.OpenTimeout); err != nil {
 		return err
 	}
-	// A present exempt_paths key (even empty) replaces the default/prior list, so
-	// clearing the list in the file takes effect on reload.
-	if y.WAF.ExemptPaths != nil {
-		cfg.WAFExemptPaths = normalizeExemptPaths(y.WAF.ExemptPaths)
-	}
 
 	setBool(&cfg.ReloadEnabled, y.Reload.Enabled)
 	return setDur(&cfg.ReloadInterval, y.Reload.Interval)
-}
-
-// normalizeExemptPaths trims surrounding whitespace and drops empty entries so a
-// stray space or blank line in the list is harmless.
-func normalizeExemptPaths(in []string) []string {
-	out := make([]string, 0, len(in))
-	for _, p := range in {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // envOverlay applies env-var overrides, recording the FIRST parse error. A
@@ -344,11 +322,6 @@ func applyEnvOverrides(cfg *Config) error {
 	cfg.WAFBreakerEnabled = e.boolean(utils.GetBool("WAF_BREAKER_ENABLED", cfg.WAFBreakerEnabled))
 	cfg.WAFBreakerFailures = e.uint32(utils.GetUint32("WAF_BREAKER_FAILURES", cfg.WAFBreakerFailures))
 	cfg.WAFBreakerOpenTimeout = e.duration(utils.GetDuration("WAF_BREAKER_OPEN_SECS", cfg.WAFBreakerOpenTimeout))
-	// WAF_EXEMPT_PATHS is a comma-separated list; when set it replaces the
-	// file/default list (an empty value clears it).
-	if v, ok := os.LookupEnv("WAF_EXEMPT_PATHS"); ok {
-		cfg.WAFExemptPaths = normalizeExemptPaths(strings.Split(v, ","))
-	}
 
 	cfg.ReloadEnabled = e.boolean(utils.GetBool("CONFIG_RELOAD_ENABLED", cfg.ReloadEnabled))
 	cfg.ReloadInterval = e.duration(utils.GetDuration("CONFIG_RELOAD_INTERVAL", cfg.ReloadInterval))

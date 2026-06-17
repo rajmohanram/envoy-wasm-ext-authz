@@ -45,7 +45,7 @@ func TestAuthzHandlerWAFAllow(t *testing.T) {
 	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	client := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 5 * time.Second}, log)
-	handler := NewAuthzHandler(log, m, false, client, true, "all", nil)
+	handler := NewAuthzHandler(log, m, false, client, true, "all")
 
 	req := httptest.NewRequest("POST", "/pkg.Svc/Method", strings.NewReader(`{"x":1}`))
 	w := httptest.NewRecorder()
@@ -71,7 +71,7 @@ func TestAuthzHandlerWAFDeny(t *testing.T) {
 	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	client := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 5 * time.Second}, log)
-	handler := NewAuthzHandler(log, m, false, client, true, "all", nil)
+	handler := NewAuthzHandler(log, m, false, client, true, "all")
 
 	req := httptest.NewRequest("POST", "/pkg.Svc/Method", strings.NewReader(`{"x":1}`))
 	w := httptest.NewRecorder()
@@ -94,7 +94,7 @@ func TestAuthzHandlerWAFUnavailable(t *testing.T) {
 
 	// fail-open: unreachable WAF should allow.
 	openClient := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 1 * time.Second}, log)
-	openHandler := NewAuthzHandler(log, m, true, openClient, true, "all", nil)
+	openHandler := NewAuthzHandler(log, m, true, openClient, true, "all")
 	w := httptest.NewRecorder()
 	openHandler.ServeHTTP(w, httptest.NewRequest("POST", "/pkg.Svc/Method", nil))
 	if !decodeDecision(t, w.Body.String()).Allowed {
@@ -103,7 +103,7 @@ func TestAuthzHandlerWAFUnavailable(t *testing.T) {
 
 	// fail-closed: unreachable WAF should deny.
 	closedClient := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 1 * time.Second}, log)
-	closedHandler := NewAuthzHandler(log, m, false, closedClient, true, "all", nil)
+	closedHandler := NewAuthzHandler(log, m, false, closedClient, true, "all")
 	w = httptest.NewRecorder()
 	closedHandler.ServeHTTP(w, httptest.NewRequest("POST", "/pkg.Svc/Method", nil))
 	if decodeDecision(t, w.Body.String()).Allowed {
@@ -122,7 +122,7 @@ func BenchmarkAuthzHandlerWAFAllow(b *testing.B) {
 	log := logger.New(logger.Options{Level: "error"})
 	m := metrics.New()
 	client := waf.NewClient(waf.Config{URL: ts.URL, Timeout: 5 * time.Second}, log)
-	handler := NewAuthzHandler(log, m, false, client, true, "deny", nil) // deny-only: allow path logs nothing
+	handler := NewAuthzHandler(log, m, false, client, true, "deny") // deny-only: allow path logs nothing
 
 	body := `{"user":"test","action":"read","resource":"document"}`
 

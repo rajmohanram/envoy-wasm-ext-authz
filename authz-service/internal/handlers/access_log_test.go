@@ -24,7 +24,7 @@ func jsonLogger(t *testing.T, buf *bytes.Buffer) *logger.Logger {
 func TestAccessLogJSONAllow(t *testing.T) {
 	var buf bytes.Buffer
 	log := jsonLogger(t, &buf)
-	h := NewAuthzHandler(log, metrics.New(), true, nil, false, "all", nil) // fail-open, log all
+	h := NewAuthzHandler(log, metrics.New(), true, nil, false, "all") // fail-open, log all
 
 	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
 	req.RemoteAddr = "10.0.0.5:54321"
@@ -48,7 +48,7 @@ func TestAccessLogJSONDeny(t *testing.T) {
 	var buf bytes.Buffer
 	log := jsonLogger(t, &buf)
 	// fail-closed without WAF -> deny by default.
-	h := NewAuthzHandler(log, metrics.New(), false, nil, false, "deny", nil)
+	h := NewAuthzHandler(log, metrics.New(), false, nil, false, "deny")
 
 	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
 	req.RemoteAddr = "10.0.0.5:54321"
@@ -93,4 +93,29 @@ func wantFields(t *testing.T, got map[string]any, want map[string]any) {
 			t.Errorf("field %q = %v, want %v", k, got[k], v)
 		}
 	}
+}
+
+// Every access-log line carries authz_direction: the X-Authz-Direction header
+// (REST/WS) or, falling back, X-Grpc-Direction (gRPC).
+func TestAccessLogIncludesDirection(t *testing.T) {
+	var buf bytes.Buffer
+	log := jsonLogger(t, &buf)
+	h := NewAuthzHandler(log, metrics.New(), false, nil, false, "deny") // fail-closed -> deny
+
+	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
+	req.Header.Set("X-Authz-Direction", "response")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	wantFields(t, decodeLog(t, buf.Bytes()), map[string]any{
+		"decision":        "deny",
+		"authz_direction": "response",
+	})
+
+	// gRPC stamps X-Grpc-Direction instead; the field falls back to it.
+	buf.Reset()
+	req2 := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
+	req2.Header.Set("X-Grpc-Direction", "request")
+	h.ServeHTTP(httptest.NewRecorder(), req2)
+	wantFields(t, decodeLog(t, buf.Bytes()), map[string]any{
+		"authz_direction": "request",
+	})
 }
