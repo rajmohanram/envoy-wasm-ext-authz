@@ -52,11 +52,26 @@ pub const DEFAULT_AUTHZ_TIMEOUT_MS: u64 = 5000;
 
 /// Default maximum retries for descriptor fetch
 /// Used in config.rs for descriptor loading with exponential backoff
-pub const DEFAULT_MAX_RETRIES: u32 = 8;
-
 /// Initial delay for descriptor fetch in seconds
 /// Used in config.rs for the first fetch attempt
 pub const DESCRIPTOR_FETCH_INITIAL_DELAY_SECS: u64 = 3;
+
+/// Upper bound on the descriptor-fetch retry backoff (seconds). Retries are
+/// INDEFINITE with exponential backoff (2,4,8,16,…) capped here, so Envoy keeps
+/// trying and self-heals when the authz endpoint (the descriptor source) returns,
+/// instead of giving up permanently.
+pub const DESCRIPTOR_FETCH_MAX_BACKOFF_SECS: u64 = 30;
+
+/// Default interval for the MANDATORY periodic descriptor re-fetch (seconds).
+/// After a successful load the filter re-fetches on this cadence; a successful,
+/// valid re-fetch swaps in the new descriptor, a failed one keeps the existing
+/// one (running traffic is never disrupted). Configurable via
+/// `descriptor_refresh_secs`, floored at `DESCRIPTOR_REFRESH_MIN_SECS`.
+pub const DESCRIPTOR_REFRESH_DEFAULT_SECS: u64 = 300;
+
+/// Minimum descriptor re-fetch interval (seconds) — floors a configured value so
+/// the periodic refresh can't hammer the authz endpoint.
+pub const DESCRIPTOR_REFRESH_MIN_SECS: u64 = 30;
 
 // ============================================================================
 // Protobuf: Google API Extension Numbers

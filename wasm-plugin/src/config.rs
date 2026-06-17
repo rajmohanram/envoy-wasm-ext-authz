@@ -15,14 +15,19 @@
 //!
 //! # Descriptor Loading
 //!
-//! Descriptors are loaded asynchronously with exponential backoff:
-//! - Initial delay: 1 second
-//! - Max retries: 5
-//! - Backoff: 2^retry seconds (2, 4, 8, 16, 32)
-//! - Uses Arc<DescriptorPool> for efficient sharing across requests
+//! The descriptor is fetched over HTTP from the authz endpoint, then kept fresh:
+//! - Initial fetch after a short delay (`DESCRIPTOR_FETCH_INITIAL_DELAY_SECS`).
+//! - **Indefinite** retry on failure with exponential backoff capped at
+//!   `DESCRIPTOR_FETCH_MAX_BACKOFF_SECS` — Envoy self-heals when authz returns
+//!   (it never gives up and gets stuck denying).
+//! - **Mandatory periodic re-fetch** every `descriptor_refresh_secs`. A valid,
+//!   *changed* descriptor (hash differs) is hot-swapped into the shared
+//!   `Arc<DescriptorPool>`; an *unchanged* one is ignored (no rebuild); a failed
+//!   re-fetch keeps the cached descriptor so running traffic is never disrupted.
 
 use crate::constants::{
-    DEFAULT_MAX_RETRIES, DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, MAX_PARALLEL_AUTHZ,
+    DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, DESCRIPTOR_FETCH_MAX_BACKOFF_SECS,
+    DESCRIPTOR_REFRESH_DEFAULT_SECS, DESCRIPTOR_REFRESH_MIN_SECS, MAX_PARALLEL_AUTHZ,
 };
 use crate::types::GrpcAuthzFilter;
 use crate::utils::base64_decode;
@@ -50,6 +55,7 @@ pub struct PluginConfig {
     pub authz_timeout_ms: Option<u64>, // Per-message authz HTTP call timeout in ms (default: DEFAULT_AUTHZ_TIMEOUT_MS = 5000). Lower (e.g. 250–1000) in production so a slow WAF verdict doesn't stall a stream.
     pub max_authz_request_bytes: Option<usize>, // Per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
     pub authz_direction: Option<String>, // Which direction(s) to inspect: "request" (default — inspect/forward only the client→server direction to the authz service) or "both" (also inspect server→client responses). "both" must be set explicitly.
+    pub descriptor_refresh_secs: Option<u64>, // Interval for the mandatory periodic descriptor re-fetch (default DESCRIPTOR_REFRESH_DEFAULT_SECS; floored at DESCRIPTOR_REFRESH_MIN_SECS; cannot be disabled).
     pub log_level: Option<String>,
 }
 
@@ -78,8 +84,9 @@ pub struct GrpcAuthzRoot {
     pub descriptor_loading: bool,
     pub descriptor_fetch_attempted: bool,
     pub descriptor_load_failed: bool, // Track descriptor load failure - starts true, set false on success
-    pub descriptor_fetch_retries: u32, // Retry counter
-    pub descriptor_fetch_max_retries: u32, // Max retries (default 5)
+    pub descriptor_fetch_retries: u32, // Consecutive-failure counter, for exponential backoff (retries are indefinite)
+    pub descriptor_refresh_secs: u64,  // Interval for the mandatory periodic re-fetch
+    pub descriptor_hash: Option<u64>, // Hash of the cached descriptor bytes, to skip re-decode/swap when a re-fetch is byte-identical
 }
 
 impl GrpcAuthzRoot {
@@ -94,30 +101,56 @@ impl GrpcAuthzRoot {
         }
     }
 
-    /// Schedule a descriptor fetch retry with exponential backoff (2^retries
-    /// seconds), or give up and log the failure once retries are exhausted.
-    ///
-    /// Used for BOTH dispatch failures (on_tick) and response-side failures
-    /// (bad status/empty body/JSON/base64/decode in on_http_call_response).
-    /// Previously a response-side failure never re-armed the timer, so one
-    /// transient hiccup at startup permanently denied all gRPC traffic in
-    /// fail-closed mode until the pod restarted.
+    /// Schedule the next descriptor fetch with **indefinite** exponential backoff
+    /// (2,4,8,16,… seconds, capped at `DESCRIPTOR_FETCH_MAX_BACKOFF_SECS`). We
+    /// never give up: when the authz endpoint (the descriptor source) returns,
+    /// Envoy self-heals — instead of permanently denying all gRPC until a restart.
     fn schedule_descriptor_retry(&mut self) {
-        if self.descriptor_fetch_retries < self.descriptor_fetch_max_retries {
-            let backoff_secs = 2u64.pow(self.descriptor_fetch_retries);
-            info!(
-                "Retrying descriptor fetch in {} seconds (attempt {}/{})",
-                backoff_secs,
-                self.descriptor_fetch_retries + 1,
-                self.descriptor_fetch_max_retries
+        let backoff = 2u64
+            .saturating_pow(self.descriptor_fetch_retries)
+            .min(DESCRIPTOR_FETCH_MAX_BACKOFF_SECS);
+        if self.descriptor_pool.is_some() {
+            // A periodic re-fetch failed; the cached descriptor is kept (running
+            // traffic is unaffected), we just keep trying to refresh it.
+            warn!(
+                "Descriptor re-fetch failed; keeping the cached descriptor, retrying in {}s",
+                backoff
             );
-            self.descriptor_fetch_attempted = false; // Allow retry in on_tick
-            self.set_tick_period(std::time::Duration::from_secs(backoff_secs));
         } else {
             self.log_descriptor_failure();
-            self.set_tick_period(std::time::Duration::from_secs(0));
+            info!("Retrying descriptor fetch in {}s", backoff);
         }
+        self.descriptor_fetch_attempted = false; // allow on_tick to re-dispatch
+        self.set_tick_period(std::time::Duration::from_secs(backoff));
     }
+
+    /// Record a successful descriptor load/refresh: reset the failure backoff and
+    /// arm the next MANDATORY periodic re-fetch.
+    fn on_descriptor_load_ok(&mut self) {
+        self.descriptor_fetch_retries = 0;
+        self.descriptor_fetch_attempted = false; // allow the next periodic tick to re-fetch
+        self.set_tick_period(std::time::Duration::from_secs(self.descriptor_refresh_secs));
+    }
+
+    /// Handle a failed descriptor (re-)fetch. A failed fetch only flips the filter
+    /// to fail-closed-deny when there is NO cached descriptor; if one is already
+    /// loaded it is kept and served. Then schedule an indefinite retry.
+    fn handle_descriptor_failure(&mut self) {
+        if self.descriptor_pool.is_none() {
+            self.descriptor_load_failed = true;
+        }
+        self.schedule_descriptor_retry();
+    }
+}
+
+/// Stable hash of the raw descriptor bytes, to detect whether a periodic re-fetch
+/// actually changed anything (skip the decode + route-table rebuild + Arc swap
+/// when it is byte-identical — the common case).
+fn descriptor_bytes_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 impl Context for GrpcAuthzRoot {
@@ -146,8 +179,8 @@ impl Context for GrpcAuthzRoot {
                 .unwrap_or_else(|| "<none>".to_string());
 
             debug!(
-                "HTTP response received: {} headers, {} bytes body",
-                num_headers, body_size
+                "Descriptor FETCHED: HTTP {}, {} bytes ({} headers)",
+                status, body_size, num_headers
             );
 
             if body_size == 0 {
@@ -155,8 +188,7 @@ impl Context for GrpcAuthzRoot {
                     "Descriptor fetch from {} returned an empty body (HTTP status {}) — is the authz service up and serving the descriptor?",
                     source, status
                 );
-                self.descriptor_load_failed = true;
-                self.schedule_descriptor_retry();
+                self.handle_descriptor_failure();
                 return;
             }
 
@@ -174,36 +206,50 @@ impl Context for GrpcAuthzRoot {
                             // Decode base64
                             match base64_decode(data_str) {
                                 Ok(bytes) => {
-                                    match DescriptorPool::decode(bytes.as_slice()) {
-                                        Ok(pool) => {
-                                            let file_count = pool.files().count();
-                                            debug!(
-                                                "Descriptor pool loaded from HTTP with {} files",
-                                                file_count
-                                            );
-                                            // P1: precompute the route table once, before
-                                            // sharing the pool — turns per-request descriptor
-                                            // scans into a single hash lookup.
-                                            let routes = crate::utils::build_route_table(&pool);
-                                            info!("Route table built: {} methods", routes.len());
-                                            self.routes = Some(Arc::new(routes));
-                                            // Wrap descriptor pool in Arc for efficient sharing
-                                            self.descriptor_pool = Some(Arc::new(pool));
-                                            self.descriptor_load_failed = false;
-                                            info!(
-                                                "Descriptor fetch completed successfully: {} files loaded, {} bytes decoded",
-                                                file_count, bytes.len()
-                                            );
-                                        }
-                                        Err(e) => {
-                                            error!(
-                                                "Descriptor fetch from {}: base64 decoded ({} bytes) but is not a valid protobuf descriptor set: {}",
-                                                source,
-                                                bytes.len(),
-                                                e
-                                            );
-                                            self.descriptor_load_failed = true;
-                                            self.schedule_descriptor_retry();
+                                    // Efficiency: skip the decode + route-table rebuild + Arc
+                                    // swap when a periodic re-fetch returns a byte-identical
+                                    // descriptor (the common case). Only a genuine change
+                                    // updates the cache.
+                                    let new_hash = descriptor_bytes_hash(&bytes);
+                                    if self.descriptor_hash == Some(new_hash) {
+                                        debug!(
+                                            "Descriptor VALID, UNCHANGED ({} bytes) — cache kept",
+                                            bytes.len()
+                                        );
+                                        self.on_descriptor_load_ok();
+                                    } else {
+                                        match DescriptorPool::decode(bytes.as_slice()) {
+                                            Ok(pool) => {
+                                                let file_count = pool.files().count();
+                                                // P1: precompute the route table once, before
+                                                // sharing the pool — turns per-request descriptor
+                                                // scans into a single hash lookup.
+                                                let routes = crate::utils::build_route_table(&pool);
+                                                let method_count = routes.len();
+                                                let is_update = self.descriptor_hash.is_some();
+                                                // Atomically swap in the new descriptor + routes.
+                                                self.routes = Some(Arc::new(routes));
+                                                self.descriptor_pool = Some(Arc::new(pool));
+                                                self.descriptor_hash = Some(new_hash);
+                                                self.descriptor_load_failed = false;
+                                                info!(
+                                                    "Descriptor VALID, {} — cache UPDATED ({} files, {} methods, {} bytes)",
+                                                    if is_update { "CHANGED" } else { "INITIAL LOAD" },
+                                                    file_count,
+                                                    method_count,
+                                                    bytes.len()
+                                                );
+                                                self.on_descriptor_load_ok();
+                                            }
+                                            Err(e) => {
+                                                error!(
+                                                    "Descriptor fetch from {}: base64 decoded ({} bytes) but is not a valid protobuf descriptor set: {}",
+                                                    source,
+                                                    bytes.len(),
+                                                    e
+                                                );
+                                                self.handle_descriptor_failure();
+                                            }
                                         }
                                     }
                                 }
@@ -212,8 +258,7 @@ impl Context for GrpcAuthzRoot {
                                         "Descriptor fetch from {}: 'data' field is not valid base64: {}",
                                         source, e
                                     );
-                                    self.descriptor_load_failed = true;
-                                    self.schedule_descriptor_retry();
+                                    self.handle_descriptor_failure();
                                 }
                             }
                         } else {
@@ -221,8 +266,7 @@ impl Context for GrpcAuthzRoot {
                                 "Descriptor fetch from {}: JSON response has no 'data' field (HTTP status {}) — expected {{\"data\":\"<base64>\"}}; check the descriptor path includes ?format=base64",
                                 source, status
                             );
-                            self.descriptor_load_failed = true;
-                            self.schedule_descriptor_retry();
+                            self.handle_descriptor_failure();
                         }
                     }
                     Err(e) => {
@@ -233,8 +277,7 @@ impl Context for GrpcAuthzRoot {
                             String::from_utf8_lossy(&body[..body.len().min(100)]),
                             e
                         );
-                        self.descriptor_load_failed = true;
-                        self.schedule_descriptor_retry();
+                        self.handle_descriptor_failure();
                     }
                 }
             } else {
@@ -242,8 +285,7 @@ impl Context for GrpcAuthzRoot {
                     "Descriptor fetch from {}: host reported {} body bytes but returned no body (HTTP status {})",
                     source, body_size, status
                 );
-                self.descriptor_load_failed = true;
-                self.schedule_descriptor_retry();
+                self.handle_descriptor_failure();
             }
         }
     }
@@ -435,13 +477,21 @@ impl RootContext for GrpcAuthzRoot {
                             self.descriptor_path = Some(path);
                             self.descriptor_load_failed = true; // Mark as failed until successfully loaded
                             self.descriptor_fetch_retries = 0;
-                            self.descriptor_fetch_max_retries = DEFAULT_MAX_RETRIES;
+                            // Mandatory periodic re-fetch interval (cannot be disabled;
+                            // floored so it can't hammer the authz endpoint).
+                            self.descriptor_refresh_secs = config
+                                .descriptor_refresh_secs
+                                .filter(|&n| n > 0)
+                                .map(|n| n.max(DESCRIPTOR_REFRESH_MIN_SECS))
+                                .unwrap_or(DESCRIPTOR_REFRESH_DEFAULT_SECS);
                             // Set up a timer to fetch descriptor after infrastructure is ready
                             self.set_tick_period(std::time::Duration::from_secs(
                                 DESCRIPTOR_FETCH_INITIAL_DELAY_SECS,
                             ));
-                            debug!("Timer set for deferred descriptor loading ({}s delay, max {} retries)",
-                                   DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, DEFAULT_MAX_RETRIES);
+                            info!(
+                                "Descriptor: initial fetch in {}s, then mandatory re-fetch every {}s (indefinite retry with capped backoff)",
+                                DESCRIPTOR_FETCH_INITIAL_DELAY_SECS, self.descriptor_refresh_secs
+                            );
                         }
                     }
 
@@ -561,30 +611,19 @@ impl RootContext for GrpcAuthzRoot {
             self.descriptor_fetch_attempted = true;
             self.descriptor_fetch_retries += 1;
 
-            if self.descriptor_fetch_retries > self.descriptor_fetch_max_retries {
-                error!(
-                    "Max retries ({}) exceeded for descriptor fetch",
-                    self.descriptor_fetch_max_retries
-                );
-                self.descriptor_load_failed = true;
-                self.log_descriptor_failure();
-                self.set_tick_period(std::time::Duration::from_secs(0));
-                return;
-            }
-
             let cluster_name = &self.ext_authz_cluster;
 
+            // Routine lifecycle (start/fetch/unchanged) is debug-level to avoid
+            // info-log spam every refresh interval × worker; INFO is reserved for
+            // meaningful events (initial load, a CHANGED descriptor, failures).
+            let kind = if self.descriptor_pool.is_some() {
+                "periodic re-fetch"
+            } else {
+                "initial fetch"
+            };
             debug!(
-                "Fetching descriptor from HTTP (attempt {}/{}): cluster={} path={}",
-                self.descriptor_fetch_retries,
-                self.descriptor_fetch_max_retries,
-                cluster_name,
-                descriptor_path
-            );
-
-            info!(
-                "Requesting descriptor from cluster {} path {}",
-                cluster_name, descriptor_path
+                "Descriptor {} STARTED (cluster={}, path={})",
+                kind, cluster_name, descriptor_path
             );
 
             // IMPORTANT: Explicit :authority header is REQUIRED for dispatch_http_call
@@ -624,21 +663,17 @@ impl RootContext for GrpcAuthzRoot {
                         "HTTP call dispatched successfully: call_id={}, URL=https://{}{}",
                         call_id, self.authz_service_authority, descriptor_path
                     );
-                    info!(
-                        "Descriptor fetch initiated (attempt {})",
-                        self.descriptor_fetch_retries
-                    );
+                    debug!("Descriptor fetch dispatched (call_id {})", call_id);
                     // Stop the timer once we've initiated the fetch (will be re-enabled if fetch fails)
                     self.set_tick_period(std::time::Duration::from_secs(0));
                 }
                 Err(e) => {
                     error!(
-                        "Failed to dispatch descriptor fetch for {} via cluster {} (attempt {}): {:?} — InternalFailure here usually means the cluster has no healthy endpoints or is missing from the Envoy config",
-                        descriptor_path, self.ext_authz_cluster, self.descriptor_fetch_retries, e
+                        "Failed to dispatch descriptor fetch for {} via cluster {}: {:?} — InternalFailure here usually means the cluster has no healthy endpoints or is missing from the Envoy config",
+                        descriptor_path, self.ext_authz_cluster, e
                     );
-                    self.descriptor_load_failed = true;
-                    // Retry with exponential backoff (2^retry seconds), or give up.
-                    self.schedule_descriptor_retry();
+                    // Keep any cached descriptor; retry indefinitely with backoff.
+                    self.handle_descriptor_failure();
                 }
             }
         }
