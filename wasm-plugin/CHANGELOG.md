@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.8.0...wasm-plugin-v0.9.0) (2026-06-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **wasm-plugin:** response inspection is now OFF by default (authz_direction: request). Deployments that relied on response inspection must set authz_direction: "both" to restore it. The WAF-facing JSON shape also changes (proto3-canonical), so WAF rules tuned against the old WASM output should be re-validated — though this moves the shape toward the legacy transcoder's.
+
+### Features
+
+* **wasm-plugin:** canonical proto3 JSON to WAF + authz_direction toggle ([#79](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/79)) ([5bc0129](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/5bc012911d3c45a45b339a02ce138d243c0a70f2))
+
 ## [0.8.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.7.1...wasm-plugin-v0.8.0) (2026-06-17)
 
 
