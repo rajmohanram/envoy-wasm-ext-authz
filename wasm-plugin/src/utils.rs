@@ -13,10 +13,10 @@
 //! All functions implement comprehensive input validation:
 //! - Path length limits (MAX_PATH_LENGTH = 512 bytes)
 //! - Name length limits (MAX_NAME_LENGTH = 256 bytes)
-//! - Recursion depth limits (MAX_RECURSION_DEPTH = 32)
-//! - Array size limits (MAX_ARRAY_ITEMS = 1000)
-//! - Bytes field size limits (MAX_BYTES_FIELD_SIZE = 64KB)
 //! - Base64 input size limits (MAX_BASE64_INPUT = 1MB)
+//!
+//! Message→JSON serialization is bounded by `max_authz_request_size` (whole
+//! message) and prost's decode-time nested-message recursion limit.
 //!
 //! # gRPC Method Type Detection
 //!
@@ -27,8 +27,8 @@
 //! - Bidirectional streaming: Stream of requests → stream of responses
 
 use crate::constants::{
-    GOOGLE_API_HTTP_EXTENSION, GRPC_FRAME_HEADER_SIZE, MAX_ARRAY_ITEMS, MAX_BASE64_INPUT,
-    MAX_BYTES_FIELD_SIZE, MAX_NAME_LENGTH, MAX_PATH_LENGTH, MAX_RECURSION_DEPTH,
+    GOOGLE_API_HTTP_EXTENSION, GRPC_FRAME_HEADER_SIZE, MAX_BASE64_INPUT, MAX_NAME_LENGTH,
+    MAX_PATH_LENGTH,
 };
 use crate::types::{GrpcMethodType, RouteEntry};
 use base64::Engine;
@@ -246,256 +246,33 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "Invalid base64 encoding".to_string()) // Security: Don't leak detailed error
 }
 
-// Convert DynamicMessage to JSON value (build-Value path).
-// Retained ONLY as the byte-identity oracle for the streaming serializer's tests
-// (`json_oracle_tests`); production uses `dynamic_message_to_json_string`.
-// Security: Limits recursion depth to prevent stack overflow
-#[cfg(test)]
-pub fn dynamic_message_to_json(msg: &DynamicMessage) -> serde_json::Value {
-    dynamic_message_to_json_internal(msg, 0)
-}
-
-// Internal helper with recursion depth tracking
-#[cfg(test)]
-fn dynamic_message_to_json_internal(msg: &DynamicMessage, depth: usize) -> serde_json::Value {
-    // Security: Prevent stack overflow from deeply nested messages
-    if depth >= MAX_RECURSION_DEPTH {
-        return serde_json::json!("max_depth_exceeded");
-    }
-
-    let mut map = serde_json::Map::new();
-
-    for field in msg.descriptor().fields() {
-        let field_name = field.name().to_string();
-        let value = msg.get_field(&field);
-
-        let json_value = match value.as_ref() {
-            prost_reflect::Value::Bool(b) => serde_json::Value::Bool(*b),
-            prost_reflect::Value::I32(i) => serde_json::Value::Number((*i).into()),
-            prost_reflect::Value::I64(i) => serde_json::Value::Number((*i).into()),
-            prost_reflect::Value::U32(u) => serde_json::Value::Number((*u).into()),
-            prost_reflect::Value::U64(u) => serde_json::Value::Number((*u).into()),
-            prost_reflect::Value::F32(f) => serde_json::json!(*f),
-            prost_reflect::Value::F64(f) => serde_json::json!(*f),
-            prost_reflect::Value::String(s) => serde_json::Value::String(s.to_string()),
-            prost_reflect::Value::Bytes(b) => {
-                // Security: Limit bytes field size in base64
-                if b.len() > MAX_BYTES_FIELD_SIZE {
-                    serde_json::Value::String("bytes_too_large".to_string())
-                } else {
-                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(b))
-                }
-            }
-            prost_reflect::Value::EnumNumber(e) => serde_json::Value::Number((*e).into()),
-            prost_reflect::Value::Message(m) => dynamic_message_to_json_internal(m, depth + 1),
-            prost_reflect::Value::List(list) => {
-                // Security: Limit array size
-                let items: Vec<serde_json::Value> = list
-                    .iter()
-                    .take(MAX_ARRAY_ITEMS)
-                    .map(|v| match v {
-                        prost_reflect::Value::I32(i) => serde_json::Value::Number((*i).into()),
-                        prost_reflect::Value::I64(i) => serde_json::Value::Number((*i).into()),
-                        prost_reflect::Value::U32(u) => serde_json::Value::Number((*u).into()),
-                        prost_reflect::Value::U64(u) => serde_json::Value::Number((*u).into()),
-                        prost_reflect::Value::String(s) => serde_json::Value::String(s.to_string()),
-                        prost_reflect::Value::Message(m) => {
-                            dynamic_message_to_json_internal(m, depth + 1)
-                        }
-                        prost_reflect::Value::Bool(b) => serde_json::Value::Bool(*b),
-                        _ => serde_json::json!("unsupported_type"),
-                    })
-                    .collect();
-                serde_json::Value::Array(items)
-            }
-            prost_reflect::Value::Map(_) => serde_json::json!("map_field"),
-        };
-
-        map.insert(field_name, json_value);
-    }
-
-    serde_json::Value::Object(map)
-}
-
-// ============================================================================
-// P4: streaming DynamicMessage → JSON serialization
-//
-// `dynamic_message_to_json_string` previously built a full `serde_json::Value`
-// tree (a `Map<String, Value>` per message with per-field key allocations, plus
-// nested maps/vecs) and then serialized that tree to the reusable buffer — so
-// the buffer reuse only saved the final string allocation, not the tree.
-//
-// The newtypes below implement `serde::Serialize` mirroring
-// `dynamic_message_to_json_internal`'s semantics EXACTLY (field order, depth cap,
-// bytes→base64 / "bytes_too_large", array truncation at MAX_ARRAY_ITEMS, the
-// narrower list-element type set, "map_field", float widening), then serialize
-// straight into the buffer with no intermediate tree. Both paths route through
-// serde_json's compact formatter over the same logical structure, so the bytes
-// sent to the WAF are unchanged — locked by `oracle_byte_identity` tests, which
-// compare this output against the original build-Value-then-`to_string` path.
-// ============================================================================
-
-thread_local! {
-    /// Per-message-type cache of fields in the WAF-required alphabetical name
-    /// order. That order is a pure function of the message *type*, so this turns
-    /// the per-message `fields().collect() + sort` (run once per nesting level,
-    /// at 5000 RPS) into a single HashMap lookup + `Rc` refcount bump. Bounded by
-    /// the number of distinct message types in the descriptor pool.
-    // Keyed by the type's fully-qualified proto name (unique within the pool).
-    // `full_name()` returns a borrowed &str, so lookups allocate nothing; only
-    // the one-time insert per type allocates the key.
-    static FIELD_ORDER: std::cell::RefCell<
-        std::collections::HashMap<String, std::rc::Rc<[prost_reflect::FieldDescriptor]>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Fields of `desc` in alphabetical name order (the WAF byte-contract order),
-/// computed once per type and cached. The single-threaded proxy-wasm VM makes a
-/// `thread_local` an allocation-free VM-global; `Rc` avoids cloning the list.
-fn sorted_fields(
-    desc: &prost_reflect::MessageDescriptor,
-) -> std::rc::Rc<[prost_reflect::FieldDescriptor]> {
-    FIELD_ORDER.with(|cache| {
-        if let Some(order) = cache.borrow().get(desc.full_name()) {
-            return order.clone();
-        }
-        let mut fields: Vec<prost_reflect::FieldDescriptor> = desc.fields().collect();
-        fields.sort_by(|a, b| a.name().cmp(b.name()));
-        let order: std::rc::Rc<[prost_reflect::FieldDescriptor]> = fields.into();
-        cache
-            .borrow_mut()
-            .insert(desc.full_name().to_string(), order.clone());
-        order
-    })
-}
-
-/// Serializes a message as a JSON object (or the string `"max_depth_exceeded"`
-/// once the recursion cap is hit), matching `dynamic_message_to_json_internal`.
-struct MsgSer<'a> {
-    msg: &'a DynamicMessage,
-    depth: usize,
-}
-
-impl serde::Serialize for MsgSer<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        if self.depth >= MAX_RECURSION_DEPTH {
-            return s.serialize_str("max_depth_exceeded");
-        }
-        // CRITICAL (WAF byte-contract): the original path built a
-        // `serde_json::Map`, which — without the `preserve_order` feature — is a
-        // `BTreeMap` that emits object keys ALPHABETICALLY SORTED. The WAF has
-        // always received sorted keys, so we must sort here too. Field-definition
-        // order would change the bytes the WAF inspects.
-        // Field order (alphabetical by name) is a pure function of the message
-        // *type*, so it is memoized per descriptor (W1) instead of being
-        // re-collected and re-sorted on every message and every nested value.
-        let fields = sorted_fields(&self.msg.descriptor());
-        let mut map = s.serialize_map(None)?;
-        for field in fields.iter() {
-            let value = self.msg.get_field(field);
-            map.serialize_entry(
-                field.name(),
-                &FieldValSer {
-                    val: value.as_ref(),
-                    depth: self.depth,
-                },
-            )?;
-        }
-        map.end()
-    }
-}
-
-/// A scalar/compound field value at the top level of a message.
-struct FieldValSer<'a> {
-    val: &'a prost_reflect::Value,
-    depth: usize,
-}
-
-impl serde::Serialize for FieldValSer<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use prost_reflect::Value as V;
-        use serde::ser::SerializeSeq;
-        match self.val {
-            V::Bool(b) => s.serialize_bool(*b),
-            V::I32(i) => s.serialize_i64(*i as i64),
-            V::I64(i) => s.serialize_i64(*i),
-            V::U32(u) => s.serialize_u64(*u as u64),
-            V::U64(u) => s.serialize_u64(*u),
-            // f32 is widened to f64 (matching the old `json!(*f)` via From<f32>),
-            // so the formatter emits identical bytes.
-            V::F32(f) => s.serialize_f64(*f as f64),
-            V::F64(f) => s.serialize_f64(*f),
-            V::String(string) => s.serialize_str(string),
-            V::Bytes(b) => {
-                if b.len() > MAX_BYTES_FIELD_SIZE {
-                    s.serialize_str("bytes_too_large")
-                } else {
-                    s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(b))
-                }
-            }
-            V::EnumNumber(e) => s.serialize_i64(*e as i64),
-            V::Message(m) => MsgSer {
-                msg: m,
-                depth: self.depth + 1,
-            }
-            .serialize(s),
-            V::List(list) => {
-                let mut seq = s.serialize_seq(None)?;
-                for item in list.iter().take(MAX_ARRAY_ITEMS) {
-                    seq.serialize_element(&ListItemSer {
-                        val: item,
-                        depth: self.depth,
-                    })?;
-                }
-                seq.end()
-            }
-            V::Map(_) => s.serialize_str("map_field"),
-        }
-    }
-}
-
-/// A list element. The original converter handled a NARROWER set of types inside
-/// repeated fields than at the top level (e.g. floats/bytes/enums become
-/// `"unsupported_type"`); this mirrors that exactly.
-struct ListItemSer<'a> {
-    val: &'a prost_reflect::Value,
-    depth: usize,
-}
-
-impl serde::Serialize for ListItemSer<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use prost_reflect::Value as V;
-        match self.val {
-            V::I32(i) => s.serialize_i64(*i as i64),
-            V::I64(i) => s.serialize_i64(*i),
-            V::U32(u) => s.serialize_u64(*u as u64),
-            V::U64(u) => s.serialize_u64(*u),
-            V::String(string) => s.serialize_str(string),
-            V::Message(m) => MsgSer {
-                msg: m,
-                depth: self.depth + 1,
-            }
-            .serialize(s),
-            V::Bool(b) => s.serialize_bool(*b),
-            _ => s.serialize_str("unsupported_type"),
-        }
-    }
-}
-
-/// Convert a `DynamicMessage` to a compact JSON string in the reusable `buffer`,
-/// streaming directly via serde with no intermediate `serde_json::Value` tree
-/// (P4). Byte-identical to the previous build-Value-then-serialize path.
+/// Serialize a decoded gRPC message to a compact, **canonical proto3 JSON** string
+/// in the reusable `buffer`, matching Envoy's `grpc_json_transcoder` output so the
+/// WAF inspects the same shape it saw in the legacy transcoding model: camelCase
+/// field names, default/empty fields omitted, 64-bit integers as quoted strings,
+/// enums as their value names, `bytes` as base64, maps as JSON objects, and
+/// well-known types in their JSON form.
+///
+/// Uses prost-reflect's proto3 JSON serializer (the canonical mapping) with default
+/// `SerializeOptions`, which is exactly the mapping `grpc_json_transcoder` applies.
+///
+/// Bounds: the message was produced by `DynamicMessage::decode`, which enforces
+/// prost's nested-message recursion limit, so serialization cannot recurse
+/// unboundedly; total size is bounded upstream by `max_authz_request_size`.
 pub fn dynamic_message_to_json_string(msg: &DynamicMessage, buffer: &mut String) {
-    // Reuse the buffer's existing heap allocation: take its bytes, clear, write
-    // the serialized output, then put the (always-UTF-8) bytes back.
+    // Reuse the buffer's existing heap allocation: take its bytes, clear, write the
+    // serialized output, then put the (always-UTF-8) bytes back.
     let mut bytes = std::mem::take(buffer).into_bytes();
     bytes.clear();
     let mut ser = serde_json::Serializer::new(&mut bytes);
-    if serde::Serialize::serialize(&MsgSer { msg, depth: 0 }, &mut ser).is_err() {
-        // Writing to a Vec is infallible in practice; on the impossible error,
-        // emit nothing (same observable result as the old `to_string` failing).
+    // Default options == canonical proto3 JSON (camelCase, skip defaults, stringify
+    // 64-bit ints) — the same projection grpc_json_transcoder produces.
+    let opts = prost_reflect::SerializeOptions::new();
+    if msg.serialize_with_options(&mut ser, &opts).is_err() {
+        // Serializing to a Vec is infallible in practice; on the impossible error,
+        // emit an empty object rather than partial bytes.
         bytes.clear();
+        bytes.extend_from_slice(b"{}");
     }
     *buffer = String::from_utf8(bytes).unwrap_or_default();
 }
@@ -824,12 +601,10 @@ pub fn decompress(
 }
 
 #[cfg(test)]
-mod json_oracle_tests {
-    //! P4 byte-identity lock: the streaming serializer
-    //! (`dynamic_message_to_json_string`) MUST produce exactly the same bytes as
-    //! the original build-`Value`-then-`to_string` path (`dynamic_message_to_json`).
-    //! That output is what the WAF inspects, so any drift could change scoring and
-    //! false-drop genuine traffic. The oracle here is the original function.
+mod proto3_json_tests {
+    //! The WAF-facing body is **canonical proto3 JSON**, matching Envoy's
+    //! `grpc_json_transcoder`: camelCase field names, default fields omitted,
+    //! 64-bit ints as strings, enums as names, `bytes` as base64, maps as objects.
 
     use super::*;
     use prost_reflect::prost::Message as _;
@@ -858,8 +633,8 @@ mod json_oracle_tests {
         }
     }
 
-    /// Build a pool with: message T (every value type), self-referential message
-    /// N (for depth), enum E, and a string→string map entry.
+    /// Pool with message T (every value type + a snake_case field), self-referential
+    /// N (nesting), enum E, and a string->string map entry.
     fn test_pool() -> DescriptorPool {
         let n = DescriptorProto {
             name: Some("N".to_string()),
@@ -887,18 +662,13 @@ mod json_oracle_tests {
                 f("b", 1, Type::Bool, Label::Optional, None),
                 f("i32f", 2, Type::Int32, Label::Optional, None),
                 f("i64f", 3, Type::Int64, Label::Optional, None),
-                f("u32f", 4, Type::Uint32, Label::Optional, None),
                 f("u64f", 5, Type::Uint64, Label::Optional, None),
-                f("f32f", 6, Type::Float, Label::Optional, None),
-                f("f64f", 7, Type::Double, Label::Optional, None),
                 f("s", 8, Type::String, Label::Optional, None),
                 f("by", 9, Type::Bytes, Label::Optional, None),
                 f("e", 10, Type::Enum, Label::Optional, Some(".t.E")),
                 f("nested", 11, Type::Message, Label::Optional, Some(".t.N")),
-                f("rs", 12, Type::String, Label::Repeated, None),
-                f("rn", 13, Type::Message, Label::Repeated, Some(".t.N")),
                 f("m", 14, Type::Message, Label::Repeated, Some(".t.T.MEntry")),
-                f("rf", 15, Type::Double, Label::Repeated, None),
+                f("user_id", 16, Type::String, Label::Optional, None),
             ],
             nested_type: vec![mentry],
             ..Default::default()
@@ -931,93 +701,67 @@ mod json_oracle_tests {
         DescriptorPool::decode(set.encode_to_vec().as_slice()).expect("decode pool")
     }
 
-    /// Assert the streaming serializer is byte-identical to the Value oracle.
-    fn assert_identical(dm: &DynamicMessage) {
-        let oracle = serde_json::to_string(&dynamic_message_to_json(dm)).unwrap();
+    fn to_json(dm: &DynamicMessage) -> serde_json::Value {
         let mut buf = String::new();
         dynamic_message_to_json_string(dm, &mut buf);
-        assert_eq!(
-            buf, oracle,
-            "streaming serializer diverged from Value oracle"
-        );
+        serde_json::from_str(&buf).unwrap_or_else(|e| panic!("invalid JSON {buf}: {e}"))
     }
 
     #[test]
-    fn all_value_types_match_oracle() {
+    fn canonical_proto3_shape() {
         let pool = test_pool();
-        let t_desc = pool.get_message_by_name("t.T").unwrap();
+        let t = pool.get_message_by_name("t.T").unwrap();
         let n_desc = pool.get_message_by_name("t.N").unwrap();
 
-        let mut nested = DynamicMessage::new(n_desc.clone());
+        let mut nested = DynamicMessage::new(n_desc);
         nested.set_field_by_name("name", Value::String("inner".to_string()));
 
-        let mut dm = DynamicMessage::new(t_desc);
-        dm.set_field_by_name("b", Value::Bool(true));
-        dm.set_field_by_name("i32f", Value::I32(-7));
+        let mut dm = DynamicMessage::new(t);
         dm.set_field_by_name("i64f", Value::I64(-9_000_000_000));
-        dm.set_field_by_name("u32f", Value::U32(7));
         dm.set_field_by_name("u64f", Value::U64(9_000_000_000));
-        // f32 widening is the subtle case: 0.1f32 → f64 formats as
-        // "0.10000000149011612", which is what the old json!(*f) produced.
-        dm.set_field_by_name("f32f", Value::F32(0.1));
-        dm.set_field_by_name("f64f", Value::F64(0.1));
-        dm.set_field_by_name(
-            "s",
-            Value::String("he said \"hi\"\n\t</script>".to_string()),
-        );
         dm.set_field_by_name("by", Value::Bytes(vec![1, 2, 3, 255].into()));
         dm.set_field_by_name("e", Value::EnumNumber(1));
-        dm.set_field_by_name("nested", Value::Message(nested.clone()));
-        dm.set_field_by_name(
-            "rs",
-            Value::List(vec![
-                Value::String("a".to_string()),
-                Value::String("b".to_string()),
-            ]),
-        );
-        dm.set_field_by_name("rn", Value::List(vec![Value::Message(nested)]));
+        dm.set_field_by_name("nested", Value::Message(nested));
+        dm.set_field_by_name("user_id", Value::String("u-1".to_string()));
         let mut map = HashMap::new();
         map.insert(
             MapKey::String("k".to_string()),
             Value::String("v".to_string()),
         );
         dm.set_field_by_name("m", Value::Map(map));
-        // Floats in a repeated field → "unsupported_type" (narrower list arm).
-        dm.set_field_by_name("rf", Value::List(vec![Value::F64(1.5), Value::F64(2.5)]));
 
-        assert_identical(&dm);
-        // Document the f32-widening expectation explicitly.
-        let mut buf = String::new();
-        dynamic_message_to_json_string(&dm, &mut buf);
-        assert!(buf.contains("\"f32f\":0.10000000149011612"), "got: {buf}");
-        assert!(buf.contains("\"m\":\"map_field\""));
-        assert!(buf.contains("\"rf\":[\"unsupported_type\",\"unsupported_type\"]"));
+        let v = to_json(&dm);
+        // 64-bit ints -> quoted strings (proto3 JSON)
+        assert_eq!(v["i64f"], serde_json::json!("-9000000000"));
+        assert_eq!(v["u64f"], serde_json::json!("9000000000"));
+        // enum -> value name
+        assert_eq!(v["e"], serde_json::json!("OK"));
+        // bytes -> base64
+        let b64 = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 255]);
+        assert_eq!(v["by"], serde_json::Value::String(b64));
+        // map -> JSON object
+        assert_eq!(v["m"], serde_json::json!({"k": "v"}));
+        // nested message -> object
+        assert_eq!(v["nested"]["name"], serde_json::json!("inner"));
+        // camelCase field naming
+        assert_eq!(v["userId"], serde_json::json!("u-1"));
+        assert!(
+            v.get("user_id").is_none(),
+            "field should be camelCased: {v}"
+        );
+        // default/unset fields omitted
+        assert!(v.get("b").is_none(), "default bool omitted: {v}");
+        assert!(v.get("s").is_none(), "unset string omitted: {v}");
+        assert!(v.get("i32f").is_none(), "unset int omitted: {v}");
     }
 
     #[test]
-    fn empty_message_matches_oracle() {
+    fn empty_message_is_empty_object() {
         let pool = test_pool();
         let dm = DynamicMessage::new(pool.get_message_by_name("t.N").unwrap());
-        assert_identical(&dm);
-    }
-
-    #[test]
-    fn deep_nesting_hits_depth_cap_identically() {
-        let pool = test_pool();
-        let n_desc = pool.get_message_by_name("t.N").unwrap();
-        // Build a chain deeper than MAX_RECURSION_DEPTH so the cap fires.
-        let mut node = DynamicMessage::new(n_desc.clone());
-        node.set_field_by_name("name", Value::String("leaf".to_string()));
-        for i in 0..(MAX_RECURSION_DEPTH + 5) {
-            let mut parent = DynamicMessage::new(n_desc.clone());
-            parent.set_field_by_name("name", Value::String(format!("d{i}")));
-            parent.set_field_by_name("child", Value::Message(node));
-            node = parent;
-        }
-        assert_identical(&node);
         let mut buf = String::new();
-        dynamic_message_to_json_string(&node, &mut buf);
-        assert!(buf.contains("max_depth_exceeded"), "depth cap should fire");
+        dynamic_message_to_json_string(&dm, &mut buf);
+        assert_eq!(buf, "{}");
     }
 }
 

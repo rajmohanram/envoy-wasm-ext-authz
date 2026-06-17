@@ -653,9 +653,16 @@ impl HttpContext for GrpcAuthzFilter {
             .unwrap_or("200");
 
         if status == "101" {
-            debug!("[grpc_authz_filter] WebSocket 101 response detected - authorizing immediately");
-            self.is_websocket_connection = true; // Mark connection as WebSocket
-            return self.authorize_non_grpc_response();
+            debug!("[grpc_authz_filter] WebSocket 101 response detected");
+            // Mark the connection as WebSocket even in request-only mode: the flag
+            // is what makes on_http_request_body parse the client→server frames.
+            self.is_websocket_connection = true;
+            // The 101 audit authz call is a response-direction inspection; skip it
+            // unless authz_direction=both.
+            if self.inspect_responses {
+                return self.authorize_non_grpc_response();
+            }
+            return Action::Continue;
         }
 
         // Returning Continue forwards these response headers (`:status`)
@@ -669,6 +676,13 @@ impl HttpContext for GrpcAuthzFilter {
         // Stream forwarded uninspected at the header phase: never inspect its
         // response body either.
         if self.grpc_forward_uninspected {
+            return Action::Continue;
+        }
+        // Direction-aware inspection (authz_direction=request, the default): the
+        // server→client direction is not decoded/parsed or forwarded to the authz
+        // service — pass the response body straight through. Only authz_direction=both
+        // inspects responses.
+        if !self.inspect_responses {
             return Action::Continue;
         }
         debug!(

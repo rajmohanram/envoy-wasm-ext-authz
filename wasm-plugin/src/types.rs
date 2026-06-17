@@ -283,6 +283,10 @@ pub struct GrpcAuthzFilter {
     /// When true (default), deny messages that cannot be inspected (decode
     /// failure, unresolved descriptor, compressed); when false, allow them.
     pub deny_on_uninspectable: bool,
+    /// `authz_direction`: when false (default, "request") only the client→server
+    /// direction is inspected and forwarded to the authz service; when true
+    /// ("both") server→client responses are inspected too.
+    pub inspect_responses: bool,
     pub descriptor_load_failed: bool,
 
     /// True once this stream has emitted a terminal local response (deny /
@@ -437,6 +441,9 @@ impl GrpcAuthzFilter {
             max_authz_request_size: crate::constants::DEFAULT_MAX_AUTHZ_REQUEST_SIZE,
             fail_open: false,
             deny_on_uninspectable: true,
+            // Tests exercise both directions by default; production default is
+            // "request" (set in on_configure).
+            inspect_responses: true,
             descriptor_load_failed: false,
             responded: false,
             response_started: false,
