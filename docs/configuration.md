@@ -21,10 +21,11 @@ highest priority:
 
 **Why a file:** env vars are baked into a container at *create* time, so changing
 one needs `--force-recreate`. A mounted YAML file is read on startup, so a change
-is just an edit + `docker restart` — no recreate. In YAML, durations are Go
-duration strings (`10s`, `500ms`) or a bare number of seconds, and byte sizes are
-human-readable (`1MiB`, `4MiB`) or raw bytes; the env vars below accept the same
-forms (and bare-second ints like `WAF_TIMEOUT=5` still work).
+is just an edit + `docker restart` — no recreate. A **dynamic subset** goes
+further and **hot-reloads with no restart at all** (see [Hot config reload](#hot-config-reload)).
+In YAML, durations are Go duration strings (`10s`, `500ms`) or a bare number of
+seconds, and byte sizes are human-readable (`1MiB`, `4MiB`) or raw bytes; the env
+vars below accept the same forms (and bare-second ints like `WAF_TIMEOUT=5` still work).
 
 ### authz-service — environment variables (override layer)
 
@@ -41,7 +42,7 @@ YAML key / default when set.
 | `ENABLE_METRICS`      | `true`                     | Expose `GET /metrics` in **Prometheus exposition format** on a dedicated plain-HTTP listener (see authz-service docs). |
 | `METRICS_PORT`        | `9090`                     | Dedicated plain-HTTP port for `GET /metrics` (only used when `ENABLE_METRICS=true`). Always plain HTTP, off the main authz/TLS port. |
 | `FAIL_OPEN`           | `true`                     | `true` = allow all; `false` = delegate decision to the WAF.                                   |
-| `ACCESS_LOG`          | `deny`                     | Which decisions to log: `deny` (denials only), `all` (every decision), `off` (none).         |
+| `ACCESS_LOG`          | `deny`                     | Which decisions to log: `deny` (denials **+ exemptions**), `all` (every decision), `off` (none). |
 | `WAF_ENABLED`         | `false`                    | Enable WAF integration. With `FAIL_OPEN=false` **and** this `false`, all requests are denied. |
 | `WAF_URL`             | `https://waf-service:8443` | WAF service base URL.                                                                         |
 | `WAF_TIMEOUT`         | `5`                        | WAF request timeout (seconds).                                                                |
@@ -50,6 +51,9 @@ YAML key / default when set.
 | `WAF_BREAKER_ENABLED` | `true`                     | Circuit-break a failing WAF: short-circuit to the fallback verdict instead of waiting out the timeout. |
 | `WAF_BREAKER_FAILURES`| `5`                        | Consecutive WAF failures before the breaker opens.                                            |
 | `WAF_BREAKER_OPEN_SECS` | `5`                      | Seconds the breaker stays open before a half-open probe.                                       |
+| `WAF_EXEMPT_PATHS`    | _(empty)_                  | Comma-separated paths that **skip WAF inspection** and are allowed directly (decision `exempt`). Matched against the request path and the canonical gRPC method (`X-Grpc-Path`). Replaces the YAML list when set. **Hot-reloadable.** |
+| `CONFIG_RELOAD_ENABLED` | `true`                   | Poll the config file and hot-apply the dynamic subset without a restart.                       |
+| `CONFIG_RELOAD_INTERVAL` | `10`                    | Config-file poll cadence (seconds; must be ≥ 1s).                                              |
 | `MAX_HEADER_BYTES`    | `1048576`                  | Max request header size in bytes (1 MiB). Caps header memory-exhaustion attacks.             |
 | `MAX_REQUEST_BODY_BYTES` | `4194304`               | Max request body size in bytes (4 MiB; `0` = unlimited). Far above the WASM 256 KiB cap.     |
 
@@ -70,7 +74,53 @@ Read directly by the logger:
   `console` (human-readable text; set `LOG_FORMAT=console` for local dev).
 - **`LOG_ASYNC`** (default `true`), **`LOG_BUFFER_SIZE`** (default `5000`),
   **`LOG_DROP_ON_OVERFLOW`** (default `true`) — async ring-buffer logging.
-- Access logging is controlled by `ACCESS_LOG` (above): denials only by default.
+- Access logging is controlled by `ACCESS_LOG` (above): denials **and exemptions**
+  by default.
+
+### WAF inspection exemption list
+
+`waf.exempt_paths` (env `WAF_EXEMPT_PATHS`) lists request paths that **skip WAF
+inspection** and are allowed directly. Use it to keep trusted methods flowing when
+the WAF false-positives on them (e.g. a Radware `555` on a specific gRPC method)
+without disabling inspection globally.
+
+- **Matching** is exact, against **both** the request path (the `path` field in
+  the access log) **and** the canonical gRPC method from the `X-Grpc-Path` header
+  (e.g. `/pkg.Service/Method`). List either form — important because an
+  HTTP-annotated gRPC method's `:path` is rewritten while `X-Grpc-Path` stays
+  canonical. Both request- and response-direction subrequests for a listed method
+  are exempted.
+- **Auditability:** every exempted request is access-logged (decision `exempt`,
+  at `warn`) regardless of `ACCESS_LOG` mode (unless `off`), and counted in
+  `authz_requests_total{decision="allow",reason="waf_exempt"}`.
+- Only applies when `fail_open: false` and `waf.enabled: true` (otherwise the WAF
+  is not consulted anyway).
+
+```yaml
+waf:
+  exempt_paths:
+    - /uos.UniversalOrchestrationService/SendLogs
+    - /uos.UniversalOrchestrationService/GetProfileCall
+```
+
+### Hot config reload
+
+The service polls the config file (`reload.enabled`, default on;
+`reload.interval`, default `10s`, min `1s`) and applies a **dynamic subset**
+without a restart:
+
+- `authorization.fail_open`
+- `logging.level`
+- `logging.access_log`
+- `waf.exempt_paths`
+
+Edit the mounted file and the change takes effect within one poll interval — no
+`docker restart`, no recreate. Polling (not inotify) is used so reload is robust
+across Docker bind mounts and Kubernetes ConfigMap symlink swaps. A reload that
+fails to parse/validate is logged and the **current config is kept**. Any change
+to a field outside the dynamic subset (ports, TLS, descriptor, async logger, WAF
+client settings, `reload.*` itself) is detected and logged as **requiring a
+restart** — it is not hot-applied.
 
 ### Go runtime tuning (containers)
 

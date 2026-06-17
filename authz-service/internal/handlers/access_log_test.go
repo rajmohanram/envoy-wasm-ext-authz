@@ -24,7 +24,7 @@ func jsonLogger(t *testing.T, buf *bytes.Buffer) *logger.Logger {
 func TestAccessLogJSONAllow(t *testing.T) {
 	var buf bytes.Buffer
 	log := jsonLogger(t, &buf)
-	h := NewAuthzHandler(log, metrics.New(), true, nil, false, "all") // fail-open, log all
+	h := NewAuthzHandler(log, metrics.New(), true, nil, false, "all", nil) // fail-open, log all
 
 	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
 	req.RemoteAddr = "10.0.0.5:54321"
@@ -48,7 +48,7 @@ func TestAccessLogJSONDeny(t *testing.T) {
 	var buf bytes.Buffer
 	log := jsonLogger(t, &buf)
 	// fail-closed without WAF -> deny by default.
-	h := NewAuthzHandler(log, metrics.New(), false, nil, false, "deny")
+	h := NewAuthzHandler(log, metrics.New(), false, nil, false, "deny", nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
 	req.RemoteAddr = "10.0.0.5:54321"

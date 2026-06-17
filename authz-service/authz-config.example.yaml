@@ -5,8 +5,11 @@
 # environment variable still overrides the matching key here.
 #
 # Mount this file read-only (default path /app/config/authz-config.yaml, override
-# with CONFIG_FILE). Editing it + `docker restart` applies changes WITHOUT
-# recreating the container — unlike env vars, which are baked in at create time.
+# with CONFIG_FILE). The service polls this file and HOT-RELOADS a dynamic subset
+# WITHOUT a restart (see `reload` below): authorization.fail_open,
+# logging.level, logging.access_log, and waf.exempt_paths. Changing any other
+# field requires a restart (the change is detected and logged as such). Env vars
+# are baked in at container-create time, so they always need a recreate.
 #
 # Durations: Go duration strings ("10s", "500ms", "1m") or a bare number of
 # seconds. Sizes: human-readable ("1MiB", "4MiB", "512KiB") or raw bytes.
@@ -26,12 +29,12 @@ descriptor:
   file: /app/descriptors/service.pb   # REQUIRED — proto descriptor set
 
 authorization:
-  fail_open: true               # true = allow all; false = delegate to the WAF
+  fail_open: true               # true = allow all; false = delegate to the WAF  (HOT-RELOADABLE)
 
 logging:
-  level: info                   # debug | info | warn | error
+  level: info                   # debug | info | warn | error  (HOT-RELOADABLE)
   format: json                  # json | console
-  access_log: deny              # deny (denials only) | all | off
+  access_log: deny              # deny (denials + exemptions) | all | off  (HOT-RELOADABLE)
   async: true
   buffer_size: 5000
   drop_on_overflow: true
@@ -53,3 +56,17 @@ waf:
     enabled: true
     failures: 5                 # consecutive failures before the breaker opens
     open_timeout: 5s            # how long it stays open before a half-open probe
+  # exempt_paths: request paths that SKIP WAF inspection and are allowed directly
+  # (decision "exempt", always access-logged). Use to keep trusted methods flowing
+  # when the WAF false-positives on them. Each entry is matched (exact) against BOTH
+  # the request path (the access log's "path") AND the canonical gRPC method
+  # (X-Grpc-Path, e.g. /pkg.Service/Method) — list either form. HOT-RELOADABLE.
+  exempt_paths: []
+    # - /uos.UniversalOrchestrationService/SendLogs
+    # - /uos.UniversalOrchestrationService/GetProfileCall
+
+# Hot config reload: poll this file and apply the dynamic subset without a
+# restart. Changing reload.* itself requires a restart.
+reload:
+  enabled: true
+  interval: 10s                 # poll cadence; must be >= 1s
