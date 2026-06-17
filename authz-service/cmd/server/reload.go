@@ -77,7 +77,9 @@ func (w *configWatcher) poll() {
 		return
 	}
 
-	newCfg, err := config.Load(w.path)
+	// Parse the SAME bytes we hashed (not a re-read) so a concurrent file swap
+	// can't make the hash and the parsed config disagree.
+	newCfg, err := config.LoadBytes(data)
 	if err != nil {
 		w.log.Error("Config reload failed, keeping current config: %v", err)
 		w.lastHash = h // don't re-log the same bad file every tick

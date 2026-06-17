@@ -109,20 +109,36 @@ func defaults() *Config {
 // run with silently-wrong config. An empty path, or a path that does not exist,
 // is not an error (the service runs on defaults + env, exactly as before).
 func Load(path string) (*Config, error) {
-	cfg := defaults()
-
+	var data []byte
 	if path != "" {
 		//nolint:gosec // G304: path is the operator-set CONFIG_FILE (or its fixed default), not attacker-controlled.
-		data, err := os.ReadFile(path)
+		b, err := os.ReadFile(path)
 		switch {
 		case err == nil:
-			if err := applyYAML(cfg, data); err != nil {
-				return nil, fmt.Errorf("config file %s: %w", path, err)
-			}
+			data = b
 		case errors.Is(err, fs.ErrNotExist):
 			// Optional file absent → defaults + env only.
 		default:
 			return nil, fmt.Errorf("config file %s: %w", path, err)
+		}
+	}
+	cfg, err := LoadBytes(data)
+	if err != nil && path != "" {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	return cfg, err
+}
+
+// LoadBytes resolves the configuration from already-read YAML bytes (nil/empty =
+// no file → defaults + env). The hot-reload watcher uses this so the parsed
+// config is built from the EXACT bytes it hashed — eliminating the re-read TOCTOU
+// where a concurrent file swap could make the hash and the parsed config disagree.
+func LoadBytes(data []byte) (*Config, error) {
+	cfg := defaults()
+
+	if len(data) > 0 {
+		if err := applyYAML(cfg, data); err != nil {
+			return nil, err
 		}
 	}
 
