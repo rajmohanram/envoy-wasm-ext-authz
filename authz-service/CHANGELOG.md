@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.0.1](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.0.0...authz-service-v5.0.1) (2026-06-17)
+
+
+### Bug Fixes
+
+* **authz-service:** reload TOCTOU + remove dead code ([#84](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/84)) ([d285bec](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/d285bece51ffc5203c31a12e74c75d5a015ac407))
+
 ## [5.0.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.3.0...authz-service-v5.0.0) (2026-06-17)
 
 
