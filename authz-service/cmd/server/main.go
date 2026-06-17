@@ -142,7 +142,26 @@ func main() {
 	log.Info("Descriptors loaded: %d", descriptorStore.Count())
 
 	// Initialize handlers
-	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog)
+	authzHandler := handlers.NewAuthzHandler(log, m, cfg.FailOpen, wafClient, cfg.WAFEnabled, cfg.AccessLog, cfg.WAFExemptPaths)
+	if len(cfg.WAFExemptPaths) > 0 {
+		log.Info("WAF inspection exemption list: %d path(s)", len(cfg.WAFExemptPaths))
+	}
+
+	// Hot config reload: poll the config file and apply the dynamic subset
+	// (fail_open, access_log, log level, waf.exempt_paths) without a restart.
+	// Only meaningful when a config file is actually mounted.
+	reloadCtx, reloadCancel := context.WithCancel(context.Background())
+	defer reloadCancel()
+	if cfg.ReloadEnabled {
+		//nolint:gosec // G304/G703: configPath is the operator-set CONFIG_FILE (same source as the startup load), not attacker-controlled.
+		if _, statErr := os.Stat(configPath); statErr == nil {
+			w := newConfigWatcher(configPath, cfg, log, authzHandler, m)
+			go w.run(reloadCtx)
+			log.Info("Config hot reload enabled: polling %s every %s", configPath, cfg.ReloadInterval)
+		} else {
+			log.Info("Config hot reload skipped: no config file at %s", configPath)
+		}
+	}
 	healthHandler := handlers.NewHealthHandler(log, Version)
 	descriptorHandler := handlers.NewDescriptorHandler(descriptorStore, log)
 
@@ -277,6 +296,9 @@ func main() {
 	case err := <-serverErr:
 		log.Error("Fatal server error, shutting down: %v", err)
 	}
+
+	// Stop the config watcher before draining servers.
+	reloadCancel()
 
 	// Graceful shutdown with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)

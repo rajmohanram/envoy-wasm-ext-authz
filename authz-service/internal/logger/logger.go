@@ -28,6 +28,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -47,8 +48,13 @@ const (
 // Logger provides structured logging with configurable levels and async support.
 // It wraps zerolog for efficient, structured logging with minimal allocations.
 type Logger struct {
-	level        LogLevel       // Minimum level to log (messages below this are discarded)
-	logger       zerolog.Logger // Underlying zerolog instance
+	// level is the minimum level to log, stored atomically so it can be
+	// hot-swapped at runtime (SetLevel). The underlying zerolog logger is kept
+	// permissive (Debug) and ALL level gating is done in this wrapper — both the
+	// printf methods and Entry — so a level change takes effect immediately on
+	// every path without rebuilding the zerolog logger.
+	level        atomic.Int32   // LogLevel; minimum level to log (messages below are discarded)
+	logger       zerolog.Logger // Underlying zerolog instance (permissive; wrapper gates)
 	diodeWriter  io.WriteCloser // Async ring buffer writer (nil in sync mode)
 	asyncEnabled bool           // Whether async logging is active
 	structured   bool           // JSON output (LOG_FORMAT=json) — enables field-level entries
@@ -130,28 +136,42 @@ func New(opts Options) *Logger {
 		diodeWriter = nil
 	}
 
-	// Create zerolog logger
-	zlogger := zerolog.New(writer).With().Timestamp().Logger()
+	// Create zerolog logger. Keep it permissive (Debug) — the wrapper does all
+	// level gating via the atomic `level` field, so SetLevel takes effect without
+	// rebuilding this logger.
+	zlogger := zerolog.New(writer).With().Timestamp().Logger().Level(zerolog.DebugLevel)
 
-	// Set zerolog level
-	switch level {
-	case DebugLevel:
-		zlogger = zlogger.Level(zerolog.DebugLevel)
-	case InfoLevel:
-		zlogger = zlogger.Level(zerolog.InfoLevel)
-	case WarnLevel:
-		zlogger = zlogger.Level(zerolog.WarnLevel)
-	case ErrorLevel:
-		zlogger = zlogger.Level(zerolog.ErrorLevel)
-	}
-
-	return &Logger{
-		level:        level,
+	l := &Logger{
 		logger:       zlogger,
 		diodeWriter:  diodeWriter,
 		asyncEnabled: asyncEnabled,
 		structured:   format == "json",
 	}
+	l.level.Store(int32(level)) //nolint:gosec // G115: LogLevel is a small enum (0–3); no overflow.
+	return l
+}
+
+// enabled reports whether messages at the given level should be emitted under
+// the current (atomically-loaded) minimum level.
+func (l *Logger) enabled(level LogLevel) bool {
+	return LogLevel(l.level.Load()) <= level
+}
+
+// SetLevel hot-swaps the minimum log level. Safe to call concurrently with
+// logging; takes effect immediately on every path.
+func (l *Logger) SetLevel(level LogLevel) {
+	l.level.Store(int32(level)) //nolint:gosec // G115: LogLevel is a small enum (0–3); no overflow.
+}
+
+// SetLevelString hot-swaps the minimum log level from a level string
+// (debug|info|warn|error, case-insensitive; unknown → info).
+func (l *Logger) SetLevelString(level string) {
+	l.SetLevel(parseLevel(level))
+}
+
+// Level returns the current minimum log level.
+func (l *Logger) Level() LogLevel {
+	return LogLevel(l.level.Load())
 }
 
 // Close flushes any buffered logs and closes the async writer
@@ -219,7 +239,7 @@ func createConsoleWriter(out io.Writer) zerolog.ConsoleWriter {
 
 // Debug logs a debug message
 func (l *Logger) Debug(format string, v ...any) {
-	if l.level <= DebugLevel {
+	if l.enabled(DebugLevel) {
 		msg := fmt.Sprintf(format, v...)
 		l.logger.Debug().Msg(msg)
 	}
@@ -227,12 +247,12 @@ func (l *Logger) Debug(format string, v ...any) {
 
 // IsDebugEnabled returns true if debug logging is enabled
 func (l *Logger) IsDebugEnabled() bool {
-	return l.level <= DebugLevel
+	return l.enabled(DebugLevel)
 }
 
 // Info logs an info message
 func (l *Logger) Info(format string, v ...any) {
-	if l.level <= InfoLevel {
+	if l.enabled(InfoLevel) {
 		msg := fmt.Sprintf(format, v...)
 		l.logger.Info().Msg(msg)
 	}
@@ -240,7 +260,7 @@ func (l *Logger) Info(format string, v ...any) {
 
 // Warn logs a warning message
 func (l *Logger) Warn(format string, v ...any) {
-	if l.level <= WarnLevel {
+	if l.enabled(WarnLevel) {
 		msg := fmt.Sprintf(format, v...)
 		l.logger.Warn().Msg(msg)
 	}
@@ -248,7 +268,7 @@ func (l *Logger) Warn(format string, v ...any) {
 
 // Error logs an error message
 func (l *Logger) Error(format string, v ...any) {
-	if l.level <= ErrorLevel {
+	if l.enabled(ErrorLevel) {
 		msg := fmt.Sprintf(format, v...)
 		l.logger.Error().Msg(msg)
 	}
@@ -276,7 +296,14 @@ type Entry struct {
 // Entry begins a structured log entry at the given level. Attach fields with
 // Str/Int/Dur and finish with Msg. Intended for json mode (see IsStructured);
 // in console mode the writer renders only the message.
+//
+// Gating is done here (the underlying zerolog logger is permissive): below the
+// current level a nil zerolog event is returned, whose Str/Int/Dur/Msg are
+// safe no-ops — so a hot-swapped level filters structured entries too.
 func (l *Logger) Entry(level LogLevel) *Entry {
+	if !l.enabled(level) {
+		return &Entry{event: nil}
+	}
 	var e *zerolog.Event
 	switch level {
 	case DebugLevel:
@@ -324,19 +351,9 @@ func (l *Logger) SetOutput(w io.Writer) {
 		dest = createConsoleWriter(w)
 	}
 
-	l.logger = zerolog.New(dest).With().Timestamp().Logger()
-
-	// Set level
-	switch l.level {
-	case DebugLevel:
-		l.logger = l.logger.Level(zerolog.DebugLevel)
-	case InfoLevel:
-		l.logger = l.logger.Level(zerolog.InfoLevel)
-	case WarnLevel:
-		l.logger = l.logger.Level(zerolog.WarnLevel)
-	case ErrorLevel:
-		l.logger = l.logger.Level(zerolog.ErrorLevel)
-	}
+	// Keep the zerolog logger permissive; the wrapper's atomic level gates
+	// emission (preserved across the output swap).
+	l.logger = zerolog.New(dest).With().Timestamp().Logger().Level(zerolog.DebugLevel)
 
 	// Close any existing diode writer
 	if l.diodeWriter != nil {
