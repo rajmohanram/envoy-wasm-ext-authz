@@ -720,18 +720,22 @@ impl HttpContext for GrpcAuthzFilter {
             return action;
         }
 
-        // Unary response: fully BUFFER the single message body (StopIterationAndBuffer)
-        // and inspect it as soon as the COMPLETE frame is available — so NO response
-        // message bytes reach the client before the WAF verdict (closes the multi-chunk
-        // partial-forward gap the per-frame path below has). We key on frame
-        // completeness, NOT body end_of_stream: for gRPC the stream ends with TRAILERS,
-        // so the response body callbacks never carry end_of_stream — waiting for it
-        // would forward the message uninspected. proxy-wasm can't hold the `:status`
-        // headers and still receive the body (they were committed in
-        // on_http_response_headers), so a DENY here resets the stream
+        // Unary-shaped responses (Unary AND ClientStreaming — both return exactly one
+        // response message): fully BUFFER the single message body
+        // (StopIterationAndBuffer) and inspect it as soon as the COMPLETE frame is
+        // available — so NO response message bytes reach the client before the WAF
+        // verdict (closes the multi-chunk partial-forward gap the per-frame path below
+        // has). We key on frame completeness, NOT body end_of_stream: for gRPC the
+        // stream ends with TRAILERS, so the response body callbacks never carry
+        // end_of_stream — waiting for it would forward the message uninspected.
+        // proxy-wasm can't hold the `:status` headers and still receive the body (they
+        // were committed in on_http_response_headers), so a DENY here resets the stream
         // (response_started=true → respond_once). Bounded by the ~1 MiB L7 ceiling.
         // Streaming responses (server/bidi) are unbounded and keep the per-frame path.
-        if matches!(self.grpc_method_type, Some(GrpcMethodType::Unary)) {
+        if matches!(
+            self.grpc_method_type,
+            Some(GrpcMethodType::Unary) | Some(GrpcMethodType::ClientStreaming)
+        ) {
             // With StopIterationAndBuffer the whole body so far is buffered at [0, size).
             let body = self
                 .get_http_response_body(0, body_size)
