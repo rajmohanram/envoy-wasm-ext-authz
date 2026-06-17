@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.3.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.3...authz-service-v4.3.0) (2026-06-17)
+
+
+### Features
+
+* **authz-service:** WAF inspection exemption list + hot config reload ([#77](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/77)) ([78e96f0](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/78e96f0603df1013dc82492273d27ce48fd96bd5))
+
 ## [4.2.3](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v4.2.2...authz-service-v4.2.3) (2026-06-16)
 
 
