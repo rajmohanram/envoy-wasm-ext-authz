@@ -212,9 +212,9 @@ func authzDirection(r *http.Request) string {
 func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason string, dur time.Duration) {
 	dir := authzDirection(r)
 	if allowed {
-		h.logger.Info("AUTHZ ALLOW(%s): %s %s from %s in %v", dir, r.Method, r.URL.Path, clientSource(r), dur)
+		h.logger.Info("AUTHZ ALLOW(%s): %s %s%s from %s in %v", dir, r.Method, r.Host, r.URL.Path, clientSource(r), dur)
 	} else {
-		h.logger.Warn("AUTHZ DENY(%s): %s %s from %s in %v (%s)", dir, r.Method, r.URL.Path, clientSource(r), dur, reason)
+		h.logger.Warn("AUTHZ DENY(%s): %s %s%s from %s in %v (%s)", dir, r.Method, r.Host, r.URL.Path, clientSource(r), dur, reason)
 	}
 }
 
@@ -234,6 +234,9 @@ func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason strin
 		Str("event", "authz_decision").
 		Str("decision", decision).
 		Str("authz_direction", authzDirection(r)).
+		Str("authority", r.Host).
+		Str("protocol", r.Proto).
+		Str("content_type", r.Header.Get("Content-Type")).
 		Str("method", r.Method).
 		Str("path", r.URL.Path).
 		Str("peer", r.RemoteAddr).
