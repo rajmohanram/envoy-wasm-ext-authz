@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.2.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.1.0...authz-service-v5.2.0) (2026-06-18)
+
+
+### Features
+
+* **authz-service:** add authority, protocol, content_type to access logs ([#91](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/91)) ([d2df700](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/d2df7000db7e7410fc56cb4cca24dda686592060))
+
 ## [5.1.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.0.1...authz-service-v5.1.0) (2026-06-17)
 
 
