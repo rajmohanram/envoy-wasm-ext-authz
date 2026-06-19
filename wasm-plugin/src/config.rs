@@ -50,7 +50,7 @@ pub struct PluginConfig {
     #[serde(rename = "authz_cluster_name", alias = "ext_authz_cluster")]
     pub ext_authz_cluster: Option<String>, // authz_cluster_name: Envoy cluster name for the authz service (default: "authz_cluster")
     #[serde(rename = "authz_cluster_authority", alias = "authz_service_authority")]
-    pub authz_service_authority: Option<String>, // authz_cluster_authority: :authority/TLS-SNI for the authz cluster (default: "authz-service")
+    pub authz_service_authority: Option<String>, // authz_cluster_authority: HTTP :authority/Host header sent to the authz cluster (default: "authz-service"). h2c hop — not TLS SNI / cert-CN.
     pub request_message_type: Option<String>,
     pub response_message_type: Option<String>,
     pub authz_enabled: Option<bool>,
@@ -89,7 +89,7 @@ pub struct GrpcAuthzRoot {
     pub authz_timeout_ms: u64, // Per-message authz call timeout in ms (0 = use DEFAULT_AUTHZ_TIMEOUT_MS)
     pub max_authz_request_size: usize, // Per-message authz inspection cap in bytes (0 = use DEFAULT_MAX_AUTHZ_REQUEST_SIZE; hard-capped at MAX_BODY_SIZE)
     pub ext_authz_cluster: String,     // Envoy cluster name for authz service
-    pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
+    pub authz_service_authority: String, // HTTP :authority/Host header sent to the authz service (h2c hop — not TLS SNI/cert-CN)
     // For async descriptor loading
     pub descriptor_path: Option<String>, // Path component only (e.g., "/descriptors/file.pb")
     pub descriptor_http_call_id: Option<u32>,
@@ -638,22 +638,19 @@ impl RootContext for GrpcAuthzRoot {
                 kind, cluster_name, descriptor_path
             );
 
-            // IMPORTANT: Explicit :authority header is REQUIRED for dispatch_http_call
-            // Envoy's HTTP call API requires explicit :authority header - it does NOT automatically
-            // derive it from the cluster configuration. Without this, the call may fail or route incorrectly.
+            // IMPORTANT: an explicit :authority header is REQUIRED for dispatch_http_call —
+            // Envoy's HTTP-call API does NOT derive it from the cluster config, and
+            // without it the call may fail or route incorrectly.
             //
-            // CRITICAL: Must use the actual DNS hostname (e.g., "authz-service"), NOT the cluster name
-            // The :authority header is used for:
-            // 1. TLS SNI (Server Name Indication) - must match certificate CN
-            // 2. HTTP Host header validation by the service
-            // 3. TLS hostname verification (when trust_chain_verification is properly configured)
-            //
-            // Using cluster name would cause TLS/hostname mismatch with the certificate.
-            // This is configured via authz_service_authority in plugin config (default: "authz-service")
+            // This is purely the HTTP :authority / Host header the authz service
+            // receives. The authz_cluster hop is h2c (plaintext HTTP/2 — the cluster
+            // has no transport_socket), so this value is NOT used for TLS SNI or
+            // certificate-CN/hostname verification. Configured via the
+            // authz_cluster_authority plugin key (default: "authz-service").
             let descriptor_authority = &self.authz_service_authority;
 
             debug!(
-                "Dispatching HTTP call: GET https://{}{} (cluster: {})",
+                "Dispatching descriptor fetch (h2c): GET {}{} (cluster: {})",
                 descriptor_authority, descriptor_path, cluster_name
             );
 
@@ -672,7 +669,7 @@ impl RootContext for GrpcAuthzRoot {
                     self.descriptor_http_call_id = Some(call_id);
                     self.descriptor_loading = true;
                     debug!(
-                        "HTTP call dispatched successfully: call_id={}, URL=https://{}{}",
+                        "HTTP call dispatched successfully: call_id={}, URL=h2c://{}{}",
                         call_id, self.authz_service_authority, descriptor_path
                     );
                     debug!("Descriptor fetch dispatched (call_id {})", call_id);
