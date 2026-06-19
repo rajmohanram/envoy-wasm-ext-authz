@@ -35,7 +35,7 @@ gRPC / REST / WS client ──TLS──▶ Envoy + WASM filter ──▶ backend
 ```
 
 The filter reaches the authz-service through an Envoy **cluster**
-(`ext_authz_cluster`), fetches the descriptor at startup, and authorizes
+(`authz_cluster_name`), fetches the descriptor at startup, and authorizes
 message-by-message — including mid-stream, both request and response. Diagrams and
 the full flow are in **[docs/architecture.md](./docs/architecture.md)**.
 

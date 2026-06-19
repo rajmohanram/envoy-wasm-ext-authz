@@ -43,17 +43,29 @@ use std::sync::Arc;
 #[derive(Deserialize, Default)]
 pub struct PluginConfig {
     pub descriptor_path: Option<String>, // Path to fetch descriptor from (e.g., "/descriptors/file.pb?format=base64")
-    pub ext_authz_cluster: Option<String>, // Envoy cluster name for authz service (default: "authz_cluster")
-    pub authz_service_authority: Option<String>, // :authority header for authz service (default: "authz-service")
+    // Config keys carry an `authz_` group prefix for consistency; the old names
+    // are accepted as serde aliases (backward compatible) and may be removed in a
+    // future release. The Rust field names are left unchanged (implementation
+    // detail) — only the on-the-wire JSON keys are renamed.
+    #[serde(rename = "authz_cluster_name", alias = "ext_authz_cluster")]
+    pub ext_authz_cluster: Option<String>, // authz_cluster_name: Envoy cluster name for the authz service (default: "authz_cluster")
+    #[serde(rename = "authz_cluster_authority", alias = "authz_service_authority")]
+    pub authz_service_authority: Option<String>, // authz_cluster_authority: :authority/TLS-SNI for the authz cluster (default: "authz-service")
     pub request_message_type: Option<String>,
     pub response_message_type: Option<String>,
     pub authz_enabled: Option<bool>,
     pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
     pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
-    pub max_parallel_authz: Option<usize>, // Max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
-    pub max_global_inflight_authz: Option<usize>, // Per-worker cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
+    #[serde(rename = "authz_max_inflight_per_stream", alias = "max_parallel_authz")]
+    pub max_parallel_authz: Option<usize>, // authz_max_inflight_per_stream: max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
+    #[serde(
+        rename = "authz_max_inflight_per_worker",
+        alias = "max_global_inflight_authz"
+    )]
+    pub max_global_inflight_authz: Option<usize>, // authz_max_inflight_per_worker: per-worker (per WASM VM) cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
     pub authz_timeout_ms: Option<u64>, // Per-message authz HTTP call timeout in ms (default: DEFAULT_AUTHZ_TIMEOUT_MS = 5000). Lower (e.g. 250–1000) in production so a slow WAF verdict doesn't stall a stream.
-    pub max_authz_request_bytes: Option<usize>, // Per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
+    #[serde(rename = "authz_max_request_bytes", alias = "max_authz_request_bytes")]
+    pub max_authz_request_bytes: Option<usize>, // authz_max_request_bytes: per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
     pub authz_direction: Option<String>, // Which direction(s) to inspect: "request" (default — inspect/forward only the client→server direction to the authz service) or "both" (also inspect server→client responses). "both" must be set explicitly.
     pub descriptor_refresh_secs: Option<u64>, // Interval for the mandatory periodic descriptor re-fetch (default DESCRIPTOR_REFRESH_DEFAULT_SECS; floored at DESCRIPTOR_REFRESH_MIN_SECS; cannot be disabled).
     pub log_level: Option<String>,
@@ -677,5 +689,46 @@ impl RootContext for GrpcAuthzRoot {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod config_naming_tests {
+    use super::PluginConfig;
+
+    // The authz config keys were renamed to a consistent `authz_` group; the old
+    // names must keep working via serde aliases (backward compatibility).
+    #[test]
+    fn new_authz_keys_parse() {
+        let json = r#"{
+            "authz_cluster_name": "authz_cluster",
+            "authz_cluster_authority": "authz-service",
+            "authz_max_request_bytes": 8388608,
+            "authz_max_inflight_per_stream": 16,
+            "authz_max_inflight_per_worker": 500
+        }"#;
+        let c: PluginConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(c.ext_authz_cluster.as_deref(), Some("authz_cluster"));
+        assert_eq!(c.authz_service_authority.as_deref(), Some("authz-service"));
+        assert_eq!(c.max_authz_request_bytes, Some(8388608));
+        assert_eq!(c.max_parallel_authz, Some(16));
+        assert_eq!(c.max_global_inflight_authz, Some(500));
+    }
+
+    #[test]
+    fn old_authz_keys_still_parse_via_alias() {
+        let json = r#"{
+            "ext_authz_cluster": "authz_cluster",
+            "authz_service_authority": "authz-service",
+            "max_authz_request_bytes": 8388608,
+            "max_parallel_authz": 16,
+            "max_global_inflight_authz": 500
+        }"#;
+        let c: PluginConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(c.ext_authz_cluster.as_deref(), Some("authz_cluster"));
+        assert_eq!(c.authz_service_authority.as_deref(), Some("authz-service"));
+        assert_eq!(c.max_authz_request_bytes, Some(8388608));
+        assert_eq!(c.max_parallel_authz, Some(16));
+        assert_eq!(c.max_global_inflight_authz, Some(500));
     }
 }
