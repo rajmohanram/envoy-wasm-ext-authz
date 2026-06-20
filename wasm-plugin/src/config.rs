@@ -43,17 +43,30 @@ use std::sync::Arc;
 #[derive(Deserialize, Default)]
 pub struct PluginConfig {
     pub descriptor_path: Option<String>, // Path to fetch descriptor from (e.g., "/descriptors/file.pb?format=base64")
-    pub ext_authz_cluster: Option<String>, // Envoy cluster name for authz service (default: "authz_cluster")
-    pub authz_service_authority: Option<String>, // :authority header for authz service (default: "authz-service")
+    // Config keys carry an `authz_` group prefix for consistency; the old names
+    // are accepted as serde aliases (backward compatible) and may be removed in a
+    // future release. The Rust field names are left unchanged (implementation
+    // detail) — only the on-the-wire JSON keys are renamed.
+    #[serde(rename = "authz_cluster_name", alias = "ext_authz_cluster")]
+    pub ext_authz_cluster: Option<String>, // authz_cluster_name: Envoy cluster name for the authz service (default: "authz_cluster")
+    #[serde(rename = "authz_cluster_authority", alias = "authz_service_authority")]
+    pub authz_service_authority: Option<String>, // authz_cluster_authority: HTTP :authority/Host header sent to the authz cluster (default: "authz-service"). h2c hop — not TLS SNI / cert-CN.
     pub request_message_type: Option<String>,
     pub response_message_type: Option<String>,
-    pub authz_enabled: Option<bool>,
-    pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
+    // authz_enabled is NOT a config key — it is inferred as `!fail_open`
+    // (fail_open=false ⇒ authorization on/fail-closed; fail_open=true ⇒ pass-through).
+    pub fail_open: Option<bool>, // false (default-safe) = fail-closed authz; true = pass-through (authz off)
     pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
-    pub max_parallel_authz: Option<usize>, // Max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
-    pub max_global_inflight_authz: Option<usize>, // Per-worker cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
+    #[serde(rename = "authz_max_inflight_per_stream", alias = "max_parallel_authz")]
+    pub max_parallel_authz: Option<usize>, // authz_max_inflight_per_stream: max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
+    #[serde(
+        rename = "authz_max_inflight_per_worker",
+        alias = "max_global_inflight_authz"
+    )]
+    pub max_global_inflight_authz: Option<usize>, // authz_max_inflight_per_worker: per-worker (per WASM VM) cap on TOTAL in-flight authz calls across all streams (default: MAX_GLOBAL_INFLIGHT_AUTHZ). Soft cap — see budget module. Tune so cap × worker count fits the authz cluster's circuit breakers.
     pub authz_timeout_ms: Option<u64>, // Per-message authz HTTP call timeout in ms (default: DEFAULT_AUTHZ_TIMEOUT_MS = 5000). Lower (e.g. 250–1000) in production so a slow WAF verdict doesn't stall a stream.
-    pub max_authz_request_bytes: Option<usize>, // Per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
+    #[serde(rename = "authz_max_request_bytes", alias = "max_authz_request_bytes")]
+    pub max_authz_request_bytes: Option<usize>, // authz_max_request_bytes: per-message authz inspection cap in bytes (default: DEFAULT_MAX_AUTHZ_REQUEST_SIZE = 1 MiB; 0 = default). Hard-capped at MAX_BODY_SIZE. Messages larger than this are denied (fail-closed) — too large to inspect, never forwarded blind.
     pub authz_direction: Option<String>, // Which direction(s) to inspect: "request" (default — inspect/forward only the client→server direction to the authz service) or "both" (also inspect server→client responses). "both" must be set explicitly.
     pub descriptor_refresh_secs: Option<u64>, // Interval for the mandatory periodic descriptor re-fetch (default DESCRIPTOR_REFRESH_DEFAULT_SECS; floored at DESCRIPTOR_REFRESH_MIN_SECS; cannot be disabled).
     pub log_level: Option<String>,
@@ -77,7 +90,7 @@ pub struct GrpcAuthzRoot {
     pub authz_timeout_ms: u64, // Per-message authz call timeout in ms (0 = use DEFAULT_AUTHZ_TIMEOUT_MS)
     pub max_authz_request_size: usize, // Per-message authz inspection cap in bytes (0 = use DEFAULT_MAX_AUTHZ_REQUEST_SIZE; hard-capped at MAX_BODY_SIZE)
     pub ext_authz_cluster: String,     // Envoy cluster name for authz service
-    pub authz_service_authority: String, // :authority header for authz service (matches TLS cert CN)
+    pub authz_service_authority: String, // HTTP :authority/Host header sent to the authz service (h2c hop — not TLS SNI/cert-CN)
     // For async descriptor loading
     pub descriptor_path: Option<String>, // Path component only (e.g., "/descriptors/file.pb")
     pub descriptor_http_call_id: Option<u32>,
@@ -328,7 +341,7 @@ impl RootContext for GrpcAuthzRoot {
                     // Publish the operating mode as a gauge (per worker VM) so the
                     // fail-open/fail-closed posture is visible in Envoy stats.
                     crate::metrics::mode(fail_open);
-                    let authz_enabled = config.authz_enabled.unwrap_or(false);
+                    // authz_enabled is inferred: enabled (fail-closed) ⇔ !fail_open.
                     // Default to deny when a message cannot be inspected.
                     self.deny_on_uninspectable = config.deny_on_uninspectable.unwrap_or(true);
                     // Direction-aware inspection. Default "request": only the
@@ -406,32 +419,18 @@ impl RootContext for GrpcAuthzRoot {
                     );
 
                     // ========================================================================
-                    // CONFIGURATION VALIDATION: fail_open and authz_enabled relationship
+                    // MODE: derived entirely from fail_open (authz_enabled = !fail_open)
                     // ========================================================================
-                    //
-                    // Rule 1: If fail_open = true, authz_enabled MUST be false
-                    //         (No authorization - requests pass through directly to gRPC server)
-                    //
-                    // Rule 2: If fail_open = false, then:
-                    //         - authz_enabled MUST be true
-                    //         - authz_service_url MUST be set
-                    //         - descriptor_url MUST be set
-                    //         (Strict authorization mode - all requests must be authorized)
-                    //
-                    // If validation fails, return false to signal Envoy to stop and exit
+                    //   fail_open = true  -> pass-through: no authz, no descriptor load.
+                    //   fail_open = false -> fail-closed authz: descriptor_path REQUIRED.
+                    // The only fatal misconfiguration left is fail-closed without a
+                    // descriptor_path (return false signals Envoy to stop).
 
                     if fail_open {
-                        // Rule 1: fail_open = true requires authz_enabled = false
-                        if authz_enabled {
-                            error!("FATAL: Configuration error - fail_open=true requires authz_enabled=false");
-                            error!("When fail_open is true, authorization must be disabled (requests pass through without authz)");
-                            return false; // Signal Envoy to stop
-                        }
-
+                        info!("Fail-open mode: authorization DISABLED (pass-through)");
                         info!(
-                            "Fail-open mode: ENABLED - Authorization DISABLED (pass-through mode)"
+                            "Requests pass through directly to the upstream without authorization"
                         );
-                        info!("Requests will pass through directly to gRPC server without authorization");
 
                         self.fail_open = true;
                         self.authz_enabled = false;
@@ -440,21 +439,9 @@ impl RootContext for GrpcAuthzRoot {
                         // Do NOT load descriptor in pass-through mode (fail_open=true)
                         if descriptor_path.is_some() {
                             warn!("descriptor_path provided but ignored in pass-through mode (fail_open=true)");
-                            warn!("Descriptor loading skipped - not needed for pass-through");
                         }
-
-                        info!("Pass-through mode active - no descriptor loading, no authorization");
                     } else {
-                        // Rule 2: fail_open = false requires strict authorization setup
-
-                        // Check authz_enabled
-                        if !authz_enabled {
-                            error!("FATAL: Configuration error - fail_open=false requires authz_enabled=true");
-                            error!("When fail_open is false, authorization MUST be enabled");
-                            return false; // Signal Envoy to stop
-                        }
-
-                        // Check descriptor_path
+                        // Fail-closed authz requires a descriptor_path.
                         if descriptor_path.is_none() {
                             error!("FATAL: Configuration error - fail_open=false requires descriptor_path to be set");
                             error!("Descriptor path is required in fail-closed mode");
@@ -626,22 +613,19 @@ impl RootContext for GrpcAuthzRoot {
                 kind, cluster_name, descriptor_path
             );
 
-            // IMPORTANT: Explicit :authority header is REQUIRED for dispatch_http_call
-            // Envoy's HTTP call API requires explicit :authority header - it does NOT automatically
-            // derive it from the cluster configuration. Without this, the call may fail or route incorrectly.
+            // IMPORTANT: an explicit :authority header is REQUIRED for dispatch_http_call —
+            // Envoy's HTTP-call API does NOT derive it from the cluster config, and
+            // without it the call may fail or route incorrectly.
             //
-            // CRITICAL: Must use the actual DNS hostname (e.g., "authz-service"), NOT the cluster name
-            // The :authority header is used for:
-            // 1. TLS SNI (Server Name Indication) - must match certificate CN
-            // 2. HTTP Host header validation by the service
-            // 3. TLS hostname verification (when trust_chain_verification is properly configured)
-            //
-            // Using cluster name would cause TLS/hostname mismatch with the certificate.
-            // This is configured via authz_service_authority in plugin config (default: "authz-service")
+            // This is purely the HTTP :authority / Host header the authz service
+            // receives. The authz_cluster hop is h2c (plaintext HTTP/2 — the cluster
+            // has no transport_socket), so this value is NOT used for TLS SNI or
+            // certificate-CN/hostname verification. Configured via the
+            // authz_cluster_authority plugin key (default: "authz-service").
             let descriptor_authority = &self.authz_service_authority;
 
             debug!(
-                "Dispatching HTTP call: GET https://{}{} (cluster: {})",
+                "Dispatching descriptor fetch (h2c): GET {}{} (cluster: {})",
                 descriptor_authority, descriptor_path, cluster_name
             );
 
@@ -660,7 +644,7 @@ impl RootContext for GrpcAuthzRoot {
                     self.descriptor_http_call_id = Some(call_id);
                     self.descriptor_loading = true;
                     debug!(
-                        "HTTP call dispatched successfully: call_id={}, URL=https://{}{}",
+                        "HTTP call dispatched successfully: call_id={}, URL=h2c://{}{}",
                         call_id, self.authz_service_authority, descriptor_path
                     );
                     debug!("Descriptor fetch dispatched (call_id {})", call_id);
@@ -677,5 +661,46 @@ impl RootContext for GrpcAuthzRoot {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod config_naming_tests {
+    use super::PluginConfig;
+
+    // The authz config keys were renamed to a consistent `authz_` group; the old
+    // names must keep working via serde aliases (backward compatibility).
+    #[test]
+    fn new_authz_keys_parse() {
+        let json = r#"{
+            "authz_cluster_name": "authz_cluster",
+            "authz_cluster_authority": "authz-service",
+            "authz_max_request_bytes": 8388608,
+            "authz_max_inflight_per_stream": 16,
+            "authz_max_inflight_per_worker": 500
+        }"#;
+        let c: PluginConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(c.ext_authz_cluster.as_deref(), Some("authz_cluster"));
+        assert_eq!(c.authz_service_authority.as_deref(), Some("authz-service"));
+        assert_eq!(c.max_authz_request_bytes, Some(8388608));
+        assert_eq!(c.max_parallel_authz, Some(16));
+        assert_eq!(c.max_global_inflight_authz, Some(500));
+    }
+
+    #[test]
+    fn old_authz_keys_still_parse_via_alias() {
+        let json = r#"{
+            "ext_authz_cluster": "authz_cluster",
+            "authz_service_authority": "authz-service",
+            "max_authz_request_bytes": 8388608,
+            "max_parallel_authz": 16,
+            "max_global_inflight_authz": 500
+        }"#;
+        let c: PluginConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(c.ext_authz_cluster.as_deref(), Some("authz_cluster"));
+        assert_eq!(c.authz_service_authority.as_deref(), Some("authz-service"));
+        assert_eq!(c.max_authz_request_bytes, Some(8388608));
+        assert_eq!(c.max_parallel_authz, Some(16));
+        assert_eq!(c.max_global_inflight_authz, Some(500));
     }
 }
