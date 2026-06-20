@@ -53,8 +53,9 @@ pub struct PluginConfig {
     pub authz_service_authority: Option<String>, // authz_cluster_authority: HTTP :authority/Host header sent to the authz cluster (default: "authz-service"). h2c hop — not TLS SNI / cert-CN.
     pub request_message_type: Option<String>,
     pub response_message_type: Option<String>,
-    pub authz_enabled: Option<bool>,
-    pub fail_open: Option<bool>, // If false, deny requests when descriptor load fails or authz service is unavailable
+    // authz_enabled is NOT a config key — it is inferred as `!fail_open`
+    // (fail_open=false ⇒ authorization on/fail-closed; fail_open=true ⇒ pass-through).
+    pub fail_open: Option<bool>, // false (default-safe) = fail-closed authz; true = pass-through (authz off)
     pub deny_on_uninspectable: Option<bool>, // If true (default), deny messages that can't be inspected (decode failure, missing descriptor, compressed); if false, allow them through
     #[serde(rename = "authz_max_inflight_per_stream", alias = "max_parallel_authz")]
     pub max_parallel_authz: Option<usize>, // authz_max_inflight_per_stream: max in-flight authz calls per stream / messages per body callback (default: MAX_PARALLEL_AUTHZ). Tune to the deployed authz-service/WAF capacity.
@@ -340,7 +341,7 @@ impl RootContext for GrpcAuthzRoot {
                     // Publish the operating mode as a gauge (per worker VM) so the
                     // fail-open/fail-closed posture is visible in Envoy stats.
                     crate::metrics::mode(fail_open);
-                    let authz_enabled = config.authz_enabled.unwrap_or(false);
+                    // authz_enabled is inferred: enabled (fail-closed) ⇔ !fail_open.
                     // Default to deny when a message cannot be inspected.
                     self.deny_on_uninspectable = config.deny_on_uninspectable.unwrap_or(true);
                     // Direction-aware inspection. Default "request": only the
@@ -418,32 +419,18 @@ impl RootContext for GrpcAuthzRoot {
                     );
 
                     // ========================================================================
-                    // CONFIGURATION VALIDATION: fail_open and authz_enabled relationship
+                    // MODE: derived entirely from fail_open (authz_enabled = !fail_open)
                     // ========================================================================
-                    //
-                    // Rule 1: If fail_open = true, authz_enabled MUST be false
-                    //         (No authorization - requests pass through directly to gRPC server)
-                    //
-                    // Rule 2: If fail_open = false, then:
-                    //         - authz_enabled MUST be true
-                    //         - authz_service_url MUST be set
-                    //         - descriptor_url MUST be set
-                    //         (Strict authorization mode - all requests must be authorized)
-                    //
-                    // If validation fails, return false to signal Envoy to stop and exit
+                    //   fail_open = true  -> pass-through: no authz, no descriptor load.
+                    //   fail_open = false -> fail-closed authz: descriptor_path REQUIRED.
+                    // The only fatal misconfiguration left is fail-closed without a
+                    // descriptor_path (return false signals Envoy to stop).
 
                     if fail_open {
-                        // Rule 1: fail_open = true requires authz_enabled = false
-                        if authz_enabled {
-                            error!("FATAL: Configuration error - fail_open=true requires authz_enabled=false");
-                            error!("When fail_open is true, authorization must be disabled (requests pass through without authz)");
-                            return false; // Signal Envoy to stop
-                        }
-
+                        info!("Fail-open mode: authorization DISABLED (pass-through)");
                         info!(
-                            "Fail-open mode: ENABLED - Authorization DISABLED (pass-through mode)"
+                            "Requests pass through directly to the upstream without authorization"
                         );
-                        info!("Requests will pass through directly to gRPC server without authorization");
 
                         self.fail_open = true;
                         self.authz_enabled = false;
@@ -452,21 +439,9 @@ impl RootContext for GrpcAuthzRoot {
                         // Do NOT load descriptor in pass-through mode (fail_open=true)
                         if descriptor_path.is_some() {
                             warn!("descriptor_path provided but ignored in pass-through mode (fail_open=true)");
-                            warn!("Descriptor loading skipped - not needed for pass-through");
                         }
-
-                        info!("Pass-through mode active - no descriptor loading, no authorization");
                     } else {
-                        // Rule 2: fail_open = false requires strict authorization setup
-
-                        // Check authz_enabled
-                        if !authz_enabled {
-                            error!("FATAL: Configuration error - fail_open=false requires authz_enabled=true");
-                            error!("When fail_open is false, authorization MUST be enabled");
-                            return false; // Signal Envoy to stop
-                        }
-
-                        // Check descriptor_path
+                        // Fail-closed authz requires a descriptor_path.
                         if descriptor_path.is_none() {
                             error!("FATAL: Configuration error - fail_open=false requires descriptor_path to be set");
                             error!("Descriptor path is required in fail-closed mode");
