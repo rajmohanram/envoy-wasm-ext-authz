@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.10.0...wasm-plugin-v0.11.0) (2026-06-20)
+
+
+### Features
+
+* **wasm-plugin:** consistent authz_ config keys + infer authz_enabled + h2c comment fixes ([#93](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/93)) ([9fcfcda](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/9fcfcdae8917b37b07f9d09b3d87e09cb32aaeee))
+
 ## [0.10.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/wasm-plugin-v0.9.1...wasm-plugin-v0.10.0) (2026-06-17)
 
 
