@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/logger"
 	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/metrics"
+	"github.com/rajmohanram/envoy-wasm-ext-authz/authz-service/internal/waf"
 )
 
 // jsonLogger returns an info-level logger in json mode writing to buf.
@@ -38,10 +40,19 @@ func TestAccessLogJSONAllow(t *testing.T) {
 		"decision": "allow",
 		"method":   "POST",
 		"path":     "/pkg.Svc/Method",
-		"peer":     "10.0.0.5:54321",
 		"xff":      "203.0.113.7",
 		"message":  "authz allow",
 	})
+	// peer was removed from the access log.
+	if _, ok := entry["peer"]; ok {
+		t.Error("peer field should no longer be present")
+	}
+	// bytes_received / bytes_sent are always emitted.
+	for _, f := range []string{"bytes_received", "bytes_sent"} {
+		if _, ok := entry[f]; !ok {
+			t.Errorf("missing %s field", f)
+		}
+	}
 }
 
 func TestAccessLogJSONDeny(t *testing.T) {
@@ -64,6 +75,32 @@ func TestAccessLogJSONDeny(t *testing.T) {
 	if _, ok := entry["duration_ms"]; !ok {
 		t.Error("missing duration_ms field")
 	}
+}
+
+// When a WAF verdict is obtained, the access log carries waf_response (the WAF's
+// HTTP status), and the loopback hop is stripped from xff before the WAF call.
+func TestAccessLogJSONWAFResponse(t *testing.T) {
+	var buf bytes.Buffer
+	log := jsonLogger(t, &buf)
+
+	wafSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden) // 403 -> deny
+	}))
+	defer wafSrv.Close()
+
+	wc := waf.NewClient(waf.Config{URL: wafSrv.URL, Timeout: 2 * time.Second}, log)
+	h := NewAuthzHandler(log, metrics.New(), false, wc, true, "all") // fail-closed, WAF enabled, log all
+
+	req := httptest.NewRequest(http.MethodPost, "/pkg.Svc/Method", nil)
+	req.RemoteAddr = "127.0.0.1:55000"                          // authz's localhost hop
+	req.Header.Set("X-Forwarded-For", "203.0.113.7, 127.0.0.1") // real client + a loopback
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	wantFields(t, decodeLog(t, buf.Bytes()), map[string]any{
+		"decision":     "deny",
+		"waf_response": float64(403),  // WAF HTTP status
+		"xff":          "203.0.113.7", // 127.0.0.1 stripped before forwarding to WAF
+	})
 }
 
 // decodeLog returns the access-log line (event=authz_decision) from output that
