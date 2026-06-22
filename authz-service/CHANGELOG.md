@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.3.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.2.0...authz-service-v5.3.0) (2026-06-22)
+
+
+### Features
+
+* **authz-service:** access-log bytes + waf_response, drop peer, strip loopback XFF ([#97](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/97)) ([1add334](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/1add3341255900c4c5cfcdfe0ec2a8b20fa0e3dc))
+
 ## [5.2.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.1.0...authz-service-v5.2.0) (2026-06-18)
 
 
