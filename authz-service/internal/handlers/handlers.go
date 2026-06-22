@@ -113,13 +113,13 @@ func (h *AuthzHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d := h.dyn.Load()
 
 	// Make authorization decision, respond, record metrics.
-	allowed, reason := h.authorize(d, r)
-	h.sendAuthzResponse(w, allowed, reason)
+	allowed, reason, wafStatus := h.authorize(d, r)
+	bytesSent := h.sendAuthzResponse(w, allowed, reason)
 	dur := time.Since(start)
 	h.metrics.RecordDecision(allowed, protoLabel(r), metricReason(allowed, reason), dur)
 
 	// Access logging (denials by default; see logDecision).
-	h.logDecision(d, r, allowed, reason, dur)
+	h.logDecision(d, r, allowed, reason, dur, wafStatus, bytesSent)
 }
 
 // metricReason maps a decision reason string to a low-cardinality metric label.
@@ -178,16 +178,16 @@ func protoLabel(r *http.Request) string {
 //
 // The allocating source string is only built on a path that actually logs, so
 // the default allow path performs no logging work here.
-func (h *AuthzHandler) logDecision(d *dynamicConfig, r *http.Request, allowed bool, reason string, dur time.Duration) {
+func (h *AuthzHandler) logDecision(d *dynamicConfig, r *http.Request, allowed bool, reason string, dur time.Duration, wafStatus, bytesSent int) {
 	if d.accessLog == accessLogOff || (allowed && d.accessLog != accessLogAll) {
 		return
 	}
 
 	// In json mode emit queryable fields; in console mode keep the human line.
 	if h.logger.IsStructured() {
-		h.logAccessJSON(r, allowed, reason, dur)
+		h.logAccessJSON(r, allowed, reason, dur, wafStatus, bytesSent)
 	} else {
-		h.logAccessText(r, allowed, reason, dur)
+		h.logAccessText(r, allowed, reason, dur, wafStatus, bytesSent)
 	}
 
 	if h.logger.IsDebugEnabled() {
@@ -209,12 +209,13 @@ func authzDirection(r *http.Request) string {
 
 // logAccessText emits the human-readable single-line access log (console mode).
 // The decision is tagged with the traffic direction, e.g. AUTHZ DENY(response).
-func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason string, dur time.Duration) {
+func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason string, dur time.Duration, wafStatus, bytesSent int) {
 	dir := authzDirection(r)
+	xff := r.Header.Get("X-Forwarded-For")
 	if allowed {
-		h.logger.Info("AUTHZ ALLOW(%s): %s %s%s from %s in %v", dir, r.Method, r.Host, r.URL.Path, clientSource(r), dur)
+		h.logger.Info("AUTHZ ALLOW(%s): %s %s%s xff=%q rx=%d tx=%d waf=%d in %v", dir, r.Method, r.Host, r.URL.Path, xff, r.ContentLength, bytesSent, wafStatus, dur)
 	} else {
-		h.logger.Warn("AUTHZ DENY(%s): %s %s%s from %s in %v (%s)", dir, r.Method, r.Host, r.URL.Path, clientSource(r), dur, reason)
+		h.logger.Warn("AUTHZ DENY(%s): %s %s%s xff=%q rx=%d tx=%d waf=%d in %v (%s)", dir, r.Method, r.Host, r.URL.Path, xff, r.ContentLength, bytesSent, wafStatus, dur, reason)
 	}
 }
 
@@ -222,7 +223,7 @@ func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason strin
 // so they stand out; allows (ACCESS_LOG=all) log at info. The "event" field is a
 // stable key for filtering all access logs; "reason" pairs with the
 // authz_requests_total metric's reason label for log/metric correlation.
-func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason string, dur time.Duration) {
+func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason string, dur time.Duration, wafStatus, bytesSent int) {
 	level := logger.InfoLevel
 	decision := "allow"
 	if !allowed {
@@ -239,35 +240,34 @@ func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason strin
 		Str("content_type", r.Header.Get("Content-Type")).
 		Str("method", r.Method).
 		Str("path", r.URL.Path).
-		Str("peer", r.RemoteAddr).
+		Int("bytes_received", r.ContentLength). // request body size (inspected message)
+		Int("bytes_sent", int64(bytesSent)).    // verdict response body size
 		Str("reason", reason).
 		Dur("duration_ms", dur)
+	// waf_response: HTTP status code received from the WAF; omitted when no WAF
+	// verdict was obtained (fail-open, WAF disabled, overload, circuit-open, error).
+	if wafStatus != 0 {
+		e = e.Int("waf_response", int64(wafStatus))
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		e = e.Str("xff", xff)
 	}
 	e.Msg("authz " + decision)
 }
 
-// clientSource returns the caller address with the X-Forwarded-For chain (if
-// present). Only called for logged requests (denials by default).
-func clientSource(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		return r.RemoteAddr + " (XFF: " + xff + ")"
-	}
-	return r.RemoteAddr
-}
-
-// authorize makes the authorization decision based on configuration
-func (h *AuthzHandler) authorize(d *dynamicConfig, r *http.Request) (allowed bool, reason string) {
+// authorize makes the authorization decision based on configuration.
+// wafStatus is the WAF's HTTP status when a verdict was obtained, else 0 (no WAF
+// call: fail-open, WAF disabled, overload, circuit-open, or transport error).
+func (h *AuthzHandler) authorize(d *dynamicConfig, r *http.Request) (allowed bool, reason string, wafStatus int) {
 	if d.failOpen {
-		return true, "Allow-all mode (fail_open=true)"
+		return true, "Allow-all mode (fail_open=true)", 0
 	}
 
 	if !h.wafEnabled {
 		// Per-request detail stays at Debug to avoid flooding; the deny is
 		// captured by the access log (reason) and the authz_requests_total metric.
 		h.logger.Debug("WAF not enabled but fail_open=false - denying request by default")
-		return false, "WAF not enabled (fail_open=false)"
+		return false, "WAF not enabled (fail_open=false)", 0
 	}
 
 	return h.callWAF(d.failOpen, r)
@@ -364,29 +364,40 @@ func buildResponseCache() map[string][]byte {
 // sendAuthzResponse writes the authorization decision as JSON (HTTP 200).
 // Fixed-text decisions are served from responseCache; any dynamic reason falls
 // back to streaming JSON encoding.
-func (h *AuthzHandler) sendAuthzResponse(w http.ResponseWriter, allowed bool, reason string) {
+// Returns the number of response body bytes written (for the access log).
+func (h *AuthzHandler) sendAuthzResponse(w http.ResponseWriter, allowed bool, reason string) int {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
 	if cached, ok := responseCache[reason]; ok {
-		if _, err := w.Write(cached); err != nil {
+		n, err := w.Write(cached)
+		if err != nil {
 			h.logger.Error("Failed to write response: %v", err)
 		}
-		return
+		return n
 	}
 
-	if err := json.NewEncoder(w).Encode(types.AuthzResponse{Allowed: allowed, Reason: reason}); err != nil {
+	// Uncommon dynamic reason: marshal first so we can both write and count it.
+	b, err := json.Marshal(types.AuthzResponse{Allowed: allowed, Reason: reason})
+	if err != nil {
 		h.logger.Error("Failed to encode response: %v", err)
+		return 0
 	}
+	b = append(b, '\n') // match the cached responses' trailing newline
+	n, err := w.Write(b)
+	if err != nil {
+		h.logger.Error("Failed to write response: %v", err)
+	}
+	return n
 }
 
 // callWAF forwards the request to the WAF and derives the decision from the
 // WAF's HTTP status code. The body is streamed (not buffered) and the inbound
 // request context is propagated so a cancelled caller cancels the WAF call.
-func (h *AuthzHandler) callWAF(failOpen bool, r *http.Request) (bool, string) {
-	// Add this service's client IP to the X-Forwarded-For chain so the WAF
-	// sees the full proxy path.
-	h.appendClientIPToXFF(r)
+func (h *AuthzHandler) callWAF(failOpen bool, r *http.Request) (bool, string, int) {
+	// Maintain the X-Forwarded-For proxy chain for the WAF, dropping loopback hops
+	// (authz receives over 127.0.0.1, which carries no client info for the WAF).
+	h.prepareXFFForWAF(r)
 
 	if h.logger.IsDebugEnabled() {
 		h.logger.Debug("Forwarding request to WAF: %s %s", r.Method, r.URL.Path)
@@ -418,7 +429,7 @@ func (h *AuthzHandler) callWAF(failOpen bool, r *http.Request) (bool, string) {
 		if h.logger.IsDebugEnabled() {
 			h.logger.Debug("WAF call did not complete: %v", err)
 		}
-		return failOpen, wafFallbackReason(failOpen, err)
+		return failOpen, wafFallbackReason(failOpen, err), 0
 	}
 
 	allowed := waf.IsAllowed(status)
@@ -432,7 +443,7 @@ func (h *AuthzHandler) callWAF(failOpen bool, r *http.Request) (bool, string) {
 	if h.logger.IsDebugEnabled() {
 		h.logger.Debug("WAF decision: status=%d allowed=%t", status, allowed)
 	}
-	return allowed, wafDecisionReason(status)
+	return allowed, wafDecisionReason(status), status
 }
 
 // wafFallbackReason builds the decision reason when the WAF could not return a
@@ -452,26 +463,47 @@ func wafFallbackReason(failOpen bool, err error) string {
 	}
 }
 
-// appendClientIPToXFF adds the client IP from RemoteAddr to X-Forwarded-For header
-// This maintains the proxy chain: client -> envoy -> authz -> waf
-func (h *AuthzHandler) appendClientIPToXFF(r *http.Request) {
-	// Extract host from RemoteAddr ("ip:port"). net.SplitHostPort handles IPv6
-	// (e.g. "[::1]:443") correctly, unlike a naive LastIndex(":").
+// prepareXFFForWAF maintains the X-Forwarded-For proxy chain forwarded to the WAF
+// (client -> envoy -> authz -> waf), but drops loopback hops. authz receives from
+// Envoy over 127.0.0.1, so that hop carries no client information and is just
+// noise for the WAF; any loopback already present in the inbound chain is stripped
+// too. The result is the real client/proxy IPs only.
+func (h *AuthzHandler) prepareXFFForWAF(r *http.Request) {
+	// This hop's address ("ip:port" -> "ip"); net.SplitHostPort handles IPv6.
 	clientIP := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		clientIP = host
 	}
 
-	// Append to X-Forwarded-For chain
+	chain := make([]string, 0, 4)
 	if prior := r.Header.Get("X-Forwarded-For"); prior != "" {
-		r.Header.Set("X-Forwarded-For", prior+", "+clientIP)
+		for _, p := range strings.Split(prior, ",") {
+			if ip := strings.TrimSpace(p); ip != "" && !isLoopback(ip) {
+				chain = append(chain, ip)
+			}
+		}
+	}
+	if !isLoopback(clientIP) {
+		chain = append(chain, clientIP)
+	}
+
+	if len(chain) > 0 {
+		r.Header.Set("X-Forwarded-For", strings.Join(chain, ", "))
 	} else {
-		r.Header.Set("X-Forwarded-For", clientIP)
+		r.Header.Del("X-Forwarded-For")
 	}
 
 	if h.logger.IsDebugEnabled() {
-		h.logger.Debug("Updated X-Forwarded-For: %s", r.Header.Get("X-Forwarded-For"))
+		h.logger.Debug("X-Forwarded-For for WAF: %s", r.Header.Get("X-Forwarded-For"))
 	}
+}
+
+// isLoopback reports whether an XFF entry is a loopback address (127.0.0.0/8, ::1).
+func isLoopback(ip string) bool {
+	if parsed := net.ParseIP(ip); parsed != nil {
+		return parsed.IsLoopback()
+	}
+	return false
 }
 
 // sendJSONResponse is a shared utility for sending JSON responses

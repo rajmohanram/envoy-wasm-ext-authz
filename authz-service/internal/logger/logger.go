@@ -324,6 +324,12 @@ func (e *Entry) Dur(key string, d time.Duration) *Entry {
 	return e
 }
 
+// Int adds an integer field.
+func (e *Entry) Int(key string, val int64) *Entry {
+	e.event = e.event.Int64(key, val)
+	return e
+}
+
 // Msg emits the entry with the given message.
 func (e *Entry) Msg(msg string) {
 	e.event.Msg(msg)

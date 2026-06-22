@@ -12,7 +12,7 @@ func newXFFHandler() *AuthzHandler {
 	return NewAuthzHandler(logger.New(logger.Options{Level: "error"}), metrics.New(), true, nil, false, "off")
 }
 
-func TestAppendClientIPToXFF(t *testing.T) {
+func TestPrepareXFFForWAF(t *testing.T) {
 	tests := []struct {
 		name       string
 		remoteAddr string
@@ -21,8 +21,14 @@ func TestAppendClientIPToXFF(t *testing.T) {
 	}{
 		{"ipv4", "10.0.0.5:1234", "", "10.0.0.5"},
 		{"ipv6", "[2001:db8::1]:54321", "", "2001:db8::1"},
-		{"ipv6_loopback", "[::1]:443", "", "::1"},
 		{"appends_to_chain", "10.0.0.5:1234", "1.2.3.4", "1.2.3.4, 10.0.0.5"},
+		// Loopback hops carry no client info for the WAF: not appended, and any
+		// already in the chain are stripped.
+		{"ipv4_loopback_not_appended", "127.0.0.1:8080", "", ""},
+		{"ipv6_loopback_not_appended", "[::1]:443", "", ""},
+		{"strips_loopback_from_chain", "10.0.0.5:1234", "1.2.3.4, 127.0.0.1", "1.2.3.4, 10.0.0.5"},
+		// The real stage case: authz receives over 127.0.0.1, real client IPs in XFF.
+		{"stage_localhost_hop", "127.0.0.1:55986", "10.12.11.53, 10.81.25.37", "10.12.11.53, 10.81.25.37"},
 	}
 
 	h := newXFFHandler()
@@ -34,7 +40,7 @@ func TestAppendClientIPToXFF(t *testing.T) {
 				req.Header.Set("X-Forwarded-For", tt.existing)
 			}
 
-			h.appendClientIPToXFF(req)
+			h.prepareXFFForWAF(req)
 
 			if got := req.Header.Get("X-Forwarded-For"); got != tt.want {
 				t.Errorf("X-Forwarded-For = %q, want %q", got, tt.want)
