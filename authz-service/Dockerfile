@@ -13,8 +13,9 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -ldflags '-w -s' -o authz-service ./cmd/server
+# Build the application (VERSION injected into main.Version; matches the release CI)
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -ldflags "-w -s -X main.Version=${VERSION}" -o authz-service ./cmd/server
 
 # Runtime stage
 FROM alpine:latest

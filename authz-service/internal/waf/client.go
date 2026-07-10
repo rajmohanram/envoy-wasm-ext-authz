@@ -47,7 +47,28 @@ var (
 	ErrOverloaded = errors.New("waf: concurrency limit reached")
 	// ErrCircuitOpen is returned when the circuit breaker is open (WAF failing).
 	ErrCircuitOpen = errors.New("waf: circuit breaker open")
+	// ErrInboundBody wraps a failure to READ the inbound (client→authz) request
+	// body while streaming it to the WAF — e.g. the client aborted the upload or
+	// exceeded the body-size limit. It is NOT a WAF fault, so the breaker must not
+	// count it against WAF health (see IsSuccessful).
+	ErrInboundBody = errors.New("waf: inbound request body read failed")
 )
+
+// errCapturingReader records the first non-EOF read error while the inbound body
+// is streamed to the WAF, so do() can tell an inbound-body failure apart from a
+// WAF transport failure (both otherwise surface identically from httpClient.Do).
+type errCapturingReader struct {
+	r    io.Reader
+	errp *error
+}
+
+func (e *errCapturingReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		*e.errp = err
+	}
+	return n, err
+}
 
 // hopByHopHeaders are connection-scoped headers that must not be forwarded to
 // the WAF (mirrors net/http/httputil's reverse-proxy behavior for parity).
@@ -72,11 +93,12 @@ type BreakerConfig struct {
 
 // Config configures the WAF client.
 type Config struct {
-	URL            string        // WAF base URL (e.g. "https://waf-service:8443")
-	Timeout        time.Duration // Per-call timeout
-	SkipVerify     bool          // Skip TLS verification (development only)
-	MaxConcurrency int64         // Max in-flight WAF calls (0 = unbounded)
-	Breaker        BreakerConfig
+	URL             string        // WAF base URL (e.g. "https://waf-service:8443")
+	Timeout         time.Duration // Per-call timeout
+	IdleConnTimeout time.Duration // Idle keep-alive lifetime (0 = 90s default)
+	SkipVerify      bool          // Skip TLS verification (development only)
+	MaxConcurrency  int64         // Max in-flight WAF calls (0 = unbounded)
+	Breaker         BreakerConfig
 }
 
 // Client forwards authorization requests to a WAF service.
@@ -102,7 +124,7 @@ func NewClient(cfg Config, log *logger.Logger) *Client {
 
 	c := &Client{
 		httpClient: &http.Client{
-			Transport: createTransport(cfg.SkipVerify, cfg.Timeout, cfg.MaxConcurrency),
+			Transport: createTransport(cfg.SkipVerify, cfg.Timeout, cfg.MaxConcurrency, cfg.IdleConnTimeout),
 			Timeout:   cfg.Timeout,
 		},
 		baseURL: baseURL,
@@ -139,8 +161,10 @@ func newBreaker(cfg BreakerConfig, log *logger.Logger) *gobreaker.CircuitBreaker
 			return counts.ConsecutiveFailures >= maxFailures
 		},
 		IsSuccessful: func(err error) bool {
-			// A cancelled caller should not be counted as a WAF failure.
-			return err == nil || errors.Is(err, context.Canceled)
+			// Only genuine WAF-transport failures count toward the breaker. A
+			// cancelled caller (context.Canceled) and an inbound-body read failure
+			// (ErrInboundBody — client aborted/oversized upload) are NOT WAF faults.
+			return err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrInboundBody)
 		},
 		OnStateChange: func(name string, from, to gobreaker.State) {
 			switch to {
@@ -159,17 +183,23 @@ func newBreaker(cfg BreakerConfig, log *logger.Logger) *gobreaker.CircuitBreaker
 // to a single WAF host: large idle-connection pool, bounded dial/handshake
 // timeouts (so a slow/unreachable WAF cannot pin connections), and TLS session
 // resumption to avoid full handshakes on reconnect.
-func createTransport(skipVerify bool, timeout time.Duration, maxConcurrency int64) *http.Transport {
+func createTransport(skipVerify bool, timeout time.Duration, maxConcurrency int64, idleConnTimeout time.Duration) *http.Transport {
 	dialTimeout := 3 * time.Second
 	if timeout > 0 && timeout < dialTimeout {
 		dialTimeout = timeout
+	}
+	if idleConnTimeout <= 0 {
+		idleConnTimeout = 30 * time.Second
 	}
 
 	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
-			Timeout:   dialTimeout,
-			KeepAlive: 30 * time.Second,
+			Timeout: dialTimeout,
+			// TCP keep-alive probes every 5s keep pooled WAF connections warm
+			// against NAT/firewall idle-reaping and detect a silently-dead peer
+			// quickly (before it is reused for a non-retryable POST).
+			KeepAlive: 5 * time.Second,
 		}).DialContext,
 		// Large idle pools maximize connection reuse to the single WAF host.
 		MaxIdleConns:        512,
@@ -181,7 +211,7 @@ func createTransport(skipVerify bool, timeout time.Duration, maxConcurrency int6
 		// already bounded by the semaphore and each uses one connection, this
 		// never throttles — it only bounds a runaway if the semaphore is removed.
 		MaxConnsPerHost:       int(maxConcurrency),
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       idleConnTimeout,
 		TLSHandshakeTimeout:   dialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: timeout,
@@ -264,7 +294,16 @@ func (c *Client) do(r *http.Request) (int, error) {
 	target.Path = joinPaths(c.baseURL.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	// Wrap the inbound body so we can tell a failure to READ it (client aborted /
+	// exceeded the size limit) apart from a WAF transport failure — the former
+	// must not count against the WAF circuit breaker (see ErrInboundBody).
+	var inboundErr error
+	var body io.Reader
+	if r.Body != nil {
+		body = &errCapturingReader{r: r.Body, errp: &inboundErr}
+	}
+
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), body)
 	if err != nil {
 		return 0, fmt.Errorf("waf: build request: %w", err)
 	}
@@ -285,6 +324,11 @@ func (c *Client) do(r *http.Request) (int, error) {
 
 	resp, err := c.httpClient.Do(out) //nolint:gosec // G704: destination host is the fixed configured WAF_URL, not attacker-controlled
 	if err != nil {
+		// A failure to read the inbound body is a client fault, not a WAF fault:
+		// tag it so the breaker's IsSuccessful excludes it from WAF health.
+		if inboundErr != nil {
+			return 0, fmt.Errorf("%w: %v", ErrInboundBody, inboundErr)
+		}
 		return 0, fmt.Errorf("waf: call failed: %w", err)
 	}
 	// Read only the status; drain a bounded amount of the body so the keep-alive

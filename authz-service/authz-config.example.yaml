@@ -50,6 +50,9 @@ waf:
   enabled: false
   url: https://waf-service:8443
   timeout: 5s
+  idle_conn_timeout: 30s        # retire idle keep-alive conns to the WAF (default 30s);
+                                # set BELOW the WAF/LB idle-close to avoid stale-conn
+                                # reuse ("WAF unavailable") under low traffic
   tls_skip_verify: false        # dev only — skips WAF cert verification
   max_concurrency: 0            # 0 = unbounded; >0 sheds load fast when reached
   breaker:
