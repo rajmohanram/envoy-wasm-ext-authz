@@ -149,6 +149,8 @@ jobs:
           context: ./authz-service
           file: ./authz-service/Dockerfile
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=${{ needs.release-please.outputs.authz_version }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
