@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.4.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.3.0...authz-service-v5.4.0) (2026-07-10)
+
+
+### Features
+
+* **authz-service:** diagnose+fix "WAF unavailable" denials + version-inject image ([#99](https://github.com/rajmohanram/envoy-wasm-ext-authz/issues/99)) ([fef22fc](https://github.com/rajmohanram/envoy-wasm-ext-authz/commit/fef22fc641e1a5ecafa302505ce7e9ae6c37bba4))
+
 ## [5.3.0](https://github.com/rajmohanram/envoy-wasm-ext-authz/compare/authz-service-v5.2.0...authz-service-v5.3.0) (2026-06-22)
 
 
