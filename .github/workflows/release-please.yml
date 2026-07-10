@@ -51,7 +51,7 @@ jobs:
       wasm_release_created: ${{ steps.rp.outputs['wasm-plugin--release_created'] }}
       wasm_tag_name: ${{ steps.rp.outputs['wasm-plugin--tag_name'] }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@v5
         id: rp
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
