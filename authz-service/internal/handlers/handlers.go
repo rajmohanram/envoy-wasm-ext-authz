@@ -195,6 +195,15 @@ func (h *AuthzHandler) logDecision(d *dynamicConfig, r *http.Request, allowed bo
 	}
 }
 
+// reqBodyLen returns the request body size for logging, clamping Go's -1
+// "unknown/chunked length" sentinel to 0 so it isn't logged as a byte count.
+func reqBodyLen(r *http.Request) int64 {
+	if r.ContentLength < 0 {
+		return 0
+	}
+	return r.ContentLength
+}
+
 // authzDirection returns the traffic direction the WASM filter stamped on the
 // subrequest: X-Authz-Direction for REST/WebSocket, or X-Grpc-Direction for gRPC
 // (the filter uses a different header per transport). Empty when neither is set
@@ -213,9 +222,9 @@ func (h *AuthzHandler) logAccessText(r *http.Request, allowed bool, reason strin
 	dir := authzDirection(r)
 	xff := r.Header.Get("X-Forwarded-For")
 	if allowed {
-		h.logger.Info("AUTHZ ALLOW(%s): %s %s%s xff=%q rx=%d tx=%d waf=%d in %v", dir, r.Method, r.Host, r.URL.Path, xff, r.ContentLength, bytesSent, wafStatus, dur)
+		h.logger.Info("AUTHZ ALLOW(%s): %s %s%s xff=%q rx=%d tx=%d waf=%d in %v", dir, r.Method, r.Host, r.URL.Path, xff, reqBodyLen(r), bytesSent, wafStatus, dur)
 	} else {
-		h.logger.Warn("AUTHZ DENY(%s): %s %s%s xff=%q rx=%d tx=%d waf=%d in %v (%s)", dir, r.Method, r.Host, r.URL.Path, xff, r.ContentLength, bytesSent, wafStatus, dur, reason)
+		h.logger.Warn("AUTHZ DENY(%s): %s %s%s xff=%q rx=%d tx=%d waf=%d in %v (%s)", dir, r.Method, r.Host, r.URL.Path, xff, reqBodyLen(r), bytesSent, wafStatus, dur, reason)
 	}
 }
 
@@ -240,8 +249,8 @@ func (h *AuthzHandler) logAccessJSON(r *http.Request, allowed bool, reason strin
 		Str("content_type", r.Header.Get("Content-Type")).
 		Str("method", r.Method).
 		Str("path", r.URL.Path).
-		Int("bytes_received", r.ContentLength). // request body size (inspected message)
-		Int("bytes_sent", int64(bytesSent)).    // verdict response body size
+		Int("bytes_received", reqBodyLen(r)). // request body size (0 if unknown/chunked)
+		Int("bytes_sent", int64(bytesSent)).  // verdict response body size
 		Str("reason", reason).
 		Dur("duration_ms", dur)
 	// waf_response: HTTP status code received from the WAF; omitted when no WAF
@@ -422,12 +431,12 @@ func (h *AuthzHandler) callWAF(failOpen bool, r *http.Request) (bool, string, in
 			if waf.IsTimeout(err) {
 				h.metrics.IncWAFTimeout()
 			}
-		}
-		// The verdict follows the fail-open/closed posture; only the reason text
-		// distinguishes why the WAF was not consulted. Logged at Debug to avoid
-		// flooding under a WAF outage (breaker state changes are logged once).
-		if h.logger.IsDebugEnabled() {
-			h.logger.Debug("WAF call did not complete: %v", err)
+			// Surface the underlying transport error (connection reset / EOF /
+			// timeout / dial failure) at Warn so "WAF unavailable" denials are
+			// diagnosable without flipping to Debug. Naturally bounded: after
+			// MaxFailures the breaker opens and later calls short-circuit via the
+			// ErrCircuitOpen branch above without reaching here.
+			h.logger.Warn("WAF call failed (%dms): %v", elapsed.Milliseconds(), err)
 		}
 		return failOpen, wafFallbackReason(failOpen, err), 0
 	}

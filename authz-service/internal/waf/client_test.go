@@ -2,6 +2,7 @@ package waf
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -82,6 +83,42 @@ func TestSemaphoreShedsWhenSaturated(t *testing.T) {
 
 	close(release) // let the held call finish
 	wg.Wait()
+}
+
+// erroringReader always fails on Read, simulating a client that aborts an upload
+// (or exceeds the inbound body-size limit) mid-stream.
+type erroringReader struct{}
+
+func (erroringReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// An inbound-body read failure is a CLIENT fault, not a WAF fault: it returns
+// ErrInboundBody and must NOT count against the circuit breaker.
+func TestBreakerIgnoresInboundBodyError(t *testing.T) {
+	log := logger.New(logger.Options{Level: "error"})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	client := NewClient(Config{
+		URL:     ts.URL,
+		Timeout: 2 * time.Second,
+		Breaker: BreakerConfig{Enabled: true, MaxFailures: 2, OpenTimeout: time.Minute},
+	}, log)
+
+	// Drive well past MaxFailures with inbound-body failures.
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest("POST", "/pkg.Svc/Method", erroringReader{})
+		req.ContentLength = 100 // declare a length so the transport attempts the body
+		_, err := client.Decide(req)
+		if !errors.Is(err, ErrInboundBody) {
+			t.Fatalf("call %d: want ErrInboundBody, got %v", i, err)
+		}
+	}
+	// The breaker must still be closed — inbound errors don't reflect WAF health.
+	if !client.Ready() {
+		t.Fatal("breaker opened on inbound-body errors; they must be excluded")
+	}
 }
 
 func TestCircuitBreakerOpensAndShortCircuits(t *testing.T) {

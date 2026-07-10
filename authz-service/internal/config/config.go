@@ -62,6 +62,11 @@ type Config struct {
 	WAFURL           string        // WAF service base URL
 	WAFTimeout       time.Duration // Per-call WAF timeout
 	WAFTLSSkipVerify bool          // Skip WAF TLS verification (dev only)
+	// Idle keep-alive connections to the WAF are retired after this. Set it BELOW
+	// the WAF/LB's own idle-close so authz drops a connection before the peer does
+	// — otherwise, under low traffic, a reaped-but-still-pooled connection is
+	// reused and the POST fails ("WAF unavailable"), since Go can't retry a body.
+	WAFIdleConnTimeout time.Duration
 	// WAF resilience
 	WAFMaxConcurrency     int64         // Max in-flight WAF calls (0 = unbounded)
 	WAFBreakerEnabled     bool          // Enable the WAF circuit breaker
@@ -94,6 +99,7 @@ func defaults() *Config {
 		WAFURL:                "https://waf-service:8443",
 		WAFTimeout:            5 * time.Second,
 		WAFTLSSkipVerify:      false,
+		WAFIdleConnTimeout:    30 * time.Second,
 		WAFMaxConcurrency:     0,
 		WAFBreakerEnabled:     true,
 		WAFBreakerFailures:    5,
@@ -198,12 +204,13 @@ type yamlConfig struct {
 		PprofAddr string `yaml:"pprof_addr"`
 	} `yaml:"profiling"`
 	WAF struct {
-		Enabled        *bool  `yaml:"enabled"`
-		URL            string `yaml:"url"`
-		Timeout        string `yaml:"timeout"`
-		TLSSkipVerify  *bool  `yaml:"tls_skip_verify"`
-		MaxConcurrency *int64 `yaml:"max_concurrency"`
-		Breaker        struct {
+		Enabled         *bool  `yaml:"enabled"`
+		URL             string `yaml:"url"`
+		Timeout         string `yaml:"timeout"`
+		IdleConnTimeout string `yaml:"idle_conn_timeout"`
+		TLSSkipVerify   *bool  `yaml:"tls_skip_verify"`
+		MaxConcurrency  *int64 `yaml:"max_concurrency"`
+		Breaker         struct {
 			Enabled     *bool   `yaml:"enabled"`
 			Failures    *uint32 `yaml:"failures"`
 			OpenTimeout string  `yaml:"open_timeout"`
@@ -262,6 +269,9 @@ func applyYAML(cfg *Config, data []byte) error {
 
 	setBool(&cfg.WAFEnabled, y.WAF.Enabled)
 	setStr(&cfg.WAFURL, y.WAF.URL)
+	if err := setDur(&cfg.WAFIdleConnTimeout, y.WAF.IdleConnTimeout); err != nil {
+		return err
+	}
 	if err := setDur(&cfg.WAFTimeout, y.WAF.Timeout); err != nil {
 		return err
 	}
@@ -333,6 +343,7 @@ func applyEnvOverrides(cfg *Config) error {
 	cfg.WAFEnabled = e.boolean(utils.GetBool("WAF_ENABLED", cfg.WAFEnabled))
 	cfg.WAFURL = utils.GetString("WAF_URL", cfg.WAFURL)
 	cfg.WAFTimeout = e.duration(utils.GetDuration("WAF_TIMEOUT", cfg.WAFTimeout))
+	cfg.WAFIdleConnTimeout = e.duration(utils.GetDuration("WAF_IDLE_CONN_TIMEOUT", cfg.WAFIdleConnTimeout))
 	cfg.WAFTLSSkipVerify = e.boolean(utils.GetBool("WAF_TLS_SKIP_VERIFY", cfg.WAFTLSSkipVerify))
 	cfg.WAFMaxConcurrency = int64(e.integer(utils.GetInt("WAF_MAX_CONCURRENCY", int(cfg.WAFMaxConcurrency))))
 	cfg.WAFBreakerEnabled = e.boolean(utils.GetBool("WAF_BREAKER_ENABLED", cfg.WAFBreakerEnabled))

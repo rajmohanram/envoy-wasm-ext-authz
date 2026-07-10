@@ -103,10 +103,11 @@ func main() {
 	var wafClient *waf.Client
 	if cfg.WAFEnabled {
 		wafClient = waf.NewClient(waf.Config{
-			URL:            cfg.WAFURL,
-			Timeout:        cfg.WAFTimeout,
-			SkipVerify:     cfg.WAFTLSSkipVerify,
-			MaxConcurrency: cfg.WAFMaxConcurrency,
+			URL:             cfg.WAFURL,
+			Timeout:         cfg.WAFTimeout,
+			IdleConnTimeout: cfg.WAFIdleConnTimeout,
+			SkipVerify:      cfg.WAFTLSSkipVerify,
+			MaxConcurrency:  cfg.WAFMaxConcurrency,
 			Breaker: waf.BreakerConfig{
 				Enabled:     cfg.WAFBreakerEnabled,
 				MaxFailures: cfg.WAFBreakerFailures,
